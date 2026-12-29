@@ -210,6 +210,32 @@ class TestVisionBoard(unittest.TestCase):
                             else:
                                 self.assertIsNone(cell.clue_pair, f"({r},{c})")
 
+    def test_2p_and_plus_board_exact_radicals(self) -> None:
+        expected_2p = {
+            (0, 0): (5, "√5"),
+            (3, 4): (10, "√10"),
+        }
+        expected_plus = {
+            (0, 4): (20, "2√5"),
+            (1, 3): (2, "√2"),
+            (1, 4): (8, "2√2"),
+            (2, 0): (2, "√2"),
+            (3, 0): (8, "2√2"),
+        }
+        for fname, exp_rad in [("2p-board.png", expected_2p), ("plus-board.png", expected_plus)]:
+            base = Image.open(RULES2 / fname).convert("RGB")
+            for sz in [None, (1280, 720), (1920, 1080)]:
+                im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+                with self.subTest(file=fname, size=sz or base.size):
+                    st = self.reader.read(im)
+                    self.assertIsNotNone(st.board)
+                    self.assertEqual(st.board.count_state(CellState.UNKNOWN), 0)
+                    for (r, c), (psq, txt) in exp_rad.items():
+                        cell = st.board.cell(r, c)
+                        self.assertEqual(cell.state, CellState.CLUE, f"({r},{c})")
+                        self.assertEqual(cell.product_sq, psq, f"({r},{c})")
+                        self.assertEqual(cell.raw_text, txt, f"({r},{c})")
+
 
 if __name__ == "__main__":
     unittest.main()

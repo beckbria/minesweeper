@@ -106,6 +106,7 @@ class Cell:
     colored: bool = False
     dimmed: bool = False
     clue_pair: tuple[int, int] | None = None
+    product_sq: int | None = None
     clue_letter: str | None = None
     liar_marked: bool = False
 
@@ -125,9 +126,10 @@ class Board:
         return sum(1 for row in self.cells for c in row if c.state == state)
 
     def to_ascii(self) -> str:
-        lines: list[str] = []
+        grid_syms: list[list[str]] = []
+        max_len = 0
         for r in range(self.rows):
-            parts: list[str] = []
+            row_syms: list[str] = []
             for c in range(self.cols):
                 cell = self.cells[r][c]
                 if cell.state == CellState.UNREVEALED:
@@ -145,9 +147,12 @@ class Board:
                         sym = "C"
                 else:
                     sym = "*"
-                parts.append(f"{sym:>3}")
-            lines.append("".join(parts))
-        return "\n".join(lines)
+                if len(sym) > max_len:
+                    max_len = len(sym)
+                row_syms.append(sym)
+            grid_syms.append(row_syms)
+        col_w = 3 if max_len < 3 else max_len + 1
+        return "\n".join("".join(f"{s:>{col_w}}" for s in row) for row in grid_syms)
 
 
 @dataclass

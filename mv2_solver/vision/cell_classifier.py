@@ -2,10 +2,30 @@
 
 from __future__ import annotations
 
+import re
+
 from PIL import Image
 
 from mv2_solver.models import Board, Cell, CellState, GridGeometry, RuleId
 from mv2_solver.vision.glyphs import recognize_board_glyph, segment_text_line
+
+_RADICAL_RE = re.compile(r"^(\d*)√(\d+)$")
+
+
+def _achievable_product_squares(rows: int, cols: int) -> set[int]:
+    """Return all exact integer squared products `d1^2 * d2^2` achievable on rows x cols."""
+    sq_set = {
+        dr * dr + dc * dc
+        for dr in range(rows)
+        for dc in range(cols)
+        if dr > 0 or dc > 0
+    }
+    sq_list = sorted(sq_set)
+    out: set[int] = set()
+    for i, a in enumerate(sq_list):
+        for b in sq_list[i:]:
+            out.add(a * b)
+    return out
 
 
 def _classify_cell(
@@ -15,10 +35,17 @@ def _classify_cell(
     c: int,
     has_coloring: bool,
     rules: list[RuleId],
+    valid_product_sqs: set[int] | None = None,
 ) -> Cell:
     rect = grid.cell_rect(r, c)
-    pad_x = max(2, int(rect.w * 0.11))
-    pad_y = max(2, int(rect.h * 0.11))
+    is_2p = RuleId.R2P in rules
+    pad_x = max(2, int(rect.w * (0.04 if is_2p else 0.11)))
+    pad_y = max(2, int(rect.h * (0.08 if is_2p else 0.11)))
+    # At lower resolutions (e.g. 1280x720), 0.04*rect.w can be only 2px which touches the
+    # anti-aliased grid border line; ensure at least 4px inset when cell is wide enough.
+    if is_2p and rect.w >= 40:
+        pad_x = max(pad_x, 3)
+        pad_y = max(pad_y, 3)
     crop_rgb = rgb_im.crop(
         (rect.x + pad_x, rect.y + pad_y, rect.x + rect.w - pad_x, rect.y + rect.h - pad_y)
     )
@@ -123,6 +150,103 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
+    # Rule [2P] Product: exact integer / radical parsing with achievability safety guard
+    if is_2p:
+        ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
+        if ch_q == "?" and score_q > 0.35:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.HIDDEN_CLUE,
+                raw_text="?",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        # Strip any residual edge border line pixels before segmenting
+        achievable = valid_product_sqs if valid_product_sqs is not None else _achievable_product_squares(grid.rows, grid.cols)
+        parsed_text = ""
+        parsed_psq: int | None = None
+        for split_th in (65, 95, 120, 145):
+            boxes = segment_text_line(fg_tight, thresh=55, do_strip=False, split_thresh=split_th)
+            if not (1 <= len(boxes) <= 4):
+                continue
+            chars: list[str] = []
+            ok_boxes = True
+            for box in boxes:
+                ch_b, sc_b = recognize_board_glyph(
+                    fg_tight.crop(box), allow_radical=True, allow_question=False
+                )
+                if not ch_b or sc_b <= 0.32:
+                    ok_boxes = False
+                    break
+                chars.append(ch_b)
+            if not ok_boxes:
+                continue
+            s = "".join(chars)
+            psq: int | None = None
+            if s.isdigit():
+                a = int(s)
+                if a >= 1:
+                    psq = a * a
+            else:
+                m = _RADICAL_RE.match(s)
+                if m:
+                    a = int(m.group(1)) if m.group(1) else 1
+                    b = int(m.group(2))
+                    if a >= 1 and b >= 2:
+                        psq = a * a * b
+            if psq is not None and psq in achievable:
+                parsed_text = s
+                parsed_psq = psq
+                break
+
+        if parsed_psq is not None:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.CLUE,
+                product_sq=parsed_psq,
+                raw_text=parsed_text,
+                colored=colored,
+                dimmed=dimmed,
+            )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text=parsed_text or ch_q,
+            colored=colored,
+            dimmed=dimmed,
+        )
+
+    # Rule [2A] Area: support multi-digit clues >= 10
+    if RuleId.R2A in rules:
+        ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
+        if ch_q == "?" and score_q > 0.35:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.HIDDEN_CLUE,
+                raw_text="?",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        for split_th in (80, 110, 135):
+            boxes = segment_text_line(fg_tight, thresh=80, do_strip=False, split_thresh=split_th)
+            if len(boxes) == 2:
+                d1, s1 = recognize_board_glyph(fg_tight.crop(boxes[0]), allow_question=False)
+                d2, s2 = recognize_board_glyph(fg_tight.crop(boxes[1]), allow_question=False)
+                if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_value=int(d1 + d2),
+                        raw_text=f"{d1}{d2}",
+                        colored=colored,
+                        dimmed=dimmed,
+                    )
+
     ch_pred, score = recognize_board_glyph(fg_tight)
     if ch_pred == "?" and score > 0.35:
         return Cell(
@@ -163,12 +287,25 @@ def classify_board(
     """Classify every cell of a detected board grid."""
     rgb = im.convert("RGB")
     active_rules = rules or []
+    valid_psqs = (
+        _achievable_product_squares(grid.rows, grid.cols)
+        if RuleId.R2P in active_rules
+        else None
+    )
     cells: list[list[Cell]] = []
     colored_count = 0
     for r in range(grid.rows):
         row_cells: list[Cell] = []
         for c in range(grid.cols):
-            cell = _classify_cell(rgb, grid, r, c, has_coloring=has_coloring, rules=active_rules)
+            cell = _classify_cell(
+                rgb,
+                grid,
+                r,
+                c,
+                has_coloring=has_coloring,
+                rules=active_rules,
+                valid_product_sqs=valid_psqs,
+            )
             if cell.colored:
                 colored_count += 1
             row_cells.append(cell)

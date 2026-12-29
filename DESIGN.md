@@ -151,6 +151,6 @@ Rules are factored into two orthogonal categories registered in `mv2_solver/solv
 ## 8. Phased Implementation Roadmap
 
 - **Phase 1 (Complete)**: Core Win32 + Vision + Controller + CLI + Composable Solver framework, with **`[R]`, `[V]`, and `[2G]`** implemented and fuzz-tested.
-- **Phase 2 (Complete)**: Added **`[2H]`, `[2T]`, `[2S]`, `[2F]`, `[2D]`, `[2M]`**, and hardened two-digit parser + **`[2X]`** (enabling multi-rule `[2G][2X]` from `plus-board2.png` and arbitrary combinations of structural rules with a clue rule).
-- **Phase 3 (Next)**: Add `[2A]` (Area), `[2B]` (Bridge), `[2C]` (Connected), and radical OCR + `[2P]` (Product, enabling `[2H][2P]` from `plus-board.png`). Optionally add OR-Tools CP-SAT backend for `8x8` multi-rule speed.
-- **Phase 4 (Future)**: Add letter/liar cell classifiers and secondary-board solvers + action injection (`SECONDARY_REJECT`, `SECONDARY_LOCK`) for `[2E]` (Encrypted) and `[2L]` (Liar).
+- **Phase 2 (Complete)**: Added **`[2H]`, `[2T]`, `[2S]`, `[2F]`, `[2D]`, `[2M]`**, and hardened two-digit parser + **`[2X]`** (enabling multi-rule `[2G][2X]` from `plus-board2.png`).
+- **Phase 3 (Complete)**: Added **`[2A]`** (Area, incl. multi-digit clues), **`[2B]`** (Bridge, exact forward-backward arc consistency), **`[2C]`** (Connected, 2×2 rectangle + articulation-point 8-connectivity), and radical OCR (`√`) + **`[2P]`** (Product, enabling `[2H][2P]` from `plus-board.png`). 14 of 16 rules implemented!
+- **Phase 4 (Next)**: Add letter/liar cell classifiers and secondary-board solvers + action injection (`SECONDARY_REJECT`, `SECONDARY_LOCK`) for **`[2E]`** (Encrypted) and **`[2L]`** (Liar).

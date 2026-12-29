@@ -394,12 +394,20 @@ def detect_grid_lines(im: Image.Image) -> tuple[list[int], list[int]]:
     return xs, ys
 
 
-def extract_cell_fg(im: Image.Image, xs: list[int], ys: list[int], r: int, c: int) -> Image.Image:
+def extract_cell_fg(
+    im: Image.Image,
+    xs: list[int],
+    ys: list[int],
+    r: int,
+    c: int,
+    pad_x_frac: float = 0.11,
+    pad_y_frac: float = 0.11,
+) -> Image.Image:
     x0, x1 = xs[c], xs[c + 1]
     y0, y1 = ys[r], ys[r + 1]
     cw, ch = x1 - x0, y1 - y0
-    pad_x = max(2, int(cw * 0.11))
-    pad_y = max(2, int(ch * 0.11))
+    pad_x = max(2, int(cw * pad_x_frac))
+    pad_y = max(2, int(ch * pad_y_frac))
     crop = im.crop((x0 + pad_x, y0 + pad_y, x1 - pad_x, y1 - pad_y)).convert("L")
     iw, ih = crop.size
     raw = crop.tobytes()
@@ -490,15 +498,48 @@ def extract_board_templates() -> dict[str, dict]:
         fg = extract_cell_fg(im, xs, ys, r, c)
         buckets[ch].append((normalize_glyph(fg), fg.size[0] / max(1, fg.size[1]), count_holes(fg)))
 
-    # Extract '5' from 2p-board.png (0,0) right component ("√5")
+    # Extract '5' and '√' from 2p-board.png and plus-board.png with tight pad_x_frac=0.04
     im2p, _, _ = normalize_canvas(Image.open(RULES2 / "2p-board.png"))
     xs2p, ys2p = detect_grid_lines(im2p)
-    fg2p = extract_cell_fg(im2p, xs2p, ys2p, 0, 0)
-    boxes2p = segment_line(fg2p, thresh=100, do_strip=False)
-    if len(boxes2p) >= 2:
-        x0, y0, x1, y1 = boxes2p[-1]
-        g5 = fg2p.crop((x0, y0, x1, y1))
+    fg2p = extract_cell_fg(im2p, xs2p, ys2p, 0, 0, pad_x_frac=0.04, pad_y_frac=0.08)
+    boxes2p = segment_line(fg2p, thresh=60, do_strip=False)
+    if len(boxes2p) == 2:
+        g_rad = fg2p.crop(boxes2p[0])
+        buckets["√"].append((normalize_glyph(g_rad), g_rad.size[0] / max(1, g_rad.size[1]), count_holes(g_rad)))
+        g5 = fg2p.crop(boxes2p[1])
         buckets["5"].append((normalize_glyph(g5), g5.size[0] / max(1, g5.size[1]), count_holes(g5)))
+
+    fg2p_10 = extract_cell_fg(im2p, xs2p, ys2p, 3, 4, pad_x_frac=0.04, pad_y_frac=0.08)
+    boxes2p_10 = segment_line(fg2p_10, thresh=60, do_strip=False)
+    if len(boxes2p_10) == 3:
+        for ch, box in zip(("√", "1", "0"), boxes2p_10):
+            gb = fg2p_10.crop(box)
+            buckets[ch].append((normalize_glyph(gb), gb.size[0] / max(1, gb.size[1]), count_holes(gb)))
+
+    im_pl, _, _ = normalize_canvas(Image.open(RULES2 / "plus-board.png"))
+    xs_pl, ys_pl = detect_grid_lines(im_pl)
+    for (pr, pc), chars in [
+        ((0, 4), ("2", "√", "5")),
+        ((1, 3), ("√", "2")),
+        ((1, 4), ("2", "√", "2")),
+        ((2, 0), ("√", "2")),
+        ((3, 0), ("2", "√", "2")),
+    ]:
+        fg_pl = extract_cell_fg(im_pl, xs_pl, ys_pl, pr, pc, pad_x_frac=0.04, pad_y_frac=0.08)
+        boxes_pl = segment_line(fg_pl, thresh=60, do_strip=False)
+        if len(boxes_pl) == len(chars):
+            for ch, box in zip(chars, boxes_pl):
+                gb = fg_pl.crop(box)
+                if ch == "√":
+                    buckets[ch].append((normalize_glyph(gb), gb.size[0] / max(1, gb.size[1]), count_holes(gb)))
+        else:
+            print(f"WARN plus-board ({pr},{pc}): got {len(boxes_pl)} boxes, expected {len(chars)}")
+
+    # Derive '9' by rotating extracted '6' foreground crops by 180 degrees
+    for fname, r, c in [("2a-board.png", 0, 2), ("2a-board.png", 0, 4), ("2a-board.png", 1, 3)]:
+        im, xs, ys = cache[fname]
+        fg9 = extract_cell_fg(im, xs, ys, r, c).rotate(180)
+        buckets["9"].append((normalize_glyph(fg9), fg9.size[0] / max(1, fg9.size[1]), count_holes(fg9)))
 
     # Extract '5' and '7' from rule illustration images (2a-rule.png and v-rule.png)
     # 2a-rule.png right 5x5 grid has '5' at (3, 2) and center cluster has '7' at (1, 1)

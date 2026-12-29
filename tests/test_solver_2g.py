@@ -151,7 +151,7 @@ class TestSolver2G(unittest.TestCase):
         self.assertTrue(_check_2g_layout(5, 5, valid_right))
 
     def test_unsupported_rule_raises(self) -> None:
-        st = ScreenReader().read(Image.open(RULES2 / "2p-board.png"))
+        st = ScreenReader().read(Image.open(RULES2 / "2e-board.png"))
         with self.assertRaises(UnsupportedRuleError):
             SolverEngine().find_forced_moves(st)
 

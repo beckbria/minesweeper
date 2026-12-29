@@ -99,6 +99,7 @@ def _diff_boards(prev: Board, curr: Board) -> list[str]:
                 old.state != new.state
                 or old.clue_value != new.clue_value
                 or old.clue_pair != new.clue_pair
+                or old.product_sq != new.product_sq
                 or old.raw_text != new.raw_text
             ):
                 new_sym = _cell_symbol(new)

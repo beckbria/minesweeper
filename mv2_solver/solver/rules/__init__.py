@@ -8,12 +8,16 @@ from mv2_solver.solver.base import (
     UnsupportedRuleError,
     build_clue_list,
 )
+from mv2_solver.solver.rules.area_2a import Area2AConstraint
+from mv2_solver.solver.rules.bridge_2b import Bridge2BConstraint
+from mv2_solver.solver.rules.connected_2c import Connected2CConstraint
 from mv2_solver.solver.rules.cross_2x import Cross2XConstraint
 from mv2_solver.solver.rules.deviation_2d import Deviation2DConstraint
 from mv2_solver.solver.rules.flowers_2f import Flowers2FConstraint
 from mv2_solver.solver.rules.group_2g import GROUP_SIZE, Group2GConstraint
 from mv2_solver.solver.rules.horizontal_2h import Horizontal2HConstraint
 from mv2_solver.solver.rules.modulo_2m import Modulo2MConstraint
+from mv2_solver.solver.rules.product_2p import Product2PConstraint
 from mv2_solver.solver.rules.segment_2s import Segment2SConstraint
 from mv2_solver.solver.rules.triplet_2t import Triplet2TConstraint
 from mv2_solver.solver.rules.vanilla import GlobalMineCountConstraint, VanillaClueConstraint
@@ -22,19 +26,23 @@ IMPLEMENTED_RULES: frozenset[RuleId] = frozenset(
     {
         RuleId.R,
         RuleId.V,
+        RuleId.R2A,
+        RuleId.R2B,
+        RuleId.R2C,
+        RuleId.R2D,
+        RuleId.R2F,
         RuleId.R2G,
         RuleId.R2H,
-        RuleId.R2T,
-        RuleId.R2S,
-        RuleId.R2F,
-        RuleId.R2D,
         RuleId.R2M,
+        RuleId.R2P,
+        RuleId.R2S,
+        RuleId.R2T,
         RuleId.R2X,
     }
 )
 
 ALTERNATE_CLUE_RULES: frozenset[RuleId] = frozenset(
-    {RuleId.R2D, RuleId.R2M, RuleId.R2X}
+    {RuleId.R2A, RuleId.R2D, RuleId.R2M, RuleId.R2P, RuleId.R2X}
 )
 
 
@@ -84,7 +92,9 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
         constraints.append(VanillaClueConstraint(build_clue_list(game_state)))
     else:
         clue_rule = active_clue_rules[0]
-        if clue_rule == RuleId.R2D:
+        if clue_rule == RuleId.R2A:
+            constraints.append(Area2AConstraint(build_clue_list(game_state)))
+        elif clue_rule == RuleId.R2D:
             rows = board.rows if board is not None else 0
             cols = board.cols if board is not None else 0
             constraints.append(
@@ -92,6 +102,8 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             )
         elif clue_rule == RuleId.R2M:
             constraints.append(Modulo2MConstraint(build_clue_list(game_state)))
+        elif clue_rule == RuleId.R2P:
+            constraints.append(Product2PConstraint(game_state))
         elif clue_rule == RuleId.R2X:
             constraints.append(Cross2XConstraint(game_state))
 
@@ -100,6 +112,10 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
         rows, cols = board.rows, board.cols
         if has_2g:
             constraints.append(Group2GConstraint(group_size=GROUP_SIZE))
+        if RuleId.R2B in active_rules:
+            constraints.append(Bridge2BConstraint(rows, cols, total_mines=total_mines))
+        if RuleId.R2C in active_rules:
+            constraints.append(Connected2CConstraint(rows, cols))
         if RuleId.R2H in active_rules:
             constraints.append(Horizontal2HConstraint(rows, cols))
         if RuleId.R2T in active_rules:

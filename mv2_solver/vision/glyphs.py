@@ -317,14 +317,23 @@ def recognize_hud_line(
     return "".join(out).strip()
 
 
-def recognize_board_glyph(cell_fg_img: Image.Image) -> tuple[str, float]:
-    """Recognize a single board cell glyph ('0'..'8' or '?')."""
+def recognize_board_glyph(
+    cell_fg_img: Image.Image,
+    allow_radical: bool = False,
+    allow_question: bool = True,
+) -> tuple[str, float]:
+    """Recognize a single board cell glyph ('0'..'9', '?', and optionally '√')."""
     bank = get_glyph_bank()
+    templates = [
+        t
+        for t in bank.board
+        if (allow_radical or t.char != "√") and (allow_question or t.char != "?")
+    ]
     return _match_templates(
         cell_fg_img,
-        bank.board,
+        templates,
         size=bank.size,
         hole_weight=0.18,
         aspect_weight=0.22,
-        use_topology_override=True,
+        use_topology_override=allow_question,
     )

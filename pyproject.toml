@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mv2-solver"
+version = "0.1.0"
+description = "Deterministic solver and Windows UI automation tool for 14 Minesweeper Variants 2"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "Pillow>=10.0.0",
+]
+
+[project.scripts]
+mv2-solver = "mv2_solver.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["mv2_solver*"]
+
+[tool.setuptools.package-data]
+mv2_solver = ["vision/glyph_templates.json"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

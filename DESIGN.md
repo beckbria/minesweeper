@@ -1,0 +1,156 @@
+# Architecture & Design: `14 Minesweeper Variants 2` Windows Solver
+
+## 1. Goals & Requirements
+
+`mv2_solver` is a pure-Python Windows desktop automation and deterministic constraint-satisfaction solver for **14 Minesweeper Variants 2**.
+
+Core requirements:
+1. Locate the game window (`Class="Engine"`, `Caption="Minesweeper Variants 2"`).
+2. Capture client-area screenshots cleanly across arbitrary resolutions and DPI scaling factors.
+3. Parse the upper-left HUD (active rules, total mines, remaining mines, remaining unrevealed cells) and lower-left puzzle tag (`[RULE]...NxM-T-SEED`).
+4. Detect single boards (`5x5`–`8x8`) and dual-board layouts (primary + secondary boards such as `2E` and `2L`).
+5. Detect end-of-level modal dialogs (**failure** `"You clicked a mine!"` and **perfect clear** `"Perfect clear!"`) and solved state (yellow `>>` button with `0/0` remaining).
+6. Compute **only deterministically provable** moves (never guess).
+7. Inject mouse inputs cleanly (right-click = flag/lock, left-click = reveal/reject) and re-capture after moving.
+8. Support composable rule combinations (e.g., `[2G][2X]`, `[2H][2P]`), delivered in phases starting with **Phase 1: Core Pipeline + `[R]` + `[V]` + `[2G]`**.
+
+---
+
+## 2. Technology Choices
+
+- **Language**: Python 3.10+
+- **Imaging & OCR**: `Pillow` + pure-Python scale-invariant template matching (`mv2_solver/vision/glyph_templates.json`) with topological hole counting. Zero external OCR binaries (no Tesseract install required).
+- **Win32 Integration**: Pure `ctypes` (`user32`, `gdi32`, `shcore`) — no `pywin32` dependency, safe to import on Linux/macOS for offline testing.
+- **Solver Engine**: Trail-based backtracking constraint solver with composable `RuleConstraint` plugins and fixpoint unit propagation (zero external dependencies). Designed so an optional OR-Tools CP-SAT backend can plug into the same interface for Phase 3/4 hard multi-rule puzzles.
+- **Packaging**: Can be distributed as a standalone Windows `.exe` via PyInstaller (`--onefile --add-data "mv2_solver/vision/glyph_templates.json;mv2_solver/vision"`).
+
+---
+
+## 3. System Architecture & Data Flow
+
+```text
++------------------------------------------------------------------------+
+|                        Win32 Automation Layer                          |
+|  window.py (FindWindowW/EnumWindows, DPI v2)                           |
+|  capture.py (PrintWindow PW_CLIENTONLY|PW_RENDERFULLCONTENT / BitBlt)  |
+|  input_driver.py (SendInput virtual desktop, cursor parking, ESC stop) |
++----------------------------------+-------------------------------------+
+                                   | PIL.Image (RGB client area)
+                                   v
++------------------------------------------------------------------------+
+|                     Resolution-Independent Vision                      |
+|  board_detector.py  -> normalize_canvas() + single/dual grid detection |
+|  dialog.py          -> modal box, button rects, yellow >> check        |
+|  hud.py             -> underline strip + template OCR for HUD & tag    |
+|  cell_classifier.py -> relative luminance fg/bg, flags, ?, clues       |
+|  glyphs.py          -> 16x16 NCC + aspect ratio + hole count           |
++----------------------------------+-------------------------------------+
+                                   | GameState
+                                   v
++------------------------------------------------------------------------+
+|                     Composable Constraint Solver                       |
+|  base.py   -> SolverState (O(1) trail undo) + RuleConstraint ABC       |
+|  rules/    -> GlobalMineCount [R], Vanilla [V], Group [2G], ...        |
+|  engine.py -> witness + assumption refutation (never guesses on TO)    |
++----------------------------------+-------------------------------------+
+                                   | list[Move]
+                                   v
++------------------------------------------------------------------------+
+|                       Controller & CLI Loop                            |
+|  controller.py -> consistency retry, single/batch mode, frame diff     |
+|  cli.py        -> solve | inspect | capture                            |
++------------------------------------------------------------------------+
+```
+
+---
+
+## 4. Win32 Integration & DPI Handling
+
+1. **DPI Awareness**: On startup on Windows, `enable_dpi_awareness()` calls `SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)` (`-4`), falling back to `shcore.SetProcessDpiAwareness(2)`, then `user32.SetProcessDPIAware()`.
+2. **Window Lookup**: `find_game_window(class_name="Engine", caption="Minesweeper Variants 2")` tries `FindWindowW` first and falls back to `EnumWindows` matching exact class `"Engine"` and caption prefix `"Minesweeper Variants 2"`.
+3. **Capture**: `capture_client_area(hwnd)` allocates a 32-bit top-down BGRA DIB section (`CreateDIBSection`) and calls `PrintWindow(hwnd, mem_dc, PW_CLIENTONLY | PW_RENDERFULLCONTENT)`. If `PrintWindow` fails or returns an all-black frame (`getbbox() is None`), it falls back to desktop `BitBlt` from the window's screen-space client origin. All GDI handles are released in `finally`.
+4. **Input Injection**: `click_client(hwnd, cx, cy, button)` converts client coordinates via `ClientToScreen`, maps them into normalized virtual-desktop coordinates `[0..65535]` using `GetSystemMetrics(SM_XVIRTUALSCREEN / SM_YVIRTUALSCREEN / SM_CXVIRTUALSCREEN / SM_CYVIRTUALSCREEN)`, and sends properly sized 64-bit `INPUT` structs (`MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK`). After clicking, the cursor parks at a neutral location `(0.5 * w, 0.12 * h)` so the cell hover highlight does not alter the next screenshot.
+5. **Emergency Abort**: `GetAsyncKeyState(VK_ESCAPE)` is polled before every action and iteration.
+
+---
+
+## 5. Resolution-Independent Vision Pipeline
+
+All thresholds and search windows are expressed as fractions of image width/height or relative luminance against local cell backgrounds:
+
+1. **Canvas Normalization (`board_detector.normalize_canvas`)**:
+   - Detects non-black top window title bars (e.g., `2h-board.png`'s green bar) by scanning the top 5% of rows for high brightness/saturation and records `(offset_x, offset_y)`.
+   - All returned `GridGeometry` and `Rect` coordinates are shifted back into original screenshot/client-area coordinates so clicks always hit the exact target.
+2. **Dialog & Completion Detection (`dialog.py`)**:
+   - **Yellow Next-Level Button**: Scans the top-right `>>` icon (`x ∈ [0.76w, 0.89w]`, `y ∈ [0.01h, 0.15h]`) for saturated yellow pixels (`R>180, G>180, B<60`) above area ratio `0.0003`.
+   - **Modal Overlay Box**: Checks interior neutral dark-gray background (`32 ≤ R,G,B ≤ 62`, low chroma) at multiple non-text corners plus horizontal medium-gray borders (`110..170`) spanning `> 70%` of width.
+   - **Classification**:
+     - `PERFECT_CLEAR`: Header matches `"perfect"`/`"clear"` (or yellow `>>` with 1 header line and 3 buttons). Buttons mapped to `Next Level`, `Restart`, `Back`.
+     - `FAILURE`: Header matches `"clicked"`/`"mine"`/`"undo"` (or non-yellow `>>` with `≥ 2` header lines). Buttons mapped to `Why?`, `Hint`, `Restart`, `Undo`.
+3. **HUD & Puzzle Tag Parsing (`hud.py`)**:
+   - Upper-left HUD region (`x ∈ [0.01w, 0.67w]`, `y ∈ [0.015h, 0.22h]`): splits horizontal text lines, strips thin white underlines under labels like `[R] Mine Count` / `[2G] Group` (clearing bottom-20% rows that contain horizontal runs wider than `2.0 * line_height`), and recognizes characters via template NCC.
+   - Lower-left tag region (`x ∈ [0.045w, 0.52w]`, `y ∈ [0.90h, 0.99h]`): parses `[2G][2X][@c]6x6-12-819 (Expert Mode)` to cross-check rules, checkerboard coloring (`[@c]`), dimensions, and total mine count.
+4. **Grid Detection (`board_detector.detect_grids`)**:
+   - Scans horizontal bright lines (`lum > 190`) in `[0.18h, 0.88h]` and verifies uniform spacing for `5..8` rows (`6..9` lines).
+   - Scans vertical lines restricted strictly to the detected `[y0, y1]` band (`≥ 85%` bright coverage).
+   - If vertical lines split across a horizontal gap `> 1.3 * cell_h`, returns `(primary_grid, secondary_grid)` for dual-board rules (`2E`, `2L`).
+5. **Cell Classification (`cell_classifier.py`)**:
+   - Crops inner cell inset by 11% to exclude grid borders and slight sub-pixel rounding at non-native resolutions.
+   - Estimates `bg_lum` from the median luminance of the 2px inset perimeter ring.
+   - `colored`: `45 ≤ bg_lum ≤ 105` when coloring is active (`[@c]`, `2F`, `2X`).
+   - `FLAG`: yellow pixel fraction (`R>160, G>160, B<70`) `> 0.005`.
+   - `UNREVEALED`: foreground pixel (`lum > bg_lum + 35`) fraction `< 0.004`.
+   - `CLUE` / `HIDDEN_CLUE`: tight foreground crop checked for `dimmed = (peak_lum < 190)` and recognized via `glyphs.recognize_board_glyph()` (16x16 NCC + aspect ratio + 4-connected hole count + `?` two-component detector).
+
+---
+
+## 6. Composable Solver Design
+
+Rules are factored into two orthogonal categories registered in `mv2_solver/solver/rules/`:
+
+- **Global / Mine-Structure Constraints** (`is_clue_rule = False`): restrict valid mine patterns independent of how clue numbers are computed. All active structural rules are stacked simultaneously.
+- **Clue-Interpretation Constraints** (`is_clue_rule = True`): interpret revealed clue values on the board. If no alternate clue rule is active, `[V]` (Vanilla 8-neighbor count) is used automatically.
+
+### Sound Proof Algorithm (`SolverEngine.find_forced_moves`)
+
+1. Initialize `SolverState` from `GameState` (`FLAG -> 1`, `CLUE`/`HIDDEN_CLUE -> 0`, `UNREVEALED -> -1`).
+2. Run fixpoint propagation across all active constraints.
+3. Solve for an initial witness assignment `S_0` using trail-based backtracking + MRV/frontier/rule-priority branching.
+4. Initialize candidate sets from `S_0`: `cand_mine = {u : S_0[u] == 1}`, `cand_safe = {u : S_0[u] == 0}`.
+5. For each candidate cell `u` (prioritizing frontier cells adjacent to clues/flags):
+   - Query feasibility under the opposite assumption (`u = 0` or `u = 1`).
+   - If a counterexample witness `S_k` exists, intersect **both** `cand_mine` and `cand_safe` with `S_k` immediately (eliminating many candidates per search).
+   - If proven UNSAT (and **not** timed out), `u` is deterministically forced (`FLAG` or `REVEAL`).
+   - If a query hits `node_limit`, it is **never** treated as UNSAT, preserving 100% soundness.
+
+---
+
+## 7. Complete Rule Specifications (from `rules2/`)
+
+| Code | Name | Category | Exact Rule Specification | Secondary Board / UI Notes |
+|---|---|---|---|---|
+| `R` | Mine Count | Global | Total mines on the board equals `total_mines` (from HUD `[R] Mine Count: T`). | HUD displays `(Remaining mines/cells: m/c)`. |
+| `V` | Vanilla | Clue | Each clue equals the number of mines in its 8 surrounding cells. `?` hides the clue value (cell is still provably safe). | Default clue rule when no variant clue rule is active. |
+| `2A` | Area | Clue | Each clue equals the **sum of areas** of all distinct 4-connected mine regions orthogonally adjacent to the clue cell. (A single connected region adjacent via multiple sides is counted once.) | Note: `2a-rule.png` confirms orthogonal adjacency to clue cell. |
+| `2B` | Bridge | Global | Mines form 2 chains from left edge to right edge (3 chains on `7x7` or larger). A chain connects left and right sides via horizontally or diagonally adjacent mines. | See `2b-rule.png`. |
+| `2C` | Connected | Global | (1) Every 4-connected mine region is a solid axis-aligned rectangle; (2) all mine regions together form a single 8-connected (diagonally connected) component. | See `2c-rule.png`. |
+| `2D` | Deviation | Clue | Each clue equals the number of mines in the `3x3` area centered on the cell directly **above** it (`(r-1, c)`). | Top-row clues still center on `(-1, c)` clipped to the board. |
+| `2E` | Encrypted | Clue | Clue digits `0..K` are substituted bijectively with letters `A..` (each letter ↔ unique number). | **Secondary board** (`(K+1)x(K+1)`): Left-click rejects `L=d`, right-click locks `L=d`. |
+| `2F` | Flowers | Global + `[@c]` | Checkerboard coloring (`[@c]`): every **colored-cell** mine has **exactly 1** mine among its 4 orthogonally adjacent cells. | Checkerboard cells have dark-gray background (`rgb ~ 76,76,76`). |
+| `2G` | Group | Global | Every 4-connected (orthogonally connected) mine region has **exact size 4**. Diagonal adjacency between separate groups is permitted. | **Implemented in Phase 1.** Implies `total_mines % 4 == 0`. |
+| `2H` | Horizontal | Global | Every mine must have at least one horizontally adjacent mine (`(r, c-1)` or `(r, c+1)`). | See `2h-rule.png`. |
+| `2L` | Liar | Clue | A liar clue is either `actual + 1` or `actual - 1` (never equal). Each row and each column contains **exact 1** liar. | **Secondary board** marks liar cell positions (`O`/`X`); liar clues show `±`. |
+| `2M` | Modulo | Clue | Each clue equals `(mines in 8 surrounding cells) mod 3`. | Values in `{0, 1, 2}`. |
+| `2P` | Product | Clue | Each clue equals the product of Euclidean distances from the clue cell to its **nearest two** mines. | Displayed with radicals like `√2`, `√5`, `√10`, `2√2`, `2√5`. |
+| `2S` | Segment | Global | Each row contains **exactly one** non-empty consecutive horizontal segment of mines. | Every row has `≥ 1` mine in a single contiguous run. |
+| `2T` | Triplet | Global | Neither mines nor non-mines may form 3 consecutive cells in any row or column. | Standard `XXX`/`OOO` forbidden constraint. |
+| `2X` | Cross | Clue + `[@c]` | Each clue displays two unordered digits `(a, b)` = mine counts in the colored cells and non-colored cells among the 8 surrounding cells. | Requires checkerboard `[@c]` + two-digit cell parser. |
+
+---
+
+## 8. Phased Implementation Roadmap
+
+- **Phase 1 (This Release)**: Core Win32 + Vision + Controller + CLI + Composable Solver framework, with **`[R]`, `[V]`, and `[2G]`** fully implemented and tested offline across `rules2/` and synthetic `5x5`–`8x8` boards.
+- **Phase 2 (Simple Structural & Clue Rules)**: Add `[2H]`, `[2T]`, `[2S]`, `[2F]`, `[2D]`, `[2M]`, and two-digit parser + `[2X]` (enabling multi-rule `[2G][2X]` from `plus-board2.png`).
+- **Phase 3 (Complex Global & Geometric Rules)**: Add `[2A]` (Area), `[2B]` (Bridge), `[2C]` (Connected), and radical OCR + `[2P]` (Product, enabling `[2H][2P]` from `plus-board.png`). Optionally add OR-Tools CP-SAT backend for `8x8` multi-rule speed.
+- **Phase 4 (Secondary Boards)**: Add letter/liar cell classifiers and secondary-board solvers + action injection (`SECONDARY_REJECT`, `SECONDARY_LOCK`) for `[2E]` (Encrypted) and `[2L]` (Liar).

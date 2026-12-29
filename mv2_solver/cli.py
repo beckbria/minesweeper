@@ -1,0 +1,140 @@
+"""Command-line interface for mv2_solver (`solve`, `inspect`, `capture`)."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import sys
+from pathlib import Path
+
+from PIL import Image
+
+from mv2_solver.controller import SolverController, Win32Backend
+from mv2_solver.models import GameState, GameStatus
+from mv2_solver.solver.base import SolverError
+from mv2_solver.solver.engine import SolverEngine
+from mv2_solver.vision.reader import ScreenReader
+
+
+def _format_state(state: GameState) -> str:
+    lines = [
+        f"Status:   {state.status.value}",
+        f"Image:    {state.image_size[0]}x{state.image_size[1]} (offset={state.canvas_offset})",
+        f"Rules:    {[r.value for r in state.hud.rules]} (coloring={state.hud.has_coloring})",
+        f"Mines:    total={state.hud.total_mines} rem={state.hud.remaining_mines} cells={state.hud.remaining_cells}",
+    ]
+    if state.hud.puzzle_id:
+        lines.append(f"PuzzleID: {state.hud.puzzle_id}")
+    if state.dialog.kind.value != "NONE":
+        lines.append(
+            f"Dialog:   {state.dialog.kind.value} header={state.dialog.header_text!r} "
+            f"buttons={list(state.dialog.buttons.keys())}"
+        )
+    if state.board is not None:
+        lines.append(f"Board:    {state.board.rows}x{state.board.cols}")
+        lines.append(state.board.to_ascii())
+    if state.secondary_board is not None:
+        lines.append(
+            f"Secondary:{state.secondary_board.rows}x{state.secondary_board.cols} detected"
+        )
+    return "\n".join(lines)
+
+
+def _cmd_inspect(args: argparse.Namespace) -> int:
+    path = Path(args.image)
+    if not path.is_file():
+        print(f"Error: file not found: {path}", file=sys.stderr)
+        return 2
+    im = Image.open(path)
+    state = ScreenReader().read(im)
+    print(_format_state(state))
+
+    if state.status == GameStatus.PLAYING and state.board is not None:
+        solver = SolverEngine()
+        try:
+            moves = solver.find_forced_moves(state, find_all=True)
+            print(f"\nForced moves ({len(moves)}):")
+            for mv in moves:
+                cx, cy = (
+                    state.board.geometry.cell_center(mv.row, mv.col)
+                    if state.board.geometry
+                    else (-1, -1)
+                )
+                print(f"  - {mv.action.value:6s} ({mv.row}, {mv.col}) px=({cx}, {cy}) [{mv.reason}]")
+        except SolverError as exc:
+            print(f"\nSolver: {exc}")
+    return 0
+
+
+def _cmd_capture(args: argparse.Namespace) -> int:
+    backend = Win32Backend(class_name=args.window_class, caption=args.caption)
+    im = backend.capture()
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    im.save(out)
+    print(f"Saved {im.size[0]}x{im.size[1]} screenshot to {out}")
+    return 0
+
+
+def _cmd_solve(args: argparse.Namespace) -> int:
+    backend = Win32Backend(class_name=args.window_class, caption=args.caption)
+    ctrl = SolverController(backend=backend)
+    result = ctrl.run(
+        mode=args.mode,
+        dry_run=args.dry_run,
+        click_delay=args.click_delay,
+        max_steps=args.max_steps,
+        debug_dir=Path(args.debug_dir) if args.debug_dir else None,
+    )
+    if result.last_state is not None:
+        print(_format_state(result.last_state))
+    print(f"\nResult: {result.outcome} ({result.steps} steps) — {result.message}")
+    if result.outcome == "DRY_RUN":
+        for mv in result.moves_executed:
+            print(f"  - {mv.action.value:6s} ({mv.row}, {mv.col}) [{mv.reason}]")
+    return 0 if result.outcome in ("PERFECT_CLEAR", "SOLVED", "DRY_RUN") else 1
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="mv2-solver",
+        description="Deterministic solver for 14 Minesweeper Variants 2",
+    )
+    parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    p_inspect = sub.add_parser("inspect", help="Analyze an offline screenshot")
+    p_inspect.add_argument("image", help="Path to PNG/BMP screenshot")
+    p_inspect.set_defaults(func=_cmd_inspect)
+
+    p_cap = sub.add_parser("capture", help="Capture a screenshot from the Windows game window")
+    p_cap.add_argument("output", help="Destination PNG path")
+    p_cap.add_argument("--window-class", default="Engine")
+    p_cap.add_argument("--caption", default="Minesweeper Variants 2")
+    p_cap.set_defaults(func=_cmd_capture)
+
+    p_solve = sub.add_parser("solve", help="Run the live solver against the Windows game window")
+    p_solve.add_argument("--dry-run", action="store_true", help="Deduce moves without clicking")
+    p_solve.add_argument("--mode", choices=["single", "batch"], default="single")
+    p_solve.add_argument("--click-delay", type=float, default=0.15)
+    p_solve.add_argument("--max-steps", type=int, default=200)
+    p_solve.add_argument("--debug-dir", default=None)
+    p_solve.add_argument("--window-class", default="Engine")
+    p_solve.add_argument("--caption", default="Minesweeper Variants 2")
+    p_solve.set_defaults(func=_cmd_solve)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s: %(message)s",
+    )
+    return int(args.func(args))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

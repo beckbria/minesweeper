@@ -1,0 +1,134 @@
+"""Upper-left HUD and lower-left puzzle tag parser."""
+
+from __future__ import annotations
+
+import re
+
+from PIL import Image
+
+from mv2_solver.models import HudInfo, RuleId, VALID_RULE_CODES
+from mv2_solver.vision.glyphs import find_text_lines, recognize_hud_line
+
+_BRACKET_RE = re.compile(r"\[([^\]]+)\]")
+_MINE_COUNT_RE = re.compile(r"(?:Mine|M[i\-]ne)\s*Count\s*[:;]?\s*(\d+)", re.IGNORECASE)
+_REMAINING_RE = re.compile(r"(\d+)\s*/\s*(\d+)\s*\)?")
+_TAG_SPEC_RE = re.compile(r"(\d+)\s*[xX]\s*(\d+)\s*[-.]\s*(\d+)\s*[-.]\s*(\d+)")
+
+
+def _normalize_rule_token(tok: str) -> str:
+    """Fix minor OCR confusions inside rule code brackets like `[2l]` -> `2L`."""
+    t = tok.strip()
+    if t.lower() == "@c":
+        return "@c"
+    t = t.upper()
+    if t in VALID_RULE_CODES:
+        return t
+    # Common substitutions
+    if len(t) == 2 and t[0] in ("Z", "z"):
+        t = "2" + t[1]
+    if len(t) == 2 and t[0] == "2":
+        if t[1] in ("I", "1"):
+            t = "2L"
+        elif t[1] == "8":
+            t = "2B"
+        elif t[1] == "O":
+            t = "2D"
+    return t
+
+
+def _extract_rules(text: str, out_rules: list[RuleId]) -> bool:
+    has_coloring = False
+    for m in _BRACKET_RE.finditer(text):
+        tok = _normalize_rule_token(m.group(1))
+        if tok == "@c":
+            has_coloring = True
+            continue
+        if tok in VALID_RULE_CODES:
+            rid = VALID_RULE_CODES[tok]
+            if rid != RuleId.R and rid not in out_rules:
+                out_rules.append(rid)
+    return has_coloring
+
+
+def _read_region_lines(
+    im: Image.Image,
+    x0_frac: float,
+    y0_frac: float,
+    x1_frac: float,
+    y1_frac: float,
+    thresh: int = 140,
+    do_strip: bool = True,
+) -> list[str]:
+    w, h = im.size
+    crop = im.crop(
+        (int(w * x0_frac), int(h * y0_frac), int(w * x1_frac), int(h * y1_frac))
+    ).convert("L")
+    lines = find_text_lines(crop, thresh=thresh)
+    texts: list[str] = []
+    for ly0, ly1 in lines:
+        line_im = crop.crop((0, ly0, crop.size[0], ly1))
+        txt = recognize_hud_line(line_im, do_strip=do_strip, thresh=80)
+        if txt:
+            texts.append(txt)
+    return texts
+
+
+def parse_hud(im: Image.Image) -> HudInfo:
+    """Parse active rules, mine counts, coloring flag, and puzzle ID from HUD."""
+    raw_lines = _read_region_lines(im, 0.01, 0.01, 0.67, 0.22, thresh=140, do_strip=True)
+    tag_lines = _read_region_lines(im, 0.048, 0.90, 0.55, 0.99, thresh=160, do_strip=True)
+
+    rules: list[RuleId] = []
+    has_coloring = False
+    total_mines: int | None = None
+    remaining_mines: int | None = None
+    remaining_cells: int | None = None
+    puzzle_id: str | None = None
+    grid_spec: tuple[int, int] | None = None
+
+    # Parse upper-left HUD lines
+    for i, line in enumerate(raw_lines):
+        if _extract_rules(line, rules):
+            has_coloring = True
+        if i == 0 or "mine" in line.lower() or "count" in line.lower():
+            mc = _MINE_COUNT_RE.search(line)
+            if mc:
+                total_mines = int(mc.group(1))
+            # Parse Remaining mines/cells: m/c (usually the last `m/c` pair on line 0)
+            pairs = _REMAINING_RE.findall(line)
+            if pairs:
+                rm, rc = pairs[-1]
+                remaining_mines = int(rm)
+                remaining_cells = int(rc)
+
+    # Parse bottom-left puzzle tag line (e.g. `[2G][2X][@c]6x6-12-819 (Expert Mode)`)
+    if tag_lines:
+        tag = tag_lines[0]
+        if tag.startswith("]") or (len(tag) > 1 and tag[0] not in "["):
+            # Strip occasional partial star glyph at far left edge
+            bracket_pos = tag.find("[")
+            if bracket_pos > 0:
+                tag = tag[bracket_pos:]
+        if _extract_rules(tag, rules):
+            has_coloring = True
+        puzzle_id = tag.split(" ")[0]
+        sm = _TAG_SPEC_RE.search(tag)
+        if sm:
+            r_spec, c_spec, t_spec, _seed = (int(g) for g in sm.groups())
+            grid_spec = (r_spec, c_spec)
+            if total_mines is None:
+                total_mines = t_spec
+
+    if any(r in (RuleId.R2F, RuleId.R2X) for r in rules):
+        has_coloring = True
+
+    return HudInfo(
+        rules=rules,
+        has_coloring=has_coloring,
+        total_mines=total_mines,
+        remaining_mines=remaining_mines,
+        remaining_cells=remaining_cells,
+        puzzle_id=puzzle_id,
+        grid_spec=grid_spec,
+        raw_lines=raw_lines + tag_lines,
+    )

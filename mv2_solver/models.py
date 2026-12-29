@@ -1,0 +1,190 @@
+"""Core domain models shared across vision, solver, Win32, and controller."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from enum import Enum
+
+
+class RuleId(str, Enum):
+    R = "R"
+    V = "V"
+    R2A = "2A"
+    R2B = "2B"
+    R2C = "2C"
+    R2D = "2D"
+    R2E = "2E"
+    R2F = "2F"
+    R2G = "2G"
+    R2H = "2H"
+    R2L = "2L"
+    R2M = "2M"
+    R2P = "2P"
+    R2S = "2S"
+    R2T = "2T"
+    R2X = "2X"
+
+
+VALID_RULE_CODES: dict[str, RuleId] = {r.value: r for r in RuleId}
+BOARD_RULE_CODES: frozenset[RuleId] = frozenset(r for r in RuleId if r != RuleId.R)
+
+
+class DialogKind(str, Enum):
+    NONE = "NONE"
+    FAILURE = "FAILURE"
+    PERFECT_CLEAR = "PERFECT_CLEAR"
+
+
+class GameStatus(str, Enum):
+    PLAYING = "PLAYING"
+    SOLVED = "SOLVED"
+    PERFECT_CLEAR = "PERFECT_CLEAR"
+    FAILURE = "FAILURE"
+
+
+class CellState(str, Enum):
+    UNREVEALED = "UNREVEALED"
+    FLAG = "FLAG"
+    CLUE = "CLUE"
+    HIDDEN_CLUE = "HIDDEN_CLUE"
+    UNKNOWN = "UNKNOWN"
+
+
+class Action(str, Enum):
+    REVEAL = "REVEAL"
+    FLAG = "FLAG"
+    SECONDARY_REJECT = "SECONDARY_REJECT"
+    SECONDARY_LOCK = "SECONDARY_LOCK"
+
+
+@dataclass(frozen=True)
+class Rect:
+    x: int
+    y: int
+    w: int
+    h: int
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return (self.x + self.w // 2, self.y + self.h // 2)
+
+    def offset(self, dx: int, dy: int) -> Rect:
+        return Rect(self.x + dx, self.y + dy, self.w, self.h)
+
+
+@dataclass(frozen=True)
+class GridGeometry:
+    rows: int
+    cols: int
+    x_lines: list[int]
+    y_lines: list[int]
+
+    def cell_rect(self, r: int, c: int) -> Rect:
+        x0, x1 = self.x_lines[c], self.x_lines[c + 1]
+        y0, y1 = self.y_lines[r], self.y_lines[r + 1]
+        return Rect(x0, y0, x1 - x0, y1 - y0)
+
+    def cell_center(self, r: int, c: int) -> tuple[int, int]:
+        return self.cell_rect(r, c).center
+
+    def offset(self, dx: int, dy: int) -> GridGeometry:
+        return GridGeometry(
+            rows=self.rows,
+            cols=self.cols,
+            x_lines=[x + dx for x in self.x_lines],
+            y_lines=[y + dy for y in self.y_lines],
+        )
+
+
+@dataclass
+class Cell:
+    row: int
+    col: int
+    state: CellState
+    clue_value: int | None = None
+    raw_text: str = ""
+    colored: bool = False
+    dimmed: bool = False
+    clue_pair: tuple[int, int] | None = None
+    clue_letter: str | None = None
+    liar_marked: bool = False
+
+
+@dataclass
+class Board:
+    rows: int
+    cols: int
+    cells: list[list[Cell]]
+    geometry: GridGeometry | None = None
+    is_checkerboard: bool = False
+
+    def cell(self, r: int, c: int) -> Cell:
+        return self.cells[r][c]
+
+    def count_state(self, state: CellState) -> int:
+        return sum(1 for row in self.cells for c in row if c.state == state)
+
+    def to_ascii(self) -> str:
+        lines: list[str] = []
+        for r in range(self.rows):
+            parts: list[str] = []
+            for c in range(self.cols):
+                cell = self.cells[r][c]
+                if cell.state == CellState.UNREVEALED:
+                    sym = "."
+                elif cell.state == CellState.FLAG:
+                    sym = "F"
+                elif cell.state == CellState.HIDDEN_CLUE:
+                    sym = "?"
+                elif cell.state == CellState.CLUE:
+                    if cell.clue_value is not None:
+                        sym = str(cell.clue_value)
+                    elif cell.raw_text:
+                        sym = cell.raw_text
+                    else:
+                        sym = "C"
+                else:
+                    sym = "*"
+                parts.append(f"{sym:>3}")
+            lines.append("".join(parts))
+        return "\n".join(lines)
+
+
+@dataclass
+class HudInfo:
+    rules: list[RuleId] = field(default_factory=list)
+    has_coloring: bool = False
+    total_mines: int | None = None
+    remaining_mines: int | None = None
+    remaining_cells: int | None = None
+    puzzle_id: str | None = None
+    grid_spec: tuple[int, int] | None = None
+    raw_lines: list[str] = field(default_factory=list)
+
+
+@dataclass
+class DialogInfo:
+    kind: DialogKind = DialogKind.NONE
+    header_text: str = ""
+    modal_rect: Rect | None = None
+    buttons: dict[str, Rect] = field(default_factory=dict)
+
+
+@dataclass
+class GameState:
+    status: GameStatus
+    dialog: DialogInfo
+    hud: HudInfo
+    board: Board | None = None
+    secondary_board: Board | None = None
+    image_size: tuple[int, int] = (0, 0)
+    canvas_offset: tuple[int, int] = (0, 0)
+
+
+@dataclass(frozen=True)
+class Move:
+    row: int
+    col: int
+    action: Action
+    board_target: str = "primary"
+    reason: str = ""

@@ -1,0 +1,60 @@
+# `mv2_solver` — 14 Minesweeper Variants 2 Solver
+
+Pure-Python Windows automation and deterministic constraint-satisfaction solver for **14 Minesweeper Variants 2**.
+
+Currently implements the full Win32 capture/input pipeline, resolution-independent vision engine, modal dialog detection, composable solver framework, and **Phase 1 rules: `[R]` Mine Count, `[V]` Vanilla, and `[2G]` Group**.
+
+See [DESIGN.md](DESIGN.md) for the complete architecture and specifications for all 15 rules.
+
+## Installation (Windows / Linux)
+
+```bash
+pip install -r requirements.txt
+pip install -e .
+```
+
+## CLI Usage
+
+### Inspect an offline screenshot (works on Linux/macOS/Windows)
+
+```bash
+python -m mv2_solver inspect rules2/2g-board.png
+python -m mv2_solver inspect rules2/failure.png
+python -m mv2_solver inspect rules2/perfectclear.png
+```
+
+### Solve live on Windows
+
+Open **14 Minesweeper Variants 2** to a supported board (`[V]` or `[2G]`), then run:
+
+```bash
+# Dry-run: read screen and print deduced moves without clicking
+python -m mv2_solver solve --dry-run
+
+# Single-move mode (clicks one safe move at a time, then re-reads)
+python -m mv2_solver solve --mode single
+
+# Batch mode (executes all currently provable moves per screenshot)
+python -m mv2_solver solve --mode batch --click-delay 0.15 --debug-dir debug_caps
+```
+
+Press **`ESC`** at any time during live solving to abort cleanly.
+
+### Capture a diagnostic screenshot on Windows
+
+```bash
+python -m mv2_solver capture snapshot.png
+```
+
+## Running Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## Bundling as a Windows `.exe`
+
+```bash
+pip install pyinstaller
+pyinstaller --onefile --name mv2-solver --add-data "mv2_solver/vision/glyph_templates.json;mv2_solver/vision" -m mv2_solver
+```

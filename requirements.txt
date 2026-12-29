@@ -1,0 +1,5 @@
+Pillow>=10.0.0
+
+# Optional future dependencies:
+# ortools>=9.8.0     # Optional CP-SAT backend for hard multi-rule / 2E / 2L boards
+# pyinstaller>=6.0   # Optional Windows standalone .exe bundler

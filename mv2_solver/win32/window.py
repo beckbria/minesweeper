@@ -105,40 +105,100 @@ def get_client_rect_screen(hwnd: int) -> Rect:
     return Rect(pt.x, pt.y, rect.right - rect.left, rect.bottom - rect.top)
 
 
+MV1_CAPTION = "Minesweeper Variants"
+MV2_CAPTION = "Minesweeper Variants 2"
+
+
+def _is_mv2_caption(title: str) -> bool:
+    return title == MV2_CAPTION or title.startswith(MV2_CAPTION)
+
+
+def _is_mv1_caption(title: str) -> bool:
+    return (title == MV1_CAPTION or title.startswith(MV1_CAPTION)) and not _is_mv2_caption(title)
+
+
+def _select_game_window(
+    candidates: list[tuple[int, str, str]],
+    class_name: str = "Engine",
+    caption: str | None = None,
+    game: int | None = None,
+) -> tuple[int, str]:
+    """Select a single game window from `(hwnd, class_name, title)` candidates."""
+    if game not in (None, 1, 2):
+        raise Win32Error(f"Unsupported game version {game!r}; expected 1, 2, or None.")
+
+    same_class = [(hwnd, title) for hwnd, cls, title in candidates if cls == class_name]
+
+    if caption is not None:
+        exact = [(h, t) for h, t in same_class if t == caption]
+        matches = exact if exact else [(h, t) for h, t in same_class if t.startswith(caption)]
+    elif game == 1:
+        exact = [(h, t) for h, t in same_class if t == MV1_CAPTION]
+        matches = exact if exact else [(h, t) for h, t in same_class if _is_mv1_caption(t)]
+    elif game == 2:
+        exact = [(h, t) for h, t in same_class if t == MV2_CAPTION]
+        matches = exact if exact else [(h, t) for h, t in same_class if _is_mv2_caption(t)]
+    else:
+        matches = [(h, t) for h, t in same_class if _is_mv1_caption(t) or _is_mv2_caption(t)]
+
+    if not matches:
+        if caption is not None:
+            desc = f"class={class_name!r}, caption={caption!r}"
+        elif game is not None:
+            target = MV1_CAPTION if game == 1 else MV2_CAPTION
+            desc = f"game={game}, class={class_name!r}, caption={target!r}"
+        else:
+            desc = f"class={class_name!r}, caption={MV1_CAPTION!r} or {MV2_CAPTION!r}"
+        raise Win32Error(f"Could not find game window ({desc}).")
+
+    if len(matches) > 1:
+        titles = [t for _, t in matches]
+        if caption is None and game is None:
+            raise Win32Error(
+                f"Multiple Minesweeper Variants windows found: {titles!r}. "
+                "Specify --game 1 or --game 2 (or --caption) to choose one."
+            )
+        raise Win32Error(
+            f"Multiple matching game windows found: {titles!r}. "
+            "Close extra windows or specify an exact --caption."
+        )
+
+    return matches[0]
+
+
 def find_game_window(
     class_name: str = "Engine",
-    caption: str = "Minesweeper Variants 2",
+    caption: str | None = None,
+    game: int | None = None,
 ) -> WindowInfo:
-    """Locate the game window by class name and caption (exact, then prefix match)."""
+    """Locate the game window by class name and caption or game version (1 or 2).
+
+    When neither `caption` nor `game` is provided, automatically finds a single
+    window matching either MV1 (`"Minesweeper Variants"`) or MV2
+    (`"Minesweeper Variants 2"`), raising `Win32Error` if multiple are found.
+    """
     _require_windows()
-    hwnd = int(user32.FindWindowW(class_name, caption) or 0)
-    found_caption = caption
+    candidates: list[tuple[int, str, str]] = []
+    cls_buf = ctypes.create_unicode_buffer(256)
+    txt_buf = ctypes.create_unicode_buffer(512)
 
-    if not hwnd:
-        matches: list[tuple[int, str]] = []
-        cls_buf = ctypes.create_unicode_buffer(256)
-        txt_buf = ctypes.create_unicode_buffer(512)
-
-        def _enum_cb(h: int, _lp: int) -> bool:
-            if not user32.IsWindowVisible(h):
-                return True
-            user32.GetClassNameW(h, cls_buf, len(cls_buf))
-            if cls_buf.value != class_name:
-                return True
-            user32.GetWindowTextW(h, txt_buf, len(txt_buf))
-            if txt_buf.value.startswith(caption):
-                matches.append((int(h), txt_buf.value))
-                return False
+    def _enum_cb(h: int, _lp: int) -> bool:
+        if not user32.IsWindowVisible(h):
             return True
+        user32.GetClassNameW(h, cls_buf, len(cls_buf))
+        if cls_buf.value != class_name:
+            return True
+        user32.GetWindowTextW(h, txt_buf, len(txt_buf))
+        candidates.append((int(h), cls_buf.value, txt_buf.value))
+        return True
 
-        user32.EnumWindows(_WNDENUMPROC(_enum_cb), 0)
-        if matches:
-            hwnd, found_caption = matches[0]
-
-    if not hwnd:
-        raise Win32Error(
-            f"Could not find game window (class={class_name!r}, caption={caption!r})."
-        )
+    user32.EnumWindows(_WNDENUMPROC(_enum_cb), 0)
+    hwnd, found_caption = _select_game_window(
+        candidates,
+        class_name=class_name,
+        caption=caption,
+        game=game,
+    )
 
     client_rect = get_client_rect_screen(hwnd)
     return WindowInfo(

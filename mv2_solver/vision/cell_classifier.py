@@ -6,10 +6,13 @@ import re
 
 from PIL import Image
 
-from mv2_solver.models import Board, Cell, CellState, GridGeometry, RuleId
+from mv2_solver.models import Board, Cell, CellState, GridGeometry, RuleId, VALID_RULE_CODES
+from mv2_solver.solver.rules.mv1_ring_clues import VALID_WALL_TUPLES
 from mv2_solver.vision.glyphs import (
+    find_text_lines,
     recognize_board_glyph,
     recognize_board_letter,
+    recognize_hash_subscript,
     segment_text_line,
 )
 
@@ -32,6 +35,230 @@ def _achievable_product_squares(rows: int, cols: int) -> set[int]:
     return out
 
 
+def _crop_tight_fg(gray: Image.Image, thresh: int = 30) -> Image.Image | None:
+    """Tightly crop a grayscale foreground image to pixels above `thresh`."""
+    gw, gh = gray.size
+    if gw <= 0 or gh <= 0:
+        return None
+    raw = gray.tobytes()
+    min_x, min_y, max_x, max_y = gw, gh, -1, -1
+    for y in range(gh):
+        off = y * gw
+        for x in range(gw):
+            if raw[off + x] > thresh:
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+    if max_x < min_x:
+        return None
+    return gray.crop((min_x, min_y, max_x + 1, max_y + 1))
+
+
+def _parse_single_digit_clue(fg_tight: Image.Image) -> int | None:
+    ch, score = recognize_board_glyph(fg_tight, allow_question=False)
+    if ch.isdigit() and score > 0.35:
+        return int(ch)
+    return None
+
+
+def _parse_multi_digit_clue(fg_tight: Image.Image, max_val: int) -> int | None:
+    for split_th in (80, 110, 135):
+        boxes = segment_text_line(fg_tight, thresh=80, do_strip=False, split_thresh=split_th)
+        if len(boxes) == 2:
+            d1, s1 = recognize_board_glyph(fg_tight.crop(boxes[0]), allow_question=False)
+            d2, s2 = recognize_board_glyph(fg_tight.crop(boxes[1]), allow_question=False)
+            if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
+                val = int(d1 + d2)
+                if 10 <= val <= max_val:
+                    return val
+    return _parse_single_digit_clue(fg_tight)
+
+
+def _parse_wall_clue(fg_tight: Image.Image) -> tuple[int, ...] | None:
+    """Parse MV1 `[W]` Wall clue (1 or 2 rows, 1..4 digits) with exact ring-tuple guard."""
+    fh = fg_tight.size[1]
+    row_spans = find_text_lines(
+        fg_tight, thresh=55, min_line_height=max(4, int(fh * 0.16))
+    )
+    if not (1 <= len(row_spans) <= 2):
+        return None
+    digits: list[int] = []
+    for ry0, ry1 in row_spans:
+        row_im = fg_tight.crop((0, ry0, fg_tight.size[0], ry1))
+        parsed_row: list[int] | None = None
+        for split_th in (65, 90, 115, 140):
+            boxes = segment_text_line(
+                row_im, thresh=50, do_strip=False, split_thresh=split_th
+            )
+            if not (1 <= len(boxes) <= 3):
+                continue
+            cand: list[int] = []
+            ok = True
+            for box in boxes:
+                d_ch, d_sc = recognize_board_glyph(
+                    row_im.crop(box), allow_question=False
+                )
+                if not d_ch.isdigit() or d_sc <= 0.35:
+                    ok = False
+                    break
+                cand.append(int(d_ch))
+            if ok and cand:
+                parsed_row = cand
+                break
+        if parsed_row is None:
+            return None
+        digits.extend(parsed_row)
+    if not (1 <= len(digits) <= 4):
+        return None
+    wt = tuple(sorted(digits))
+    if wt not in VALID_WALL_TUPLES:
+        return None
+    return wt
+
+
+def _parse_eyesight_prime_clue(
+    fg_tight: Image.Image, max_diff: int
+) -> tuple[int, str | None] | None:
+    """Parse MV1 `[E']` Eyesight' clue: `(diff, 'H'|'V'|None)`."""
+    fw, fh = fg_tight.size
+    v_lines = find_text_lines(
+        fg_tight, thresh=55, min_line_height=max(4, int(fh * 0.15))
+    )
+    if len(v_lines) == 2:
+        top_im = _crop_tight_fg(fg_tight.crop((0, v_lines[0][0], fw, v_lines[0][1])))
+        bot_im = _crop_tight_fg(fg_tight.crop((0, v_lines[1][0], fw, v_lines[1][1])))
+        if top_im is not None and bot_im is not None:
+            if top_im.size[0] / max(1, top_im.size[1]) > 1.25:
+                d_ch, d_sc = recognize_board_glyph(bot_im, allow_question=False)
+                if d_ch.isdigit() and d_sc > 0.35:
+                    d = int(d_ch)
+                    if 1 <= d <= max_diff:
+                        return (d, "H")
+    for split_th in (65, 95, 120):
+        boxes = segment_text_line(
+            fg_tight, thresh=55, do_strip=False, split_thresh=split_th
+        )
+        if len(boxes) == 2:
+            b0, b1 = boxes[0], boxes[1]
+            lw = b0[2] - b0[0]
+            lh = b0[3] - b0[1]
+            if lw / max(1, lh) < 0.85:
+                d_ch, d_sc = recognize_board_glyph(
+                    fg_tight.crop(b1), allow_question=False
+                )
+                if d_ch.isdigit() and d_sc > 0.35:
+                    d = int(d_ch)
+                    if 1 <= d <= max_diff:
+                        return (d, "V")
+    if len(v_lines) == 1:
+        ch_d, sc_d = recognize_board_glyph(fg_tight, allow_question=False)
+        if ch_d == "0" and sc_d > 0.40:
+            return (0, None)
+    return None
+
+
+def _extract_hash_subscript_and_main(
+    fg_full: Image.Image,
+) -> tuple[Image.Image | None, Image.Image | None]:
+    """Split a normalized `[#]` cell foreground image into `(subscript_crop, main_crop)`."""
+    iw, ih = fg_full.size
+    raw = fg_full.tobytes()
+    sx0, sy0 = int(iw * 0.66), int(ih * 0.755)
+    sw, sh = iw - sx0, ih - sy0
+    if sw <= 2 or sh <= 2:
+        return None, None
+    # Build subscript mask while stripping any horizontal main-digit bar that
+    # leaks across x=sx0 in the upper band (y < 0.795 * ih, e.g. bottom of '2'/'3').
+    leak_y_end = int(ih * 0.795)
+    sub_mask = [
+        1 if raw[(sy0 + y) * iw + (sx0 + x)] > 30 else 0
+        for y in range(sh)
+        for x in range(sw)
+    ]
+    for y in range(min(sh, max(0, leak_y_end - sy0))):
+        gy = sy0 + y
+        if raw[gy * iw + sx0 - 1] > 30 or raw[gy * iw + sx0] > 30:
+            row_off = y * sw
+            x = 0
+            while x < sw and sub_mask[row_off + x]:
+                sub_mask[row_off + x] = 0
+                x += 1
+    vis = [0] * (sw * sh)
+    keep_boxes: list[tuple[int, int, int, int]] = []
+    all_comps: list[tuple[int, int, int, int, int]] = []
+    for idx in range(sw * sh):
+        if sub_mask[idx] and not vis[idx]:
+            st = [idx]
+            vis[idx] = 1
+            mnx, mny, mxx, mxy, area = sw, sh, -1, -1, 0
+            while st:
+                cur = st.pop()
+                area += 1
+                py, px = divmod(cur, sw)
+                if px < mnx:
+                    mnx = px
+                if px > mxx:
+                    mxx = px
+                if py < mny:
+                    mny = py
+                if py > mxy:
+                    mxy = py
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        nx, ny = px + dx, py + dy
+                        if 0 <= nx < sw and 0 <= ny < sh:
+                            ni = ny * sw + nx
+                            if sub_mask[ni] and not vis[ni]:
+                                vis[ni] = 1
+                                st.append(ni)
+            if area >= 6:
+                all_comps.append((mnx, mny, mxx + 1, mxy + 1, area))
+                if sy0 + mxy + 1 >= ih * 0.88:
+                    keep_boxes.append((mnx, mny, mxx + 1, mxy + 1))
+    if not keep_boxes and all_comps:
+        best = max(all_comps, key=lambda t: t[4])
+        keep_boxes.append(best[:4])
+    if not keep_boxes:
+        return None, None
+    bx0 = sx0 + min(b[0] for b in keep_boxes)
+    by0 = sy0 + min(b[1] for b in keep_boxes)
+    bx1 = sx0 + max(b[2] for b in keep_boxes)
+    by1 = sy0 + max(b[3] for b in keep_boxes)
+    sub_buf = bytearray((bx1 - bx0) * (by1 - by0))
+    for gy in range(by0, by1):
+        my = gy - sy0
+        dst = (gy - by0) * (bx1 - bx0)
+        for gx in range(bx0, bx1):
+            mx = gx - sx0
+            if sub_mask[my * sw + mx]:
+                sub_buf[dst + (gx - bx0)] = raw[gy * iw + gx]
+    sub_crop = Image.frombytes("L", (bx1 - bx0, by1 - by0), bytes(sub_buf))
+
+    # Zero out subscript pixels plus the anti-aliased halo box around the subscript
+    # so faint halo pixels (e.g. around 'V' at 1920x1080) never stretch main_tight.
+    main_buf = bytearray(raw)
+    for my in range(sh):
+        gy = sy0 + my
+        row_off = gy * iw
+        for mx in range(sw):
+            if sub_mask[my * sw + mx]:
+                main_buf[row_off + sx0 + mx] = 0
+    hx0 = bx0
+    hy0 = max(0, by0 - 2)
+    for gy in range(hy0, ih):
+        row_off = gy * iw
+        for gx in range(hx0, iw):
+            main_buf[row_off + gx] = 0
+    main_im = Image.frombytes("L", (iw, ih), bytes(main_buf))
+    main_tight = _crop_tight_fg(main_im, thresh=35)
+    return sub_crop, main_tight
+
+
 def _classify_cell(
     rgb_im: Image.Image,
     grid: GridGeometry,
@@ -45,7 +272,15 @@ def _classify_cell(
     rect = grid.cell_rect(r, c)
     is_2p = RuleId.R2P in rules
     is_2l = RuleId.R2L in rules
-    if is_2p:
+    is_hash = RuleId.HASH in rules
+    is_tight_mv1 = any(
+        rid in rules
+        for rid in (RuleId.HASH, RuleId.W, RuleId.E_PRIME, RuleId.E, RuleId.M)
+    )
+    if is_tight_mv1:
+        pad_x = max(3, int(rect.w * 0.05))
+        pad_y = max(3, int(rect.h * 0.05))
+    elif is_2p:
         pad_x = max(2, int(rect.w * 0.04))
         pad_y = max(2, int(rect.h * 0.08))
     elif is_2l:
@@ -80,7 +315,7 @@ def _classify_cell(
         ring.append(raw_l[y * cw])
         ring.append(raw_l[y * cw + cw - 1])
     ring.sort()
-    bg_lum = ring[len(ring) // 2]
+    bg_lum = ring[len(ring) // 4] if is_hash else ring[len(ring) // 2]
     colored = has_coloring and (45 <= bg_lum <= 108)
 
     # Check yellow flag pixels
@@ -316,8 +551,189 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
-    # Rule [2A] Area: support multi-digit clues >= 10
-    if RuleId.R2A in rules:
+    # MV1 Rule [#] Hashtag: per-cell rule tag in bottom-right corner
+    if is_hash:
+        corner_x0, corner_y0 = int(cw * 0.65), int(ch * 0.75)
+        corner_px = sum(
+            1
+            for y in range(corner_y0, ch)
+            for x in range(corner_x0, cw)
+            if fg_bytes[y * cw + x] > 30
+        )
+        if corner_px < max(8, int(cw * ch * 0.005)):
+            ch_q, score_q = recognize_board_glyph(fg_tight, allow_question=True)
+            if ch_q == "?" and score_q > 0.35:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.HIDDEN_CLUE,
+                    raw_text="?",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text=ch_q,
+                colored=colored,
+                dimmed=dimmed,
+            )
+        sub_crop, main_tight = _extract_hash_subscript_and_main(fg_full)
+        if sub_crop is None or main_tight is None:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text="hash_split_fail",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        sub_ch, sub_sc = recognize_hash_subscript(sub_crop)
+        if not sub_ch or sub_sc <= 0.35 or sub_ch not in VALID_RULE_CODES:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text=f"sub:{sub_ch}",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        cell_rule = VALID_RULE_CODES[sub_ch]
+        if cell_rule == RuleId.W:
+            wt = _parse_wall_clue(main_tight)
+            if wt is not None:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    wall_lengths=wt,
+                    cell_rule=RuleId.W,
+                    raw_text=f"{' '.join(str(d) for d in wt)}_W",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+        elif cell_rule == RuleId.E:
+            val = _parse_multi_digit_clue(main_tight, max_val=grid.rows + grid.cols - 1)
+            if val is not None:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=val,
+                    cell_rule=RuleId.E,
+                    raw_text=f"{val}_E",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+        elif cell_rule == RuleId.M:
+            val = _parse_multi_digit_clue(main_tight, max_val=12)
+            if val is not None:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=val,
+                    cell_rule=RuleId.M,
+                    raw_text=f"{val}_M",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+        else:
+            val = _parse_single_digit_clue(main_tight)
+            if val is not None:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=val,
+                    cell_rule=cell_rule,
+                    raw_text=f"{val}_{sub_ch}",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text=f"main_{sub_ch}",
+            colored=colored,
+            dimmed=dimmed,
+        )
+
+    # MV1 Rule [W] Wall: 1..2 rows of cyclic run lengths
+    if RuleId.W in rules:
+        ch_q, score_q = recognize_board_glyph(fg_tight, allow_question=True)
+        if ch_q == "?" and score_q > 0.35:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.HIDDEN_CLUE,
+                raw_text="?",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        wt = _parse_wall_clue(fg_tight)
+        if wt is not None:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.CLUE,
+                wall_lengths=wt,
+                raw_text=" ".join(str(d) for d in wt),
+                colored=colored,
+                dimmed=dimmed,
+            )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text=ch_q,
+            colored=colored,
+            dimmed=dimmed,
+        )
+
+    # MV1 Rule [E'] Eyesight': arrow (`↔` top / `↕` left) + digit, or `0`
+    # Check E' BEFORE '?' because `↔1` has a horizontal gap between `↔` and `1`
+    # that mimics the two-row topology of `?`.
+    if RuleId.E_PRIME in rules:
+        res = _parse_eyesight_prime_clue(
+            fg_tight, max_diff=max(grid.rows, grid.cols) * 2
+        )
+        if res is not None:
+            val, cdir = res
+            prefix = "↕" if cdir == "V" else ("↔" if cdir == "H" else "")
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.CLUE,
+                clue_value=val,
+                clue_dir=cdir,
+                raw_text=f"{prefix}{val}",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        ch_q, score_q = recognize_board_glyph(fg_tight, allow_question=True)
+        if ch_q == "?" and score_q > 0.35:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.HIDDEN_CLUE,
+                raw_text="?",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text=ch_q,
+            colored=colored,
+            dimmed=dimmed,
+        )
+
+    # Rule [2A] Area, MV1 [E] Eyesight, MV1 [M] Multiple: support multi-digit clues >= 10
+    if any(rid in rules for rid in (RuleId.R2A, RuleId.E, RuleId.M)):
         ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
         if ch_q == "?" and score_q > 0.35:
             return Cell(
@@ -328,21 +744,26 @@ def _classify_cell(
                 colored=colored,
                 dimmed=dimmed,
             )
-        for split_th in (80, 110, 135):
-            boxes = segment_text_line(fg_tight, thresh=80, do_strip=False, split_thresh=split_th)
-            if len(boxes) == 2:
-                d1, s1 = recognize_board_glyph(fg_tight.crop(boxes[0]), allow_question=False)
-                d2, s2 = recognize_board_glyph(fg_tight.crop(boxes[1]), allow_question=False)
-                if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
-                    return Cell(
-                        row=r,
-                        col=c,
-                        state=CellState.CLUE,
-                        clue_value=int(d1 + d2),
-                        raw_text=f"{d1}{d2}",
-                        colored=colored,
-                        dimmed=dimmed,
-                    )
+        max_v = 64 if RuleId.R2A in rules else (grid.rows + grid.cols - 1 if RuleId.E in rules else 12)
+        val = _parse_multi_digit_clue(fg_tight, max_val=max_v)
+        if val is not None:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.CLUE,
+                clue_value=val,
+                raw_text=str(val),
+                colored=colored,
+                dimmed=dimmed,
+            )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text=ch_q,
+            colored=colored,
+            dimmed=dimmed,
+        )
 
     ch_pred, score = recognize_board_glyph(fg_tight)
     if ch_pred == "?" and score > 0.35:

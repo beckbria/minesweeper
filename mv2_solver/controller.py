@@ -27,9 +27,14 @@ class GameBackend(Protocol):
 
 
 class Win32Backend:
-    """Live Windows backend targeting `Minesweeper Variants 2` (class `Engine`)."""
+    """Live Windows backend targeting `Minesweeper Variants` (MV1) or `Minesweeper Variants 2` (MV2)."""
 
-    def __init__(self, class_name: str = "Engine", caption: str = "Minesweeper Variants 2") -> None:
+    def __init__(
+        self,
+        class_name: str = "Engine",
+        caption: str | None = None,
+        game: int | None = None,
+    ) -> None:
         from mv2_solver.win32.window import (
             bring_to_foreground,
             enable_dpi_awareness,
@@ -37,7 +42,7 @@ class Win32Backend:
         )
 
         enable_dpi_awareness()
-        self.window = find_game_window(class_name=class_name, caption=caption)
+        self.window = find_game_window(class_name=class_name, caption=caption, game=game)
         bring_to_foreground(self.window.hwnd)
         time.sleep(0.1)
 
@@ -88,13 +93,21 @@ def _cell_symbol(cell: Cell) -> str:
     if cell.state == CellState.SECONDARY_LOCKED:
         return "O"
     if cell.state == CellState.CLUE:
-        if cell.liar_marked and cell.clue_value is not None:
-            return f"{cell.clue_value}±"
-        if cell.clue_letter:
-            return cell.clue_letter
-        if cell.clue_value is not None:
-            return str(cell.clue_value)
-        return cell.raw_text or "C"
+        if cell.wall_lengths is not None:
+            base = "/".join(str(x) for x in cell.wall_lengths)
+        elif cell.clue_dir == "V" and cell.clue_value is not None:
+            base = f"↕{cell.clue_value}"
+        elif cell.clue_dir == "H" and cell.clue_value is not None:
+            base = f"↔{cell.clue_value}"
+        elif cell.liar_marked and cell.clue_value is not None:
+            base = f"{cell.clue_value}±"
+        elif cell.clue_letter:
+            base = cell.clue_letter
+        elif cell.clue_value is not None:
+            base = str(cell.clue_value)
+        else:
+            base = cell.raw_text or "C"
+        return f"{base}_{cell.cell_rule.value}" if cell.cell_rule is not None else base
     return f"UNKNOWN({cell.raw_text!r})"
 
 
@@ -113,6 +126,9 @@ def _diff_boards(prev: Board, curr: Board) -> list[str]:
                 or old.product_sq != new.product_sq
                 or old.clue_letter != new.clue_letter
                 or old.liar_marked != new.liar_marked
+                or old.wall_lengths != new.wall_lengths
+                or old.clue_dir != new.clue_dir
+                or old.cell_rule != new.cell_rule
                 or old.raw_text != new.raw_text
             ):
                 new_sym = _cell_symbol(new)

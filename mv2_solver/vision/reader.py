@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PIL import Image
 
-from mv2_solver.models import DialogKind, GameState, GameStatus
+from mv2_solver.models import CellState, DialogKind, GameState, GameStatus
 from mv2_solver.vision.board_detector import detect_grids, normalize_canvas
 from mv2_solver.vision.cell_classifier import classify_board, classify_secondary_board
 from mv2_solver.vision.dialog import detect_dialog
@@ -76,7 +76,17 @@ class ScreenReader:
             if off_x or off_y:
                 secondary_board.geometry = secondary_grid.offset(off_x, off_y)
 
-        if yellow_next and hud.remaining_mines == 0 and hud.remaining_cells == 0:
+        board_all_resolved = (
+            primary_board is not None
+            and primary_board.count_state(CellState.UNREVEALED) == 0
+            and primary_board.count_state(CellState.UNKNOWN) == 0
+            and hud.remaining_mines in (0, None)
+            and hud.remaining_cells in (0, None)
+        )
+        if yellow_next and (
+            (hud.remaining_mines == 0 and hud.remaining_cells == 0)
+            or board_all_resolved
+        ):
             status = GameStatus.SOLVED
         else:
             status = GameStatus.PLAYING

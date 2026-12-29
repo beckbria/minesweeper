@@ -30,6 +30,7 @@ class GlyphBank:
         self.hud: list[_Template] = self._build(data["hud"])
         self.board: list[_Template] = self._build(data["board"])
         self.board_letters: list[_Template] = self._build(data.get("board_letters", {}))
+        self.hash_subscripts: list[_Template] = self._build(data.get("hash_subscripts", {}))
 
     @staticmethod
     def _build(raw_map: dict[str, dict]) -> list[_Template]:
@@ -353,6 +354,19 @@ def recognize_board_letter(
         templates,
         size=bank.size,
         hole_weight=0.20,
+        aspect_weight=0.22,
+        use_topology_override=False,
+    )
+
+
+def recognize_hash_subscript(sub_fg_img: Image.Image) -> tuple[str, float]:
+    """Recognize a bottom-right subscript rule tag ('V','M','L','W','N','X','P','E') for Rule [#]."""
+    bank = get_glyph_bank()
+    return _match_templates(
+        sub_fg_img,
+        bank.hash_subscripts,
+        size=bank.size,
+        hole_weight=0.16,
         aspect_weight=0.22,
         use_topology_override=False,
     )

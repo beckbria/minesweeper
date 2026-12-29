@@ -1,10 +1,13 @@
-# `mv2_solver` — 14 Minesweeper Variants 2 Solver
+# `mv2_solver` — 14 Minesweeper Variants (1 & 2) Solver
 
-Pure-Python Windows automation and deterministic constraint-satisfaction solver for **14 Minesweeper Variants 2**.
+Pure-Python Windows automation and deterministic constraint-satisfaction solver for **14 Minesweeper Variants (MV1)** and **14 Minesweeper Variants 2 (MV2)**.
 
-Currently implements the full Win32 capture/input pipeline, resolution-independent vision engine, modal dialog detection, composable solver framework, dual-board secondary interaction (`SECONDARY_REJECT` / `SECONDARY_LOCK`), and **all 16 rules: `[R]`, `[V]`, `[2A]`, `[2B]`, `[2C]`, `[2D]`, `[2E]`, `[2F]`, `[2G]`, `[2H]`, `[2L]`, `[2M]`, `[2P]`, `[2S]`, `[2T]`, `[2X]`** (including multi-rule combinations such as `[2G][2X]` and `[2H][2P]`).
+Currently implements the full Win32 capture/input pipeline (with automatic window detection across both games), resolution-independent vision engine, modal dialog detection, composable solver framework, dual-board secondary interaction (`SECONDARY_REJECT` / `SECONDARY_LOCK`), and **all rules for both games**:
+- **Shared**: `[R]`, `[V]`
+- **MV1 (24 rules)**: `[A]`, `[B]`, `[C]`, `[D]`, `[D']`, `[E]`, `[E']`, `[H]`, `[K]`, `[L]`, `[M]`, `[N]`, `[O]`, `[P]`, `[Q]`, `[S]`, `[T]`, `[T']`, `[U]`, `[W]`, `[W']`, `[X]`, `[X']`, `[#]` (including `+` multi-rule, `#` per-cell rule, `+#` combined, and `!` harder-difficulty puzzles)
+- **MV2 (14 rules)**: `[2A]`, `[2B]`, `[2C]`, `[2D]`, `[2E]`, `[2F]`, `[2G]`, `[2H]`, `[2L]`, `[2M]`, `[2P]`, `[2S]`, `[2T]`, `[2X]` (including multi-rule combinations such as `[2G][2X]` and `[2H][2P]`)
 
-See [DESIGN.md](DESIGN.md) for the complete architecture and specifications for all 15 rules.
+See [DESIGN.md](DESIGN.md) for the complete architecture and rule specifications.
 
 ## Installation (Windows / Linux)
 
@@ -18,6 +21,7 @@ pip install -e .
 ### Inspect an offline screenshot (works on Linux/macOS/Windows)
 
 ```bash
+python -m mv2_solver inspect rules1/hash-plus-board.png
 python -m mv2_solver inspect rules2/2g-board.png
 python -m mv2_solver inspect rules2/failure.png
 python -m mv2_solver inspect rules2/perfectclear.png
@@ -25,11 +29,18 @@ python -m mv2_solver inspect rules2/perfectclear.png
 
 ### Solve live on Windows
 
-Open **14 Minesweeper Variants 2** to a supported board (`[V]` or `[2G]`), then run:
+Open **14 Minesweeper Variants** (`"Minesweeper Variants"`, class `"Engine"`) or **14 Minesweeper Variants 2** (`"Minesweeper Variants 2"`, class `"Engine"`) to a supported board, then run:
 
 ```bash
-# Dry-run: read screen and print deduced moves without clicking
+# Auto-detects whichever game window is open (errors if both are open)
 python -m mv2_solver solve --dry-run
+
+# Explicitly select MV1 (--game 1) or MV2 (--game 2) when both windows are open
+python -m mv2_solver solve --game 1 --mode batch
+python -m mv2_solver solve --game 2 --mode batch
+
+# Or target a window by explicit caption (mutually exclusive with --game)
+python -m mv2_solver solve --caption "Minesweeper Variants" --dry-run
 
 # Single-move mode (clicks one safe move at a time, then re-reads)
 python -m mv2_solver solve --mode single
@@ -50,6 +61,7 @@ Press **`ESC`** at any time during live solving to abort cleanly.
 
 ```bash
 python -m mv2_solver capture snapshot.png
+python -m mv2_solver capture mv1.png --game 1
 ```
 
 ## Running Tests

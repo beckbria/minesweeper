@@ -1,10 +1,13 @@
-"""Rule constraint registry for composable solving (all 16 rules supported)."""
+"""Rule constraint registry for composable solving (MV1 + MV2, all rules supported)."""
 
 from __future__ import annotations
+
+from collections import defaultdict
 
 from mv2_solver.models import CellState, GameState, RuleId
 from mv2_solver.solver.base import (
     RuleConstraint,
+    UnsatisfiableBoardError,
     UnsupportedRuleError,
     build_clue_list,
 )
@@ -15,10 +18,36 @@ from mv2_solver.solver.rules.cross_2x import Cross2XConstraint
 from mv2_solver.solver.rules.deviation_2d import Deviation2DConstraint
 from mv2_solver.solver.rules.encrypted_2e import Encrypted2EConstraint
 from mv2_solver.solver.rules.flowers_2f import Flowers2FConstraint
-from mv2_solver.solver.rules.group_2g import GROUP_SIZE, Group2GConstraint
+from mv2_solver.solver.rules.group_2g import GROUP_SIZE, DualDConstraint, Group2GConstraint
 from mv2_solver.solver.rules.horizontal_2h import Horizontal2HConstraint
 from mv2_solver.solver.rules.liar_2l import Liar2LConstraint
 from mv2_solver.solver.rules.modulo_2m import Modulo2MConstraint
+from mv2_solver.solver.rules.mv1_connectivity import ConnectedCConstraint, OutsideOConstraint
+from mv2_solver.solver.rules.mv1_eyesight import EyesightEConstraint, EyesightPrimeEConstraint
+from mv2_solver.solver.rules.mv1_local_global import (
+    AntiKnightAConstraint,
+    BalanceBConstraint,
+    BattleshipDPrimeConstraint,
+    HorizontalHConstraint,
+    QuadQConstraint,
+    TripletPrimeTConstraint,
+    TripletTConstraint,
+    UnaryUConstraint,
+)
+from mv2_solver.solver.rules.mv1_neighborhood_clues import (
+    CrossXConstraint,
+    KnightKConstraint,
+    LiarLConstraint,
+    MiniCrossXPrimeConstraint,
+    MultipleMConstraint,
+    NegationNConstraint,
+)
+from mv2_solver.solver.rules.mv1_ring_clues import (
+    LongestWallWPrimeConstraint,
+    PartitionPConstraint,
+    WallWConstraint,
+)
+from mv2_solver.solver.rules.mv1_snake import SnakeSConstraint
 from mv2_solver.solver.rules.product_2p import Product2PConstraint
 from mv2_solver.solver.rules.segment_2s import Segment2SConstraint
 from mv2_solver.solver.rules.triplet_2t import Triplet2TConstraint
@@ -28,6 +57,33 @@ IMPLEMENTED_RULES: frozenset[RuleId] = frozenset(
     {
         RuleId.R,
         RuleId.V,
+        # MV1 global
+        RuleId.A,
+        RuleId.B,
+        RuleId.C,
+        RuleId.D,
+        RuleId.D_PRIME,
+        RuleId.H,
+        RuleId.O,
+        RuleId.Q,
+        RuleId.S,
+        RuleId.T,
+        RuleId.T_PRIME,
+        RuleId.U,
+        # MV1 clue
+        RuleId.E,
+        RuleId.E_PRIME,
+        RuleId.K,
+        RuleId.L,
+        RuleId.M,
+        RuleId.N,
+        RuleId.P,
+        RuleId.W,
+        RuleId.W_PRIME,
+        RuleId.X,
+        RuleId.X_PRIME,
+        RuleId.HASH,
+        # MV2
         RuleId.R2A,
         RuleId.R2B,
         RuleId.R2C,
@@ -47,6 +103,20 @@ IMPLEMENTED_RULES: frozenset[RuleId] = frozenset(
 
 ALTERNATE_CLUE_RULES: frozenset[RuleId] = frozenset(
     {
+        # MV1
+        RuleId.E,
+        RuleId.E_PRIME,
+        RuleId.K,
+        RuleId.L,
+        RuleId.M,
+        RuleId.N,
+        RuleId.P,
+        RuleId.W,
+        RuleId.W_PRIME,
+        RuleId.X,
+        RuleId.X_PRIME,
+        RuleId.HASH,
+        # MV2
         RuleId.R2A,
         RuleId.R2D,
         RuleId.R2E,
@@ -56,6 +126,148 @@ ALTERNATE_CLUE_RULES: frozenset[RuleId] = frozenset(
         RuleId.R2X,
     }
 )
+
+
+def _colored_mask(game_state: GameState) -> list[bool]:
+    board = game_state.board
+    if board is None:
+        return []
+    return [
+        board.cell(r, c).colored
+        for r in range(board.rows)
+        for c in range(board.cols)
+    ]
+
+
+def _build_wall_clues(game_state: GameState, filter_rule: RuleId | None = None) -> list[tuple[int, tuple[int, ...]]]:
+    board = game_state.board
+    if board is None:
+        return []
+    out: list[tuple[int, tuple[int, ...]]] = []
+    for r in range(board.rows):
+        for c in range(board.cols):
+            cell = board.cell(r, c)
+            if cell.state != CellState.CLUE:
+                continue
+            if filter_rule is not None and cell.cell_rule != filter_rule:
+                continue
+            if cell.wall_lengths is None:
+                raise UnsatisfiableBoardError(
+                    f"Wall [W] clue at ({r}, {c}) missing wall_lengths (raw_text={cell.raw_text!r})"
+                )
+            out.append((r * board.cols + c, cell.wall_lengths))
+    return out
+
+
+def _build_eprime_clues(
+    game_state: GameState, filter_rule: RuleId | None = None
+) -> list[tuple[int, int, str | None]]:
+    board = game_state.board
+    if board is None:
+        return []
+    out: list[tuple[int, int, str | None]] = []
+    for r in range(board.rows):
+        for c in range(board.cols):
+            cell = board.cell(r, c)
+            if cell.state != CellState.CLUE:
+                continue
+            if filter_rule is not None and cell.cell_rule != filter_rule:
+                continue
+            if cell.clue_value is None:
+                raise UnsatisfiableBoardError(
+                    f"Eyesight' [E'] clue at ({r}, {c}) missing clue_value (raw_text={cell.raw_text!r})"
+                )
+            out.append((r * board.cols + c, cell.clue_value, cell.clue_dir))
+    return out
+
+
+def _build_hash_constraints(game_state: GameState) -> list[RuleConstraint]:
+    """Build per-cell clue constraints for MV1 `[#]` Hashtag boards."""
+    board = game_state.board
+    if board is None:
+        return []
+    rows, cols = board.rows, board.cols
+    cmask = _colored_mask(game_state)
+    by_rule: dict[RuleId, list[tuple[int, int]]] = defaultdict(list)
+    wall_by_rule: list[tuple[int, tuple[int, ...]]] = []
+    ep_by_rule: list[tuple[int, int, str | None]] = []
+
+    for r in range(rows):
+        for c in range(cols):
+            cell = board.cell(r, c)
+            if cell.state != CellState.CLUE:
+                continue
+            if cell.cell_rule is None:
+                raise UnsatisfiableBoardError(
+                    f"Hashtag [#] clue at ({r}, {c}) missing cell_rule (raw_text={cell.raw_text!r})"
+                )
+            idx = r * cols + c
+            cr = cell.cell_rule
+            if cr == RuleId.W:
+                if cell.wall_lengths is None:
+                    raise UnsatisfiableBoardError(
+                        f"Hashtag Wall clue at ({r}, {c}) missing wall_lengths"
+                    )
+                wall_by_rule.append((idx, cell.wall_lengths))
+            elif cr == RuleId.E_PRIME:
+                if cell.clue_value is None:
+                    raise UnsatisfiableBoardError(
+                        f"Hashtag Eyesight' clue at ({r}, {c}) missing clue_value"
+                    )
+                ep_by_rule.append((idx, cell.clue_value, cell.clue_dir))
+            else:
+                if cell.clue_value is None:
+                    raise UnsatisfiableBoardError(
+                        f"Hashtag [{cr.value}] clue at ({r}, {c}) missing clue_value"
+                    )
+                by_rule[cr].append((idx, cell.clue_value))
+
+    out: list[RuleConstraint] = []
+    # Order tighter constraints first for stronger branching heuristics
+    if wall_by_rule:
+        out.append(WallWConstraint(rows, cols, wall_by_rule))
+    if ep_by_rule:
+        out.append(EyesightPrimeEConstraint(rows, cols, ep_by_rule))
+    order = (
+        RuleId.E,
+        RuleId.M,
+        RuleId.V,
+        RuleId.X,
+        RuleId.X_PRIME,
+        RuleId.K,
+        RuleId.P,
+        RuleId.W_PRIME,
+        RuleId.N,
+        RuleId.L,
+    )
+    for rid in order:
+        clues = by_rule.pop(rid, None)
+        if not clues:
+            continue
+        if rid == RuleId.E:
+            out.append(EyesightEConstraint(rows, cols, clues))
+        elif rid == RuleId.M:
+            out.append(MultipleMConstraint(rows, cols, cmask, clues))
+        elif rid == RuleId.V:
+            out.append(VanillaClueConstraint(clues))
+        elif rid == RuleId.X:
+            out.append(CrossXConstraint(rows, cols, clues))
+        elif rid == RuleId.X_PRIME:
+            out.append(MiniCrossXPrimeConstraint(rows, cols, clues))
+        elif rid == RuleId.K:
+            out.append(KnightKConstraint(rows, cols, clues))
+        elif rid == RuleId.P:
+            out.append(PartitionPConstraint(rows, cols, clues))
+        elif rid == RuleId.W_PRIME:
+            out.append(LongestWallWPrimeConstraint(rows, cols, clues))
+        elif rid == RuleId.N:
+            out.append(NegationNConstraint(rows, cols, cmask, clues))
+        elif rid == RuleId.L:
+            out.append(LiarLConstraint(clues))
+    if by_rule:
+        bad = ", ".join(f"[{r.value}]" for r in by_rule)
+        raise UnsupportedRuleError(f"Unsupported per-cell Hashtag [#] rule(s): {bad}")
+    return out
 
 
 def build_constraints(game_state: GameState) -> list[RuleConstraint]:
@@ -80,6 +292,8 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
         )
 
     board = game_state.board
+    rows = board.rows if board is not None else 0
+    cols = board.cols if board is not None else 0
     constraints: list[RuleConstraint] = []
     has_2g = RuleId.R2G in active_rules
 
@@ -104,11 +318,37 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
         constraints.append(VanillaClueConstraint(build_clue_list(game_state)))
     else:
         clue_rule = active_clue_rules[0]
-        if clue_rule == RuleId.R2A:
+        if clue_rule == RuleId.HASH:
+            constraints.extend(_build_hash_constraints(game_state))
+        elif clue_rule == RuleId.E:
+            constraints.append(EyesightEConstraint(rows, cols, build_clue_list(game_state)))
+        elif clue_rule == RuleId.E_PRIME:
+            constraints.append(EyesightPrimeEConstraint(rows, cols, _build_eprime_clues(game_state)))
+        elif clue_rule == RuleId.K:
+            constraints.append(KnightKConstraint(rows, cols, build_clue_list(game_state)))
+        elif clue_rule == RuleId.L:
+            constraints.append(LiarLConstraint(build_clue_list(game_state)))
+        elif clue_rule == RuleId.M:
+            constraints.append(
+                MultipleMConstraint(rows, cols, _colored_mask(game_state), build_clue_list(game_state))
+            )
+        elif clue_rule == RuleId.N:
+            constraints.append(
+                NegationNConstraint(rows, cols, _colored_mask(game_state), build_clue_list(game_state))
+            )
+        elif clue_rule == RuleId.P:
+            constraints.append(PartitionPConstraint(rows, cols, build_clue_list(game_state)))
+        elif clue_rule == RuleId.W:
+            constraints.append(WallWConstraint(rows, cols, _build_wall_clues(game_state)))
+        elif clue_rule == RuleId.W_PRIME:
+            constraints.append(LongestWallWPrimeConstraint(rows, cols, build_clue_list(game_state)))
+        elif clue_rule == RuleId.X:
+            constraints.append(CrossXConstraint(rows, cols, build_clue_list(game_state)))
+        elif clue_rule == RuleId.X_PRIME:
+            constraints.append(MiniCrossXPrimeConstraint(rows, cols, build_clue_list(game_state)))
+        elif clue_rule == RuleId.R2A:
             constraints.append(Area2AConstraint(build_clue_list(game_state)))
         elif clue_rule == RuleId.R2D:
-            rows = board.rows if board is not None else 0
-            cols = board.cols if board is not None else 0
             constraints.append(
                 Deviation2DConstraint(rows, cols, build_clue_list(game_state))
             )
@@ -125,7 +365,32 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
 
     # Global mine-structure rules (all active structural rules stack freely)
     if board is not None:
-        rows, cols = board.rows, board.cols
+        # MV1 global rules
+        if RuleId.A in active_rules:
+            constraints.append(AntiKnightAConstraint(rows, cols))
+        if RuleId.B in active_rules:
+            constraints.append(BalanceBConstraint(rows, cols))
+        if RuleId.C in active_rules:
+            constraints.append(ConnectedCConstraint(rows, cols))
+        if RuleId.D in active_rules:
+            constraints.append(DualDConstraint())
+        if RuleId.D_PRIME in active_rules:
+            constraints.append(BattleshipDPrimeConstraint(rows, cols))
+        if RuleId.H in active_rules:
+            constraints.append(HorizontalHConstraint(rows, cols))
+        if RuleId.O in active_rules:
+            constraints.append(OutsideOConstraint(rows, cols))
+        if RuleId.Q in active_rules:
+            constraints.append(QuadQConstraint(rows, cols))
+        if RuleId.S in active_rules:
+            constraints.append(SnakeSConstraint(rows, cols))
+        if RuleId.T in active_rules:
+            constraints.append(TripletTConstraint(rows, cols))
+        if RuleId.T_PRIME in active_rules:
+            constraints.append(TripletPrimeTConstraint(rows, cols))
+        if RuleId.U in active_rules:
+            constraints.append(UnaryUConstraint(rows, cols))
+        # MV2 global rules
         if has_2g:
             constraints.append(Group2GConstraint(group_size=GROUP_SIZE))
         if RuleId.R2B in active_rules:

@@ -13,8 +13,12 @@ from typing import Iterable
 from PIL import Image, ImageDraw
 
 ROOT = Path(__file__).resolve().parent.parent
+RULES1 = ROOT / "rules1"
 RULES2 = ROOT / "rules2"
 OUT_PATH = ROOT / "mv2_solver" / "vision" / "glyph_templates.json"
+
+sys.path.insert(0, str(ROOT))
+from mv2_solver.vision.board_detector import detect_grids as mv_detect_grids
 
 TEMPLATE_SIZE = 16
 
@@ -355,6 +359,92 @@ def extract_hud_templates() -> dict[str, dict]:
             g = line_img.crop((x0, y0, x1, y1))
             buckets[ch].append((normalize_glyph(g), g.size[0] / max(1, g.size[1]), count_holes(g)))
 
+    # Additional MV1 HUD glyphs (', #, K, N, O, Q, W, U, !) from rules1/
+    mv1_hud_specs: list[tuple[str, int, str]] = [
+        ("dprime-board.png", 1, "[D']Battleship:allminesmustform1x1,1x2,1x3or1x4blocks."),
+        ("eprime-board.png", 1, "[E']Eyesight':theclueindicatesthedifferenceofnon-minesitcanseeverticallyand"),
+        ("tprime-board.png", 1, "[T']Triplet':Minesmustbeapartofrowofthreeorthogonallyor"),
+        ("wprime-board.png", 1, "[W']LongestWall:theclueindicatesthelargestlengthof"),
+        ("xprime-board.png", 1, "[X']MiniCross:theclueindicatesthenumberofminesinacross"),
+        ("hash-board.png", 1, "[#]Hashtag:cluesmayhavedifferentrules;theruleofeachclue"),
+        ("hash-plus-board.png", 2, "[#]Hashtag:cluesmayhavedifferentrules;theruleofeachclueisannotatedindividually"),
+        ("k-board.png", 1, "[K]Knight:theclueindicatesthenumberofmineswithina"),
+        ("n-board.png", 1, "[N]Negation:theclueindicatesthedifferenceinthenumberof"),
+        ("h-board.png", 1, "[H]Horizontal:Notwominescantouchhorizontally"),
+        ("o-board.png", 1, "[O]Outside:allnon-minesareorthogonallyconnectedandall"),
+        ("q-board.png", 1, "[Q]Quad:theremustbeatleast1mineinevery2x2area"),
+        ("w-board.png", 1, "[W]Wall:theclueindicatesthelengthsofconsecutiveminesin"),
+    ]
+    for fname, line_idx, text in mv1_hud_specs:
+        im, _, _ = normalize_canvas(Image.open(RULES1 / fname))
+        w, h = im.size
+        tl = im.crop((int(w * 0.01), int(h * 0.01), int(w * 0.67), int(h * 0.21))).convert("L")
+        lines = find_lines(tl)
+        if line_idx >= len(lines):
+            skipped_lines += 1
+            continue
+        ly0, ly1 = lines[line_idx]
+        line_img = tl.crop((0, ly0, tl.size[0], ly1))
+        boxes = segment_line(line_img, thresh=80, do_strip=True)
+        if len(boxes) != len(text):
+            print(f"SKIP MV1 HUD {fname} line {line_idx}: got {len(boxes)} boxes, expected {len(text)}")
+            skipped_lines += 1
+            continue
+        stripped = strip_underline(line_img)
+        used_lines += 1
+        for (x0, y0, x1, y1), ch in zip(boxes, text):
+            if ch in ("'", "#", "K", "N", "O", "Q", "W", "U"):
+                g = stripped.crop((x0, y0, x1, y1))
+                buckets[ch].append((normalize_glyph(g), g.size[0] / max(1, g.size[1]), count_holes(g)))
+
+    # Extract 'U' from u-rule.png caption ("Unary: mines must not touch each other")
+    im_ur = Image.open(RULES1 / "u-rule.png").convert("L")
+    uw, uh = im_ur.size
+    ucap = im_ur.crop((0, int(uh * 0.80), uw, int(uh * 0.98)))
+    ulines = find_lines(ucap, thresh=160)
+    if ulines:
+        ly0, ly1 = ulines[0]
+        uline = ucap.crop((0, ly0, ucap.size[0], ly1))
+        uboxes = segment_line(uline, thresh=80, do_strip=False)
+        if uboxes:
+            x0, y0, x1, y1 = uboxes[0]
+            gu = uline.crop((x0, y0, x1, y1))
+            buckets["U"].append((normalize_glyph(gu), gu.size[0] / max(1, gu.size[1]), count_holes(gu)))
+            used_lines += 1
+
+    # Extract extra '!' and prime samples from MV1 BL tags
+    mv1_bl_specs: list[tuple[str, str]] = [
+        ("s-bang-board.png", "[S]5x5-10-8523!(ExpertMode)"),
+        ("dprime-board.png", "[D']8x8-20-11690(ExpertMode)"),
+        ("eprime-board.png", "[E']8x8-26-10206(ExpertMode)"),
+        ("hash-board.png", "[#][@c]8x8-26-11524(ExpertMode)"),
+        ("tprime-board.png", "[T']8x8-26-11716(ExpertMode)"),
+        ("wprime-board.png", "[W']8x8-26-11470(ExpertMode)"),
+        ("xprime-board.png", "[X']8x8-26-9110(ExpertMode)"),
+    ]
+    for fname, text in mv1_bl_specs:
+        im, _, _ = normalize_canvas(Image.open(RULES1 / fname))
+        w, h = im.size
+        bl = im.crop((int(w * 0.048), int(h * 0.914), int(w * 0.55), int(h * 0.99))).convert("L")
+        lines = find_lines(bl, thresh=160)
+        if not lines:
+            continue
+        ly0, ly1 = lines[0]
+        line_img = bl.crop((0, ly0, bl.size[0], ly1))
+        boxes = segment_line(line_img, thresh=80, do_strip=True)
+        if len(boxes) == len(text) + 1:
+            boxes = boxes[1:]
+        if len(boxes) != len(text):
+            print(f"SKIP MV1 BL {fname}: got {len(boxes)} boxes, expected {len(text)}")
+            skipped_lines += 1
+            continue
+        stripped = strip_underline(line_img)
+        used_lines += 1
+        for (x0, y0, x1, y1), ch in zip(boxes, text):
+            if ch in ("'", "#", "!"):
+                g = stripped.crop((x0, y0, x1, y1))
+                buckets[ch].append((normalize_glyph(g), g.size[0] / max(1, g.size[1]), count_holes(g)))
+
     print(f"HUD extraction: used {used_lines} lines, skipped {skipped_lines}, chars={len(buckets)}")
     return avg_dict_templates(buckets)
 
@@ -584,16 +674,51 @@ def extract_board_templates() -> dict[str, dict]:
     else:
         print(f"WARN 2a-rule 5 grid: xs={len(axs)} ys={len(ays)}")
 
-    # Extract '7' from 2a-rule.png middle cluster? Already have v-rule '7'.
-    # Synthesize clean geometric '8' matching game stroke thickness (~6px on 64x64)
-    im8 = Image.new("L", (48, 64), 0)
-    d8 = ImageDraw.Draw(im8)
-    d8.ellipse((6, 3, 42, 33), outline=255, width=6)
-    d8.ellipse((4, 29, 44, 61), outline=255, width=6)
-    bbox8 = im8.getbbox()
-    if bbox8:
-        g8 = im8.crop(bbox8)
-        buckets["8"].append((normalize_glyph(g8), g8.size[0] / max(1, g8.size[1]), count_holes(g8)))
+    # Replace synthetic '8' with real game-rendered '8' samples from rules1/,
+    # plus additional real '5', '7', '9' samples for sharper matching.
+    mv1_board_coords: list[tuple[str, int, int, str]] = [
+        ("m-board.png", 1, 4, "8"),
+        ("m-board.png", 1, 6, "8"),
+        ("m-board.png", 6, 6, "8"),
+        ("plus-board.png", 1, 3, "8"),
+        ("m-board.png", 5, 5, "5"),
+        ("k-board.png", 3, 5, "5"),
+        ("l-board.png", 4, 1, "5"),
+        ("l-board.png", 5, 1, "5"),
+        ("m-board.png", 1, 5, "7"),
+        ("l-board.png", 6, 6, "7"),
+        ("e-board.png", 6, 4, "7"),
+        ("e-board.png", 4, 0, "9"),
+        ("e-board.png", 4, 4, "9"),
+    ]
+    mv1_cache: dict[str, tuple[Image.Image, list[int], list[int]]] = {}
+    mv1_8_samples: list[tuple[list[float], float, int]] = []
+    for fname, r, c, ch in mv1_board_coords:
+        if fname not in mv1_cache:
+            im, _, _ = normalize_canvas(Image.open(RULES1 / fname))
+            g1, _ = mv_detect_grids(im)
+            if g1 is None:
+                print(f"WARN mv1 board grid failed for {fname}")
+                continue
+            mv1_cache[fname] = (im, g1.x_lines, g1.y_lines)
+        im, xs, ys = mv1_cache[fname]
+        fg = extract_cell_fg(im, xs, ys, r, c)
+        item = (normalize_glyph(fg), fg.size[0] / max(1, fg.size[1]), count_holes(fg))
+        if ch == "8":
+            mv1_8_samples.append(item)
+        else:
+            buckets[ch].append(item)
+    if mv1_8_samples:
+        buckets["8"] = mv1_8_samples
+    else:
+        im8 = Image.new("L", (48, 64), 0)
+        d8 = ImageDraw.Draw(im8)
+        d8.ellipse((6, 3, 42, 33), outline=255, width=6)
+        d8.ellipse((4, 29, 44, 61), outline=255, width=6)
+        bbox8 = im8.getbbox()
+        if bbox8:
+            g8 = im8.crop(bbox8)
+            buckets["8"].append((normalize_glyph(g8), g8.size[0] / max(1, g8.size[1]), count_holes(g8)))
 
     print(f"Board glyph extraction: { {k: len(v) for k, v in sorted(buckets.items())} }")
     return avg_dict_templates(buckets)
@@ -683,15 +808,148 @@ def extract_board_letter_templates() -> dict[str, dict]:
     return avg_dict_templates(buckets)
 
 
+def extract_hash_subscript_crop(
+    im: Image.Image,
+    xs: list[int],
+    ys: list[int],
+    r: int,
+    c: int,
+) -> Image.Image:
+    """Extract bottom-right subscript glyph crop for MV1 `[#]` Hashtag cells."""
+    x0, x1 = xs[c], xs[c + 1]
+    y0, y1 = ys[r], ys[r + 1]
+    cw, ch = x1 - x0, y1 - y0
+    pad_x = max(3, int(cw * 0.05))
+    pad_y = max(3, int(ch * 0.05))
+    crop = im.crop((x0 + pad_x, y0 + pad_y, x1 - pad_x, y1 - pad_y)).convert("L")
+    iw, ih = crop.size
+    raw = crop.tobytes()
+    ring = []
+    for x in range(iw):
+        ring.append(raw[x])
+        ring.append(raw[(ih - 1) * iw + x])
+    for y in range(ih):
+        ring.append(raw[y * iw])
+        ring.append(raw[y * iw + iw - 1])
+    ring.sort()
+    bg_lum = ring[len(ring) // 4]
+    denom = max(1, 255 - bg_lum)
+    fg = [
+        min(255, int((v - bg_lum) * 255 / denom)) if v > bg_lum + 35 else 0
+        for v in raw
+    ]
+    sx0, sy0 = int(iw * 0.66), int(ih * 0.755)
+    sw, sh = iw - sx0, ih - sy0
+    leak_y_end = int(ih * 0.785)
+    sub_mask = [1 if fg[(sy0 + y) * iw + (sx0 + x)] > 30 else 0 for y in range(sh) for x in range(sw)]
+    for y in range(min(sh, max(0, leak_y_end - sy0))):
+        gy = sy0 + y
+        if fg[gy * iw + sx0 - 1] > 30 or fg[gy * iw + sx0] > 30:
+            row_off = y * sw
+            x = 0
+            while x < sw and sub_mask[row_off + x]:
+                sub_mask[row_off + x] = 0
+                x += 1
+    vis = [0] * (sw * sh)
+    keep_boxes: list[tuple[int, int, int, int]] = []
+    all_comps: list[tuple[int, int, int, int, int]] = []
+    for idx in range(sw * sh):
+        if sub_mask[idx] and not vis[idx]:
+            st = [idx]
+            vis[idx] = 1
+            mnx, mny, mxx, mxy, area = sw, sh, -1, -1, 0
+            while st:
+                cur = st.pop()
+                area += 1
+                py, px = divmod(cur, sw)
+                if px < mnx:
+                    mnx = px
+                if px > mxx:
+                    mxx = px
+                if py < mny:
+                    mny = py
+                if py > mxy:
+                    mxy = py
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        nx, ny = px + dx, py + dy
+                        if 0 <= nx < sw and 0 <= ny < sh:
+                            ni = ny * sw + nx
+                            if sub_mask[ni] and not vis[ni]:
+                                vis[ni] = 1
+                                st.append(ni)
+            if area >= 6:
+                all_comps.append((mnx, mny, mxx + 1, mxy + 1, area))
+                if sy0 + mxy + 1 >= ih * 0.88:
+                    keep_boxes.append((mnx, mny, mxx + 1, mxy + 1))
+    if not keep_boxes and all_comps:
+        best = max(all_comps, key=lambda t: t[4])
+        keep_boxes.append(best[:4])
+    if not keep_boxes:
+        raise ValueError(f"No subscript found in cell ({r}, {c})")
+    bx0 = sx0 + min(b[0] for b in keep_boxes)
+    by0 = sy0 + min(b[1] for b in keep_boxes)
+    bx1 = sx0 + max(b[2] for b in keep_boxes)
+    by1 = sy0 + max(b[3] for b in keep_boxes)
+    sub_buf = bytearray((bx1 - bx0) * (by1 - by0))
+    for gy in range(by0, by1):
+        my = gy - sy0
+        dst = (gy - by0) * (bx1 - bx0)
+        for gx in range(bx0, bx1):
+            mx = gx - sx0
+            if sub_mask[my * sw + mx]:
+                sub_buf[dst + (gx - bx0)] = fg[gy * iw + gx]
+    return Image.frombytes("L", (bx1 - bx0, by1 - by0), bytes(sub_buf))
+
+
+def extract_hash_subscript_templates() -> dict[str, dict]:
+    """Extract MV1 `[#]` Hashtag subscript rule letters V, M, L, W, N, X, P, E."""
+    buckets: dict[str, list[tuple[list[float], float, int]]] = defaultdict(list)
+    specs: dict[str, list[tuple[int, int, str]]] = {
+        "hash-board.png": [
+            (0, 2, "X"), (7, 4, "X"),
+            (0, 3, "V"), (3, 3, "V"),
+            (0, 4, "L"), (4, 0, "L"), (6, 2, "L"), (7, 2, "L"),
+            (0, 6, "W"), (1, 0, "W"), (2, 0, "W"), (2, 4, "W"), (6, 4, "W"), (6, 6, "W"),
+            (1, 3, "N"),
+            (1, 4, "P"), (3, 4, "P"),
+            (1, 6, "M"), (5, 3, "M"), (7, 3, "M"),
+            (2, 5, "E"), (3, 0, "E"), (4, 3, "E"), (5, 6, "E"), (6, 3, "E"),
+        ],
+        "hash-plus-board.png": [
+            (0, 0, "L"), (1, 2, "L"), (3, 1, "L"), (6, 3, "L"), (7, 6, "L"),
+            (0, 4, "E"), (5, 6, "E"),
+            (1, 0, "P"), (4, 4, "P"),
+            (1, 5, "V"), (2, 4, "V"), (5, 2, "V"),
+            (2, 6, "W"), (3, 6, "W"),
+            (3, 4, "N"),
+            (5, 5, "M"),
+        ],
+    }
+    for fname, coords in specs.items():
+        im, _, _ = normalize_canvas(Image.open(RULES1 / fname))
+        g1, _ = mv_detect_grids(im)
+        if g1 is None:
+            print(f"WARN hash subscript grid failed for {fname}")
+            continue
+        for r, c, ch in coords:
+            sub = extract_hash_subscript_crop(im, g1.x_lines, g1.y_lines, r, c)
+            buckets[ch].append((normalize_glyph(sub), sub.size[0] / max(1, sub.size[1]), count_holes(sub)))
+    print(f"Hash subscript extraction: { {k: len(v) for k, v in sorted(buckets.items())} }")
+    return avg_dict_templates(buckets)
+
+
 def main() -> None:
     hud = extract_hud_templates()
     board = extract_board_templates()
     board_letters = extract_board_letter_templates()
+    hash_subscripts = extract_hash_subscript_templates()
     payload = {
         "template_size": TEMPLATE_SIZE,
         "hud": hud,
         "board": board,
         "board_letters": board_letters,
+        "hash_subscripts": hash_subscripts,
     }
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(payload, separators=(",", ":")))
@@ -699,10 +957,13 @@ def main() -> None:
     print("HUD chars:", "".join(sorted(hud.keys())))
     print("Board chars:", "".join(sorted(board.keys())))
     print("Board letters:", "".join(sorted(board_letters.keys())))
+    print("Hash subscripts:", "".join(sorted(hash_subscripts.keys())))
     for k, v in sorted(board.items()):
         print(f"  board[{k!r}]: samples={v['samples']} aspect={v['aspect']} holes={v['holes']}")
     for k, v in sorted(board_letters.items()):
         print(f"  letter[{k!r}]: samples={v['samples']} aspect={v['aspect']} holes={v['holes']}")
+    for k, v in sorted(hash_subscripts.items()):
+        print(f"  hash_sub[{k!r}]: samples={v['samples']} aspect={v['aspect']} holes={v['holes']}")
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from mv2_solver.models import GameState, GameStatus
 from mv2_solver.solver.base import SolverError
 from mv2_solver.solver.engine import SolverEngine
 from mv2_solver.vision.reader import ScreenReader
+from mv2_solver.win32.window import Win32Error
 
 
 def _format_state(state: GameState) -> str:
@@ -80,7 +81,13 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 
 
 def _cmd_capture(args: argparse.Namespace) -> int:
-    backend = Win32Backend(class_name=args.window_class, caption=args.caption)
+    try:
+        backend = Win32Backend(
+            class_name=args.window_class, caption=args.caption, game=args.game
+        )
+    except Win32Error as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     im = backend.capture()
     out = Path(args.output)
     out.parent.mkdir(parents=True, exist_ok=True)
@@ -100,7 +107,13 @@ def _bounded_int_1_20(value: str) -> int:
 
 
 def _cmd_solve(args: argparse.Namespace) -> int:
-    backend = Win32Backend(class_name=args.window_class, caption=args.caption)
+    try:
+        backend = Win32Backend(
+            class_name=args.window_class, caption=args.caption, game=args.game
+        )
+    except Win32Error as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
     ctrl = SolverController(backend=backend)
     result = ctrl.run(
         mode=args.mode,
@@ -124,7 +137,7 @@ def _cmd_solve(args: argparse.Namespace) -> int:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mv2-solver",
-        description="Deterministic solver for 14 Minesweeper Variants 2",
+        description="Deterministic solver for 14 Minesweeper Variants (1 and 2)",
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Enable debug logging")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -136,7 +149,20 @@ def build_parser() -> argparse.ArgumentParser:
     p_cap = sub.add_parser("capture", help="Capture a screenshot from the Windows game window")
     p_cap.add_argument("output", help="Destination PNG path")
     p_cap.add_argument("--window-class", default="Engine")
-    p_cap.add_argument("--caption", default="Minesweeper Variants 2")
+    cap_sel = p_cap.add_mutually_exclusive_group()
+    cap_sel.add_argument(
+        "-g",
+        "--game",
+        type=int,
+        choices=[1, 2],
+        default=None,
+        help="Game version to target: 1 ('Minesweeper Variants') or 2 ('Minesweeper Variants 2'). Auto-detects if omitted.",
+    )
+    cap_sel.add_argument(
+        "--caption",
+        default=None,
+        help="Explicit window caption to match (overrides auto-detection)",
+    )
     p_cap.set_defaults(func=_cmd_capture)
 
     p_solve = sub.add_parser("solve", help="Run the live solver against the Windows game window")
@@ -163,7 +189,20 @@ def build_parser() -> argparse.ArgumentParser:
         help="Keep solving until the lower-right perfect-solve counter reaches N (1..20)",
     )
     p_solve.add_argument("--window-class", default="Engine")
-    p_solve.add_argument("--caption", default="Minesweeper Variants 2")
+    solve_sel = p_solve.add_mutually_exclusive_group()
+    solve_sel.add_argument(
+        "-g",
+        "--game",
+        type=int,
+        choices=[1, 2],
+        default=None,
+        help="Game version to target: 1 ('Minesweeper Variants') or 2 ('Minesweeper Variants 2'). Auto-detects if omitted.",
+    )
+    solve_sel.add_argument(
+        "--caption",
+        default=None,
+        help="Explicit window caption to match (overrides auto-detection)",
+    )
     p_solve.set_defaults(func=_cmd_solve)
 
     return parser

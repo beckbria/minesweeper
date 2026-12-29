@@ -153,4 +153,50 @@ Rules are factored into two orthogonal categories registered in `mv2_solver/solv
 - **Phase 1 (Complete)**: Core Win32 + Vision + Controller + CLI + Composable Solver framework, with **`[R]`, `[V]`, and `[2G]`** implemented and fuzz-tested.
 - **Phase 2 (Complete)**: Added **`[2H]`, `[2T]`, `[2S]`, `[2F]`, `[2D]`, `[2M]`**, and hardened two-digit parser + **`[2X]`** (enabling multi-rule `[2G][2X]` from `plus-board2.png`).
 - **Phase 3 (Complete)**: Added **`[2A]`** (Area, incl. multi-digit clues), **`[2B]`** (Bridge, exact forward-backward arc consistency), **`[2C]`** (Connected, 2×2 rectangle + articulation-point 8-connectivity), and radical OCR (`√`) + **`[2P]`** (Product, enabling `[2H][2P]` from `plus-board.png`).
-- **Phase 4 (Complete)**: Added uppercase letter templates (`A`–`H`), `±` liar superscript detection, secondary-board `O`/`X` classification, unified trail-undoable secondary variables in `SolverState`, shared exact bipartite-matching (AllDifferent) propagator, **`[2E]`** (Encrypted), **`[2L]`** (Liar), and secondary-board action injection (`SECONDARY_REJECT`, `SECONDARY_LOCK`). **All 16 rules implemented!**
+- **Phase 4 (Complete)**: Added uppercase letter templates (`A`–`H`), `±` liar superscript detection, secondary-board `O`/`X` classification, unified trail-undoable secondary variables in `SolverState`, shared exact bipartite-matching (AllDifferent) propagator, **`[2E]`** (Encrypted), **`[2L]`** (Liar), and secondary-board action injection (`SECONDARY_REJECT`, `SECONDARY_LOCK`). **All 16 MV2 rules implemented!**
+- **MV1 Support (Complete)**: Added full support for **14 Minesweeper Variants** (`"Minesweeper Variants"`, class `"Engine"`).
+
+---
+
+## 9. 14 Minesweeper Variants (MV1) Support
+
+### Window Auto-Detection (`mv2_solver/win32/window.py`)
+- `_select_game_window(candidates, class_name, caption, game)` enumerates all visible `Engine` windows without short-circuiting so multiple-window detection is exact.
+- Explicitly guards against the prefix collision where `"Minesweeper Variants 2".startswith("Minesweeper Variants")`.
+- Default behavior (no `--game` / `--caption`): auto-selects a single MV1 or MV2 window, or raises `Win32Error` (exit code `2`) if multiple matching windows are found.
+- CLI flags `-g`/`--game {1,2}` and `--caption` are mutually exclusive on both `solve` and `capture`.
+
+### Vision & `[#]` Hashtag Parsing
+- `board_detector.py`: extends `y_hi` to `0.920` (MV1 8x8 boards span `y ∈ [0.218, 0.908]`) and upgrades `_select_best_uniform_run()` to arithmetic-progression subsequence search so the `[#]` legend box horizontal border does not break grid detection.
+- `glyph_templates.json`: adds MV1 HUD glyphs (`#`, `'`, `K`, `N`, `O`, `Q`, `W`, `U`, `!`), real game-rendered board `8` samples, and the `hash_subscripts` bank (`E`, `L`, `M`, `N`, `P`, `V`, `W`, `X`).
+- `hud.py`: disambiguates MV1 rules by rule name/description (handling prime OCR confusions and lower-resolution broken brackets), shifts BL tag crop to `y0_frac=0.914`, and ignores `!` difficulty markers when selecting rules (preserving `!` in `puzzle_id`).
+- `cell_classifier.py`: parses `[W]` Wall (1–2 rows, validated against the 22 exact `VALID_WALL_TUPLES`), `[E']` Eyesight' (`↔`/`↕`/`0`, checked before `?`), multi-digit `[E]`/`[M]`, and `[#]` per-cell subscript tags (`V, M, L, W, N, X, P, E`) with asymmetric bottom padding + inset `bg_lum` ring so thin `L` strokes survive 1280x720 downscaling.
+
+### MV1 Rule Specifications (from `rules1/`)
+
+| Code | Name | Category | Exact Rule Specification |
+|---|---|---|---|
+| `A` | Anti-knight | Global | No two mines are a knight's move apart. |
+| `B` | Balance | Global | Equal number of mines in every row and every column. |
+| `C` | Connected | Global | All mines form a single 8-connected component (no rectangle rule). |
+| `D` | Dual | Global | Every 4-connected mine region has exact size 2 (diagonal touching allowed). |
+| `D'` | Battleship | Global | Straight 1x1–1x4 blocks; no diagonal touching, no 5-in-a-row H/V. |
+| `H` | Horizontal | Global | No two mines touch horizontally (with row packing upper bound). |
+| `O` | Outside | Global | All non-mines are 4-connected; all mines 4-connect to the board border. |
+| `Q` | Quad | Global | Every 2x2 area contains at least 1 mine. |
+| `S` | Snake | Global | All mines form a single non-self-touching 4-connected simple path. |
+| `T` | Triplet | Global | No 3 mines in a row horizontally, vertically, or diagonally. |
+| `T'` | Triplet' | Global | Every mine belongs to a 3-in-a-row horizontally, vertically, or diagonally. |
+| `U` | Unary | Global | No two mines touch orthogonally (diagonal touching allowed). |
+| `E` | Eyesight | Clue | Non-mines visible in 4 orthogonal directions including self (mines block). |
+| `E'` | Eyesight' | Clue | Signed difference `(U + D) - (L + R)` of visible non-mines (`↕`, `↔`, `0`). |
+| `K` | Knight | Clue | Number of mines within a knight's move. |
+| `L` | Liar | Clue | Every clue is `actual + 1` or `actual - 1` (no secondary board). |
+| `M` | Multiple | Clue + `[@c]` | Each mine in a colored cell counts as 2 in `neigh8` (mine count unaffected). |
+| `N` | Negation | Clue + `[@c]` | Absolute difference `|colored_mines - uncolored_mines|` in `neigh8`. |
+| `P` | Partition | Clue | Number of consecutive mine runs on the cyclic 8-neighbor ring. |
+| `W` | Wall | Clue | Sorted lengths of consecutive mine runs on the cyclic 8-neighbor ring. |
+| `W'` | Longest Wall | Clue | Maximum consecutive mine run length on the cyclic 8-neighbor ring. |
+| `X` | Cross | Clue | Mines in orthogonal cross within Manhattan distance 2. |
+| `X'` | Mini Cross | Clue | Mines in 4 orthogonal neighbors (distance 1). |
+| `#` | Hashtag | Clue + `[@c]` | Per-cell clue rule indicated by bottom-right subscript (`V, M, L, W, N, X, P, E`). Stacks freely with global rules (`+#`). |

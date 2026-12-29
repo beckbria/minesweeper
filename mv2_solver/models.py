@@ -9,6 +9,33 @@ from enum import Enum
 class RuleId(str, Enum):
     R = "R"
     V = "V"
+    # MV1 global rules
+    A = "A"
+    B = "B"
+    C = "C"
+    D = "D"
+    D_PRIME = "D'"
+    H = "H"
+    O = "O"
+    Q = "Q"
+    S = "S"
+    T = "T"
+    T_PRIME = "T'"
+    U = "U"
+    # MV1 clue rules
+    E = "E"
+    E_PRIME = "E'"
+    K = "K"
+    L = "L"
+    M = "M"
+    N = "N"
+    P = "P"
+    W = "W"
+    W_PRIME = "W'"
+    X = "X"
+    X_PRIME = "X'"
+    HASH = "#"
+    # MV2 rules
     R2A = "2A"
     R2B = "2B"
     R2C = "2C"
@@ -112,6 +139,9 @@ class Cell:
     product_sq: int | None = None
     clue_letter: str | None = None
     liar_marked: bool = False
+    wall_lengths: tuple[int, ...] | None = None
+    clue_dir: str | None = None
+    cell_rule: RuleId | None = None
 
 
 @dataclass
@@ -148,16 +178,23 @@ class Board:
                 elif cell.state == CellState.SECONDARY_LOCKED:
                     sym = "O"
                 elif cell.state == CellState.CLUE:
-                    if cell.liar_marked and cell.clue_value is not None:
-                        sym = f"{cell.clue_value}±"
+                    if cell.wall_lengths is not None:
+                        base = "/".join(str(x) for x in cell.wall_lengths)
+                    elif cell.clue_dir == "V" and cell.clue_value is not None:
+                        base = f"↕{cell.clue_value}"
+                    elif cell.clue_dir == "H" and cell.clue_value is not None:
+                        base = f"↔{cell.clue_value}"
+                    elif cell.liar_marked and cell.clue_value is not None:
+                        base = f"{cell.clue_value}±"
                     elif cell.clue_letter:
-                        sym = cell.clue_letter
+                        base = cell.clue_letter
                     elif cell.clue_value is not None:
-                        sym = str(cell.clue_value)
+                        base = str(cell.clue_value)
                     elif cell.raw_text:
-                        sym = cell.raw_text
+                        base = cell.raw_text
                     else:
-                        sym = "C"
+                        base = "C"
+                    sym = f"{base}_{cell.cell_rule.value}" if cell.cell_rule is not None else base
                 else:
                     sym = "*"
                 if len(sym) > max_len:

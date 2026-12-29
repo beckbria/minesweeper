@@ -22,6 +22,8 @@ class Group2GConstraint(RuleConstraint):
 
     def propagate(self, state: SolverState) -> bool:
         k = self.group_size
+        if state.total_mines is not None and state.total_mines % k != 0:
+            return False
         n = state.n
         vals = state.vals
         neigh4 = state.neigh4
@@ -210,3 +212,13 @@ class Group2GConstraint(RuleConstraint):
                             best_key = key
                             best_exits = exits
         return best_exits
+
+
+class DualDConstraint(Group2GConstraint):
+    """MV1 `[D]` Dual: every 4-connected mine region has exact size 2 (diagonal allowed)."""
+
+    rule_id = RuleId.D
+    is_clue_rule = False
+
+    def __init__(self) -> None:
+        super().__init__(group_size=2)

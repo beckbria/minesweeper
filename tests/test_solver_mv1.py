@@ -1,0 +1,617 @@
+"""Solver unit, rule-illustration, screenshot-unreveal, fuzz, and playthrough tests for MV1."""
+
+from __future__ import annotations
+
+import copy
+import random
+import unittest
+from pathlib import Path
+
+from PIL import Image
+
+from mv2_solver.models import (
+    Action,
+    Board,
+    Cell,
+    CellState,
+    DialogInfo,
+    GameState,
+    GameStatus,
+    HudInfo,
+    RuleId,
+)
+from mv2_solver.solver.base import MINE, SAFE, SolverState
+from mv2_solver.solver.engine import SolverEngine
+from mv2_solver.solver.rules.group_2g import DualDConstraint
+from mv2_solver.solver.rules.mv1_connectivity import ConnectedCConstraint, OutsideOConstraint
+from mv2_solver.solver.rules.mv1_eyesight import EyesightEConstraint, EyesightPrimeEConstraint
+from mv2_solver.solver.rules.mv1_local_global import (
+    AntiKnightAConstraint,
+    BalanceBConstraint,
+    BattleshipDPrimeConstraint,
+    HorizontalHConstraint,
+    QuadQConstraint,
+    TripletPrimeTConstraint,
+    TripletTConstraint,
+    UnaryUConstraint,
+)
+from mv2_solver.solver.rules.mv1_neighborhood_clues import (
+    CrossXConstraint,
+    KnightKConstraint,
+    LiarLConstraint,
+    MiniCrossXPrimeConstraint,
+    MultipleMConstraint,
+    NegationNConstraint,
+)
+from mv2_solver.solver.rules.mv1_ring_clues import (
+    LongestWallWPrimeConstraint,
+    PartitionPConstraint,
+    WallWConstraint,
+)
+from mv2_solver.solver.rules.mv1_snake import SnakeSConstraint
+from mv2_solver.vision.reader import ScreenReader
+
+RULES1 = Path(__file__).resolve().parent.parent / "rules1"
+
+
+def _state_from_pattern(pattern: list[str]) -> SolverState:
+    rows = len(pattern)
+    cols = len(pattern[0])
+    mines = sum(ch == "F" for row in pattern for ch in row)
+    st = SolverState(rows, cols, total_mines=mines)
+    for r, row in enumerate(pattern):
+        for c, ch in enumerate(row):
+            st.assign(r * cols + c, MINE if ch == "F" else SAFE)
+    return st
+
+
+def _game_state_from_mines(
+    rows: int,
+    cols: int,
+    mines: set[tuple[int, int]],
+    rules: list[RuleId],
+    revealed: set[tuple[int, int]] | None = None,
+    flagged: set[tuple[int, int]] | None = None,
+    checkerboard: bool = False,
+    cell_rules: dict[tuple[int, int], RuleId] | None = None,
+) -> GameState:
+    """Build a synthetic GameState matching MV1 rule semantics for fuzz/playthrough tests."""
+    rev = set() if revealed is None else set(revealed)
+    flg = set() if flagged is None else set(flagged)
+
+    def is_colored(r: int, c: int) -> bool:
+        return checkerboard and ((r + c) % 2 == 1)
+
+    def compute_clue(r: int, c: int, rid: RuleId) -> Cell:
+        col = is_colored(r, c)
+        if rid == RuleId.V:
+            v = sum(
+                1 for dr in (-1, 0, 1) for dc in (-1, 0, 1)
+                if (dr or dc) and (r + dr, c + dc) in mines
+            )
+            return Cell(r, c, CellState.CLUE, clue_value=v, colored=col)
+        if rid == RuleId.K:
+            offs = ((-2, -1), (-2, 1), (-1, -2), (-1, 2), (1, -2), (1, 2), (2, -1), (2, 1))
+            v = sum(1 for dr, dc in offs if (r + dr, c + dc) in mines)
+            return Cell(r, c, CellState.CLUE, clue_value=v, colored=col)
+        if rid == RuleId.X:
+            offs = ((-2, 0), (-1, 0), (1, 0), (2, 0), (0, -2), (0, -1), (0, 1), (0, 2))
+            v = sum(1 for dr, dc in offs if (r + dr, c + dc) in mines)
+            return Cell(r, c, CellState.CLUE, clue_value=v, colored=col)
+        if rid == RuleId.X_PRIME:
+            offs = ((-1, 0), (1, 0), (0, -1), (0, 1))
+            v = sum(1 for dr, dc in offs if (r + dr, c + dc) in mines)
+            return Cell(r, c, CellState.CLUE, clue_value=v, colored=col)
+        if rid == RuleId.L:
+            actual = sum(
+                1 for dr in (-1, 0, 1) for dc in (-1, 0, 1)
+                if (dr or dc) and (r + dr, c + dc) in mines
+            )
+            v = actual + 1 if (r * 3 + c * 5) % 2 == 0 else actual - 1
+            if v < 0:
+                v = 1
+            return Cell(r, c, CellState.CLUE, clue_value=v, colored=col)
+        if rid == RuleId.M:
+            v = 0
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if (dr or dc) and (r + dr, c + dc) in mines:
+                        v += 2 if is_colored(r + dr, c + dc) else 1
+            return Cell(r, c, CellState.CLUE, clue_value=v, colored=col)
+        if rid == RuleId.N:
+            cm = um = 0
+            for dr in (-1, 0, 1):
+                for dc in (-1, 0, 1):
+                    if (dr or dc) and (r + dr, c + dc) in mines:
+                        if is_colored(r + dr, c + dc):
+                            cm += 1
+                        else:
+                            um += 1
+            return Cell(r, c, CellState.CLUE, clue_value=abs(cm - um), colored=col)
+        if rid in (RuleId.P, RuleId.W, RuleId.W_PRIME):
+            ring_offs = ((-1, -1), (-1, 0), (-1, 1), (0, 1), (1, 1), (1, 0), (1, -1), (0, -1))
+            bits = [1 if (r + dr, c + dc) in mines else 0 for dr, dc in ring_offs]
+            if not any(bits):
+                runs = (0,)
+            elif all(bits):
+                runs = (8,)
+            else:
+                start = bits.index(0)
+                rl: list[int] = []
+                cur = 0
+                for k in range(8):
+                    if bits[(start + k) & 7]:
+                        cur += 1
+                    elif cur:
+                        rl.append(cur)
+                        cur = 0
+                if cur:
+                    rl.append(cur)
+                runs = tuple(sorted(rl))
+            if rid == RuleId.W:
+                return Cell(r, c, CellState.CLUE, wall_lengths=runs, colored=col)
+            if rid == RuleId.P:
+                return Cell(r, c, CellState.CLUE, clue_value=(0 if runs == (0,) else len(runs)), colored=col)
+            return Cell(r, c, CellState.CLUE, clue_value=max(runs), colored=col)
+        if rid == RuleId.E:
+            s = 1
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                k = 1
+                while 0 <= r + dr * k < rows and 0 <= c + dc * k < cols and (r + dr * k, c + dc * k) not in mines:
+                    s += 1
+                    k += 1
+            return Cell(r, c, CellState.CLUE, clue_value=s, colored=col)
+        if rid == RuleId.E_PRIME:
+            sights = []
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                k = 1
+                cnt = 0
+                while 0 <= r + dr * k < rows and 0 <= c + dc * k < cols and (r + dr * k, c + dc * k) not in mines:
+                    cnt += 1
+                    k += 1
+                sights.append(cnt)
+            diff = (sights[0] + sights[1]) - (sights[2] + sights[3])
+            cdir = "V" if diff > 0 else ("H" if diff < 0 else None)
+            return Cell(r, c, CellState.CLUE, clue_value=abs(diff), clue_dir=cdir, colored=col)
+        raise AssertionError(f"Unsupported synthetic clue rule {rid}")
+
+    clue_rule = next(
+        (
+            r for r in rules
+            if r in (
+                RuleId.E, RuleId.E_PRIME, RuleId.K, RuleId.L, RuleId.M, RuleId.N,
+                RuleId.P, RuleId.W, RuleId.W_PRIME, RuleId.X, RuleId.X_PRIME, RuleId.HASH,
+            )
+        ),
+        RuleId.V,
+    )
+
+    cells: list[list[Cell]] = []
+    for r in range(rows):
+        row: list[Cell] = []
+        for c in range(cols):
+            if (r, c) in flg:
+                row.append(Cell(r, c, CellState.FLAG, colored=is_colored(r, c)))
+            elif (r, c) in rev:
+                if clue_rule == RuleId.HASH:
+                    assert cell_rules is not None
+                    cr = cell_rules[(r, c)]
+                    cell = compute_clue(r, c, cr)
+                    cell.cell_rule = cr
+                    row.append(cell)
+                else:
+                    row.append(compute_clue(r, c, clue_rule))
+            else:
+                row.append(Cell(r, c, CellState.UNREVEALED, colored=is_colored(r, c)))
+        cells.append(row)
+
+    board = Board(rows=rows, cols=cols, cells=cells, is_checkerboard=checkerboard)
+    hud = HudInfo(
+        rules=list(rules),
+        has_coloring=checkerboard,
+        total_mines=len(mines),
+        remaining_mines=len(mines) - len(flg),
+        remaining_cells=rows * cols - len(rev) - len(flg),
+    )
+    return GameState(status=GameStatus.PLAYING, dialog=DialogInfo(), hud=hud, board=board)
+
+
+class TestMV1RuleIllustrations(unittest.TestCase):
+    """Valid and invalid boards taken directly from `rules1/*-rule.png`."""
+
+    def test_a_anti_knight(self) -> None:
+        cons = AntiKnightAConstraint(5, 5)
+        self.assertTrue(cons.check_complete(_state_from_pattern([
+            ".FF..", "..F..", ".....", "F...F", ".F.FF",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            ".FF..", "...F.", ".....", "F...F", ".F.FF",
+        ])))
+
+    def test_b_balance(self) -> None:
+        cons = BalanceBConstraint(5, 5)
+        self.assertTrue(cons.check_complete(_state_from_pattern([
+            ".F.F.", "..F.F", "F...F", ".FF..", "F..F.",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            "...FF", "..F.F", "F...F", ".FF..", "F..F.",
+        ])))
+
+    def test_c_connected(self) -> None:
+        cons = ConnectedCConstraint(5, 5)
+        self.assertTrue(cons.check_complete(_state_from_pattern([
+            "...F.", "F..F.", ".FF..", "F..FF", ".F..F",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            "...F.", "F..F.", ".FF..", "F...F", ".F.FF",
+        ])))
+
+    def test_d_dual(self) -> None:
+        cons = DualDConstraint()
+        self.assertTrue(cons.check_complete(_state_from_pattern([
+            ".F...", ".F...", "F.FF.", "F...F", "....F",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            ".F...", "...F.", ".F.F.", ".F..F", "...FF",
+        ])))
+
+    def test_dprime_battleship(self) -> None:
+        cons = BattleshipDPrimeConstraint(5, 5)
+        self.assertTrue(cons.check_complete(_state_from_pattern([
+            ".FFFF", ".....", ".F...", ".F.F.", ".F...",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            "F....", "..FF.", ".F...", ".F..F", "...FF",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            "FFFFF", ".....", ".FF..", ".....", "..F..",
+        ])))
+
+    def test_h_horizontal(self) -> None:
+        cons = HorizontalHConstraint(5, 5)
+        self.assertTrue(cons.check_complete(_state_from_pattern([
+            ".F...", "..F.F", "F.F.F", ".F..F", "F..F.",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            ".FF..", "....F", "F.F.F", ".F...", "..FFF",
+        ])))
+
+    def test_o_outside(self) -> None:
+        cons = OutsideOConstraint(5, 5)
+        self.assertTrue(cons.check_complete(_state_from_pattern([
+            "FF...", ".FFF.", ".....", "FF..F", "F...F",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            "F..F.", ".F.F.", ".....", "FFF..", "F..FF",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            ".....", ".FFF.", ".....", "FFF.F", ".FF.F",
+        ])))
+
+    def test_q_quad(self) -> None:
+        cons = QuadQConstraint(5, 5)
+        self.assertTrue(cons.check_complete(_state_from_pattern([
+            "FF.F.", "F.F..", "...F.", "F.F.F", "....F",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            "FF.F.", "F....", "...F.", "F.FFF", "....F",
+        ])))
+
+    def test_s_snake(self) -> None:
+        cons = SnakeSConstraint(5, 5)
+        self.assertTrue(cons.check_complete(_state_from_pattern([
+            ".....", "FFF..", "F.FFF", "FF...", ".F...",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            "..F..", "FFFFF", "F....", "FF...", "..F..",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            ".FFF.", ".F.F.", "FFFF.", "..F..", ".....",
+        ])))
+
+    def test_t_and_tprime(self) -> None:
+        ct = TripletTConstraint(5, 5)
+        self.assertTrue(ct.check_complete(_state_from_pattern([
+            "FF.F.", "F....", "...F.", "F..FF", ".F..F",
+        ])))
+        self.assertFalse(ct.check_complete(_state_from_pattern([
+            "FF.F.", "F....", "F....", "..FFF", ".F..F",
+        ])))
+        ctp = TripletPrimeTConstraint(5, 5)
+        self.assertTrue(ctp.check_complete(_state_from_pattern([
+            "F.F..", "F..F.", "F..FF", "...F.", "..FF.",
+        ])))
+        self.assertFalse(ctp.check_complete(_state_from_pattern([
+            "F.F..", "FFF..", "F....", "..FFF", "...FF",
+        ])))
+
+    def test_u_unary(self) -> None:
+        cons = UnaryUConstraint(5, 5)
+        self.assertTrue(cons.check_complete(_state_from_pattern([
+            ".F.F.", ".....", "..F.F", "F..F.", ".F..F",
+        ])))
+        self.assertFalse(cons.check_complete(_state_from_pattern([
+            "..FF.", ".....", "..F.F", ".F.F.", ".F..F",
+        ])))
+
+    def test_clue_rule_illustrations(self) -> None:
+        # [E] Eyesight right 5x5 from e-rule.png
+        se = _state_from_pattern([".FF..", "...FF", "F.F.F", "F....", "F.F.F"])
+        self.assertTrue(EyesightEConstraint(5, 5, [(0, 2), (3, 2), (6, 6), (13, 3), (16, 7)]).check_complete(se))
+
+        # [E'] Eyesight' right 5x5 from eprime-rule.png
+        sep = _state_from_pattern([".FF..", "...FF", "F.F.F", "F....", "F.F.F"])
+        self.assertTrue(EyesightPrimeEConstraint(5, 5, [(0, 1, "V"), (3, 1, "H"), (6, 1, "V"), (16, 0, None)]).check_complete(sep))
+
+        # [K] Knight right 5x5 from k-rule.png
+        sk = _state_from_pattern(["FFF..", "...FF", "F...F", ".F...", "F.F.F"])
+        self.assertTrue(KnightKConstraint(5, 5, [(3, 1), (4, 0), (5, 2), (11, 5), (17, 5)]).check_complete(sk))
+
+        # [L] Liar right 5x5 from l-rule.png
+        sl = _state_from_pattern(["...FF", ".F..F", "F...F", "FF...", "..FF."])
+        self.assertTrue(LiarLConstraint([(0, 2), (1, 2), (2, 1), (8, 5), (24, 0)]).check_complete(sl))
+
+        # [M] Multiple right 5x5 from m-rule.png (top-left uncolored)
+        sm = _state_from_pattern(["F....", ".FFFF", "....F", "F..F.", "F.F.."])
+        cmask = [((r + c) % 2 == 1) for r in range(5) for c in range(5)]
+        self.assertTrue(MultipleMConstraint(5, 5, cmask, [(1, 4), (3, 5), (5, 2), (13, 7), (24, 1)]).check_complete(sm))
+
+        # [N] Negation right 5x5 from n-rule.png
+        sn = _state_from_pattern([".FF..", "...FF", "F.F.F", "F...F", "F.F.F"])
+        # Wait: verify against n-rule.png (row 3 has only F at 0, row 4 has F at 0,2,4)
+        sn = _state_from_pattern([".FF..", "...FF", "F.F.F", "F....", "F.F.F"])
+        self.assertTrue(NegationNConstraint(5, 5, cmask, [(0, 1), (4, 0), (5, 0), (16, 3), (18, 4)]).check_complete(sn))
+
+        # [P] Partition right 5x5 from p-rule.png
+        sp = _state_from_pattern(["FFF..", "F.FFF", "F.F.F", ".....", "..F.F"])
+        self.assertTrue(PartitionPConstraint(5, 5, [(3, 1), (6, 1), (11, 2), (16, 3), (20, 0)]).check_complete(sp))
+
+        # [W] Wall right 5x5 from w-rule.png
+        sw = _state_from_pattern(["..FF.", "..F.F", "..F..", "....F", "FFF.F"])
+        self.assertTrue(WallWConstraint(5, 5, [(0, (0,)), (1, (2,)), (4, (1, 1)), (8, (1, 4)), (13, (1, 1, 2))]).check_complete(sw))
+
+        # [W'] Longest Wall right 5x5 from wprime-rule.png
+        swp = _state_from_pattern([".FF..", "...FF", "..F.F", "F....", "FFF.."])
+        self.assertTrue(LongestWallWPrimeConstraint(5, 5, [(0, 1), (16, 4), (24, 0), (13, 3)]).check_complete(swp))
+
+        # [X] Cross right 5x5 from x-rule.png
+        sx = _state_from_pattern([".FF..", "...FF", "F.F.F", "F....", "F.F.F"])
+        self.assertTrue(CrossXConstraint(5, 5, [(0, 3), (7, 4), (11, 3), (16, 1), (21, 2)]).check_complete(sx))
+
+        # [X'] Mini Cross right 5x5 from xprime-rule.png
+        sxp = _state_from_pattern([".FF..", "...FF", "F.F.F", "F....", "F.F.F"])
+        self.assertTrue(MiniCrossXPrimeConstraint(5, 5, [(0, 1), (7, 3), (11, 2), (18, 0), (23, 2)]).check_complete(sxp))
+
+
+class TestMV1ScreenshotsUnreveal(unittest.TestCase):
+    """Verify every `rules1/*-board.png` is valid AND un-revealing yields sound forced moves."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.reader = ScreenReader()
+        cls.solver = SolverEngine()
+
+    def test_all_26_mv1_screenshots_sound_unreveal(self) -> None:
+        for p in sorted(RULES1.glob("*-board.png")):
+            with self.subTest(file=p.name):
+                st = self.reader.read(Image.open(p))
+                self.assertIsNotNone(st.board)
+                assert st.board is not None
+                # 1. Full solved board must satisfy all active constraints
+                self.solver._init_state(st)
+
+                # 2. Mask out a small deterministic set of cells and verify sound deductions
+                truth: dict[tuple[int, int], bool] = {}
+                masked = copy.deepcopy(st)
+                masked.status = GameStatus.PLAYING
+                assert masked.board is not None
+                to_hide: list[tuple[int, int]] = []
+                # Pick first 3 flags + first 3 revealed clues/hidden clues (keep board well-constrained)
+                flags = [
+                    (r, c)
+                    for r in range(st.board.rows)
+                    for c in range(st.board.cols)
+                    if st.board.cell(r, c).state == CellState.FLAG
+                ]
+                safes = [
+                    (r, c)
+                    for r in range(st.board.rows)
+                    for c in range(st.board.cols)
+                    if st.board.cell(r, c).state in (CellState.CLUE, CellState.HIDDEN_CLUE)
+                ]
+                to_hide.extend(flags[:3])
+                to_hide.extend(safes[:3])
+                rem_mines = 0
+                for r, c in to_hide:
+                    was_flag = st.board.cell(r, c).state == CellState.FLAG
+                    truth[(r, c)] = was_flag
+                    if was_flag:
+                        rem_mines += 1
+                    cell = masked.board.cell(r, c)
+                    cell.state = CellState.UNREVEALED
+                    cell.clue_value = None
+                    cell.wall_lengths = None
+                    cell.clue_dir = None
+                    cell.cell_rule = None
+                masked.hud.remaining_mines = rem_mines
+                masked.hud.remaining_cells = len(to_hide)
+
+                moves = self.solver.find_forced_moves(masked, find_all=True)
+                self.assertGreater(len(moves), 0, f"No forced moves found for {p.name}")
+                for mv in moves:
+                    is_mine = truth[(mv.row, mv.col)]
+                    if mv.action == Action.FLAG:
+                        self.assertTrue(is_mine, f"False FLAG at {(mv.row, mv.col)} on {p.name}")
+                    else:
+                        self.assertFalse(is_mine, f"False REVEAL at {(mv.row, mv.col)} on {p.name}")
+
+
+class TestMV1FuzzSoundness(unittest.TestCase):
+    """Brute-force soundness fuzzing for every MV1 global and clue rule."""
+
+    def _fuzz_rule(
+        self,
+        rules: list[RuleId],
+        rows: int,
+        cols: int,
+        trials: int = 8,
+        seed: int = 0,
+        checkerboard: bool = False,
+        mine_range: tuple[int, int] | None = None,
+    ) -> None:
+        rng = random.Random(seed)
+        solver = SolverEngine()
+        n = rows * cols
+        lo_m, hi_m = mine_range if mine_range is not None else (3, n // 2)
+        all_cells = [(r, c) for r in range(rows) for c in range(cols)]
+        found = 0
+        attempts = 0
+        while found < trials and attempts < trials * 200:
+            attempts += 1
+            k = rng.randint(lo_m, hi_m)
+            mines = set(rng.sample(all_cells, k))
+            full_gs = _game_state_from_mines(
+                rows, cols, mines, rules,
+                revealed=set(all_cells) - mines,
+                flagged=mines,
+                checkerboard=checkerboard,
+                cell_rules=(
+                    {(r, c): rng.choice([RuleId.V, RuleId.M, RuleId.L, RuleId.W, RuleId.N, RuleId.X, RuleId.P, RuleId.E]) for r, c in all_cells}
+                    if RuleId.HASH in rules
+                    else None
+                ),
+            )
+            try:
+                solver._init_state(full_gs)
+            except Exception:
+                continue
+            found += 1
+
+            # Mask out ~50% of cells and check every solver move against ground truth
+            hide = set(rng.sample(all_cells, max(4, n // 2)))
+            masked_rev = (set(all_cells) - mines) - hide
+            masked_flg = mines - hide
+            # Re-use same cell_rules if HASH
+            cr_map = None
+            if RuleId.HASH in rules:
+                assert full_gs.board is not None
+                cr_map = {
+                    (r, c): full_gs.board.cell(r, c).cell_rule or RuleId.V
+                    for r in range(rows)
+                    for c in range(cols)
+                }
+            gs = _game_state_from_mines(
+                rows, cols, mines, rules,
+                revealed=masked_rev,
+                flagged=masked_flg,
+                checkerboard=checkerboard,
+                cell_rules=cr_map,
+            )
+            moves = solver.find_forced_moves(gs, find_all=True)
+            for mv in moves:
+                if mv.action == Action.FLAG:
+                    self.assertIn((mv.row, mv.col), mines, f"Soundness failure FLAG {rules} {(mv.row, mv.col)}")
+                else:
+                    self.assertNotIn((mv.row, mv.col), mines, f"Soundness failure REVEAL {rules} {(mv.row, mv.col)}")
+        self.assertGreater(found, 0, f"Could not generate any valid sample for rules={rules}")
+
+    def test_fuzz_all_mv1_rules(self) -> None:
+        cases = [
+            ([RuleId.A], 4, 4, 10, 1, False, (2, 6)),
+            ([RuleId.B], 4, 4, 10, 2, False, (8, 8)),
+            ([RuleId.C], 4, 4, 10, 3, False, (4, 8)),
+            ([RuleId.D], 4, 4, 10, 4, False, (4, 6)),
+            ([RuleId.D_PRIME], 4, 4, 10, 5, False, (3, 6)),
+            ([RuleId.H], 4, 4, 10, 6, False, (3, 7)),
+            ([RuleId.O], 4, 4, 10, 7, False, (4, 8)),
+            ([RuleId.Q], 4, 4, 10, 8, False, (4, 9)),
+            ([RuleId.S], 4, 4, 10, 9, False, (4, 8)),
+            ([RuleId.T], 4, 4, 10, 10, False, (4, 8)),
+            ([RuleId.T_PRIME], 4, 4, 10, 11, False, (3, 6)),
+            ([RuleId.U], 4, 4, 10, 12, False, (3, 6)),
+            ([RuleId.E], 4, 4, 10, 13, False, (4, 8)),
+            ([RuleId.E_PRIME], 4, 4, 10, 14, False, (4, 8)),
+            ([RuleId.K], 4, 4, 10, 15, False, (4, 8)),
+            ([RuleId.L], 4, 4, 10, 16, False, (4, 8)),
+            ([RuleId.M], 4, 4, 10, 17, True, (4, 8)),
+            ([RuleId.N], 4, 4, 10, 18, True, (4, 8)),
+            ([RuleId.P], 4, 4, 10, 19, False, (4, 8)),
+            ([RuleId.W], 4, 4, 10, 20, False, (4, 8)),
+            ([RuleId.W_PRIME], 4, 4, 10, 21, False, (4, 8)),
+            ([RuleId.X], 4, 4, 10, 22, False, (4, 8)),
+            ([RuleId.X_PRIME], 4, 4, 10, 23, False, (4, 8)),
+            ([RuleId.HASH], 4, 4, 10, 24, True, (4, 8)),
+            ([RuleId.D, RuleId.HASH], 4, 4, 8, 25, True, (4, 6)),
+            ([RuleId.C, RuleId.M], 4, 4, 8, 26, True, (4, 8)),
+        ]
+        for rules, r, c, trials, seed, cb, mr in cases:
+            with self.subTest(rules=[x.value for x in rules]):
+                self._fuzz_rule(rules, r, c, trials=trials, seed=seed, checkerboard=cb, mine_range=mr)
+
+
+class TestMV1MultiRulePlaythrough(unittest.TestCase):
+    """Verify combined `+` and `+#` rule stacks solve cleanly without a single false move."""
+
+    def test_plus_and_hash_plus_stack_soundness(self) -> None:
+        solver = SolverEngine()
+        # [C][M] 5x5
+        mines_cm = {(0, 0), (0, 1), (1, 1), (2, 2), (3, 2), (3, 3), (4, 3)}
+        all_cells = [(r, c) for r in range(5) for c in range(5)]
+        gs_cm = _game_state_from_mines(
+            5, 5, mines_cm, [RuleId.C, RuleId.M],
+            revealed={(0, 2), (1, 0), (1, 3), (2, 0), (2, 3), (3, 1), (4, 1)},
+            flagged={(0, 0)},
+            checkerboard=True,
+        )
+        solver._init_state(gs_cm)
+        for mv in solver.find_forced_moves(gs_cm, find_all=True):
+            self.assertEqual(mv.action == Action.FLAG, (mv.row, mv.col) in mines_cm)
+
+        # [A][B] 4x4 (1 mine per row/col, no knight pairs) -> e.g. (0,0),(1,3),(2,1)? wait (1,3)-(2,1) is knight!
+        # Use diagonal: (0,0),(1,1),(2,2),(3,3)
+        mines_ab = {(0, 0), (1, 1), (2, 2), (3, 3)}
+        gs_ab = _game_state_from_mines(
+            4, 4, mines_ab, [RuleId.A, RuleId.B],
+            revealed={(0, 1), (2, 0)},
+            flagged={(0, 0)},
+        )
+        moves_ab = solver.find_forced_moves(gs_ab, find_all=True)
+        self.assertGreater(len(moves_ab), 0)
+        for mv in moves_ab:
+            self.assertEqual(mv.action == Action.FLAG, (mv.row, mv.col) in mines_ab)
+
+        # [Q][U] 4x4
+        mines_qu = {(0, 0), (1, 1), (0, 2), (1, 3), (2, 0), (3, 1), (2, 2), (3, 3)}
+        gs_qu = _game_state_from_mines(
+            4, 4, mines_qu, [RuleId.Q, RuleId.U],
+            revealed={(0, 1)},
+            flagged={(0, 0)},
+        )
+        moves_qu = solver.find_forced_moves(gs_qu, find_all=True)
+        self.assertGreater(len(moves_qu), 0)
+        for mv in moves_qu:
+            self.assertEqual(mv.action == Action.FLAG, (mv.row, mv.col) in mines_qu)
+
+        # [D][#] 4x4
+        mines_dh = {(0, 0), (0, 1), (2, 2), (3, 2)}
+        cr_map = {
+            (0, 2): RuleId.V, (0, 3): RuleId.W, (1, 0): RuleId.E, (1, 1): RuleId.M,
+            (1, 2): RuleId.N, (1, 3): RuleId.L, (2, 0): RuleId.P, (2, 1): RuleId.X,
+            (2, 3): RuleId.V, (3, 0): RuleId.E, (3, 1): RuleId.W, (3, 3): RuleId.M,
+            (0, 0): RuleId.V, (0, 1): RuleId.V, (2, 2): RuleId.V, (3, 2): RuleId.V,
+        }
+        gs_dh = _game_state_from_mines(
+            4, 4, mines_dh, [RuleId.D, RuleId.HASH],
+            revealed={(0, 2), (1, 0), (1, 1), (2, 1), (3, 1)},
+            flagged={(0, 0)},
+            checkerboard=True,
+            cell_rules=cr_map,
+        )
+        moves_dh = solver.find_forced_moves(gs_dh, find_all=True)
+        self.assertGreater(len(moves_dh), 0)
+        for mv in moves_dh:
+            self.assertEqual(mv.action == Action.FLAG, (mv.row, mv.col) in mines_dh)
+
+
+if __name__ == "__main__":
+    unittest.main()

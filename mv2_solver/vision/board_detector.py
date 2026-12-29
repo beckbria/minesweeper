@@ -58,26 +58,54 @@ def _is_uniform(lines: list[int], tol: float = 0.14) -> bool:
     return all(abs(d - med) <= max(4, med * tol) for d in diffs)
 
 
-def _select_best_uniform_run(lines: list[int], min_cells: int = 5, max_cells: int = 8) -> list[int] | None:
-    """Find the longest uniformly spaced subsequence of consecutive grid lines."""
+def _select_best_uniform_run(
+    lines: list[int], min_cells: int = 5, max_cells: int = 8, tol: float = 0.14
+) -> list[int] | None:
+    """Find the longest uniformly spaced arithmetic subsequence of grid lines.
+
+    Handles both clean contiguous runs and boards with spurious horizontal
+    lines injected by adjacent UI boxes (e.g., MV1 `[#]` legend box).
+    """
     if len(lines) < min_cells + 1:
         return None
-    if min_cells + 1 <= len(lines) <= max_cells + 1 and _is_uniform(lines):
+    if min_cells + 1 <= len(lines) <= max_cells + 1 and _is_uniform(lines, tol=tol):
         return lines
 
-    # Otherwise search contiguous slices
+    # General path: longest arithmetic progression subsequence (breaks ties by uniformity)
     best: list[int] | None = None
-    for n_cells in range(max_cells, min_cells - 1, -1):
-        need = n_cells + 1
-        if len(lines) < need:
-            continue
-        for i in range(len(lines) - need + 1):
-            sub = lines[i : i + need]
-            if _is_uniform(sub):
-                best = sub
-                break
-        if best is not None:
-            break
+    best_key: tuple[int, float] = (0, -1e9)
+    n_lines = len(lines)
+    for i in range(n_lines):
+        for j in range(i + 1, n_lines):
+            step = lines[j] - lines[i]
+            if step < 10:
+                continue
+            seq = [lines[i], lines[j]]
+            last_idx = j
+            while len(seq) < max_cells + 1:
+                target = seq[-1] + step
+                max_err = max(4.0, step * tol)
+                cand_idx = -1
+                cand_err = max_err + 1.0
+                for k in range(last_idx + 1, n_lines):
+                    err = abs(lines[k] - target)
+                    if err <= max_err and err < cand_err:
+                        cand_err = err
+                        cand_idx = k
+                    elif lines[k] - target > max_err:
+                        break
+                if cand_idx < 0:
+                    break
+                seq.append(lines[cand_idx])
+                last_idx = cand_idx
+            if min_cells + 1 <= len(seq) <= max_cells + 1 and _is_uniform(seq, tol=tol):
+                diffs = [seq[m + 1] - seq[m] for m in range(len(seq) - 1)]
+                med = sorted(diffs)[len(diffs) // 2]
+                max_dev = max(abs(d - med) for d in diffs)
+                key = (len(seq), -max_dev)
+                if key > best_key:
+                    best_key = key
+                    best = seq
     return best
 
 
@@ -93,7 +121,7 @@ def detect_grids(
     data = gray.tobytes()
 
     y_lo = int(h * 0.18)
-    y_hi = int(h * 0.88)
+    y_hi = int(h * 0.920)
     x_lo = int(w * 0.05)
     x_hi = int(w * 0.95)
     min_row_white = max(40, int(w * 0.15))

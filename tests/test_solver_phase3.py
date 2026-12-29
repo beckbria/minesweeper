@@ -498,12 +498,6 @@ class TestPhase3PlaythroughsAndGuards(unittest.TestCase):
         with self.assertRaises(UnsupportedRuleError):
             build_constraints(gs_dual)
 
-        # Unimplemented Phase 4 rules -> UnsupportedRuleError
-        for rid in (RuleId.R2E, RuleId.R2L):
-            gs = _make_state([rid], 5, 5, set(), set())
-            with self.assertRaises(UnsupportedRuleError):
-                build_constraints(gs)
-
         # Missing product_sq on 2P clue -> UnsatisfiableBoardError
         cells_p = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]
         cells_p[2][2] = Cell(2, 2, CellState.CLUE, clue_value=2, product_sq=None)

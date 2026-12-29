@@ -29,6 +29,7 @@ class GlyphBank:
         self.size: int = int(data["template_size"])
         self.hud: list[_Template] = self._build(data["hud"])
         self.board: list[_Template] = self._build(data["board"])
+        self.board_letters: list[_Template] = self._build(data.get("board_letters", {}))
 
     @staticmethod
     def _build(raw_map: dict[str, dict]) -> list[_Template]:
@@ -336,4 +337,22 @@ def recognize_board_glyph(
         hole_weight=0.18,
         aspect_weight=0.22,
         use_topology_override=allow_question,
+    )
+
+
+def recognize_board_letter(
+    cell_fg_img: Image.Image,
+    max_letters: int = 8,
+) -> tuple[str, float]:
+    """Recognize a single uppercase board letter ('A'..'H') for Rule [2E]."""
+    bank = get_glyph_bank()
+    limit_char = chr(ord("A") + max(1, min(26, max_letters)) - 1)
+    templates = [t for t in bank.board_letters if "A" <= t.char <= limit_char]
+    return _match_templates(
+        cell_fg_img,
+        templates,
+        size=bank.size,
+        hole_weight=0.20,
+        aspect_weight=0.22,
+        use_topology_override=False,
     )

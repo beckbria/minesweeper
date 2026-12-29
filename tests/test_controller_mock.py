@@ -416,6 +416,136 @@ class TestControllerMock(unittest.TestCase):
         self.assertEqual(result.outcome, "ABORTED")
         self.assertEqual(backend.next_level_clicks, 1)
 
+    def test_controller_plays_2e_dual_board_to_perfect_clear(self) -> None:
+        # 5x5 [2E] Encrypted game with C=0, E=1, B=2, D=3, A=4 (exact layout from 2e-rule.png)
+        mines = {(0, 0), (0, 1), (0, 4), (1, 2), (2, 3), (3, 3), (4, 0), (4, 1), (4, 2), (4, 4)}
+        cipher = [4, 2, 0, 3, 1]  # letter idx -> digit
+        digit_to_letter = {d: chr(ord("A") + l) for l, d in enumerate(cipher)}
+        init_rev = {(0, 2), (0, 3), (1, 0), (1, 3), (2, 0), (2, 2), (3, 0), (3, 2), (4, 3)}
+        # Reject A=0, A=1, A=2, B=4 so cipher resolves cleanly while still requiring secondary moves
+        init_rej = {(0, 0), (1, 0), (2, 0)}
+
+        pri_geom = GridGeometry(5, 5, [100 + c * 100 for c in range(6)], [100 + r * 100 for r in range(6)])
+        sec_geom = GridGeometry(5, 5, [700 + c * 100 for c in range(6)], [100 + r * 100 for r in range(6)])
+
+        class _Fake2EBackend:
+            def __init__(self) -> None:
+                self.revealed = set(init_rev)
+                self.flagged: set[tuple[int, int]] = set()
+                self.sec_rej = set(init_rej)
+                self.sec_lock: set[tuple[int, int]] = set()
+                self.failed = False
+                self.sec_left_clicks = 0
+                self.sec_right_clicks = 0
+                self.pri_clicks = 0
+
+            def capture(self) -> Image.Image:
+                key = hash((
+                    frozenset(self.revealed),
+                    frozenset(self.flagged),
+                    frozenset(self.sec_rej),
+                    frozenset(self.sec_lock),
+                    self.failed,
+                )) & 0xFFFFFF
+                return Image.new("RGB", (1300, 700), (key & 0xFF, (key >> 8) & 0xFF, (key >> 16) & 0xFF))
+
+            def build_state(self) -> GameState:
+                if self.failed:
+                    return GameState(
+                        status=GameStatus.FAILURE,
+                        dialog=DialogInfo(kind=DialogKind.FAILURE),
+                        hud=HudInfo(rules=[RuleId.R2E], total_mines=len(mines)),
+                    )
+                if len(self.revealed) + len(self.flagged) == 25:
+                    return GameState(
+                        status=GameStatus.PERFECT_CLEAR,
+                        dialog=DialogInfo(kind=DialogKind.PERFECT_CLEAR),
+                        hud=HudInfo(rules=[RuleId.R2E], total_mines=len(mines), remaining_mines=0, remaining_cells=0),
+                    )
+                pcells = []
+                for r in range(5):
+                    row = []
+                    for c in range(5):
+                        if (r, c) in self.flagged:
+                            row.append(Cell(r, c, CellState.FLAG))
+                        elif (r, c) in self.revealed:
+                            cnt = sum(1 for dr in (-1, 0, 1) for dc in (-1, 0, 1) if (dr or dc) and (r + dr, c + dc) in mines)
+                            lt = digit_to_letter[cnt]
+                            row.append(Cell(r, c, CellState.CLUE, clue_letter=lt, raw_text=lt))
+                        else:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                    pcells.append(row)
+                scells = []
+                for r in range(5):
+                    row = []
+                    for c in range(5):
+                        if (r, c) in self.sec_lock:
+                            row.append(Cell(r, c, CellState.SECONDARY_LOCKED, raw_text="O"))
+                        elif (r, c) in self.sec_rej:
+                            row.append(Cell(r, c, CellState.SECONDARY_REJECTED, raw_text="X"))
+                        else:
+                            row.append(Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text="."))
+                    scells.append(row)
+                hud = HudInfo(
+                    rules=[RuleId.R2E],
+                    total_mines=len(mines),
+                    remaining_mines=len(mines) - len(self.flagged),
+                    remaining_cells=25 - len(self.revealed) - len(self.flagged),
+                )
+                return GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=hud,
+                    board=Board(5, 5, pcells, geometry=pri_geom),
+                    secondary_board=Board(5, 5, scells, geometry=sec_geom),
+                )
+
+            def click(self, x: int, y: int, button: str) -> None:
+                if x >= 700:
+                    c = (x - 700) // 100
+                    r = (y - 100) // 100
+                    if button == "left":
+                        self.sec_left_clicks += 1
+                        self.assert_valid_reject(r, c)
+                        self.sec_rej.add((r, c))
+                    else:
+                        self.sec_right_clicks += 1
+                        self.assert_valid_lock(r, c)
+                        self.sec_lock.add((r, c))
+                else:
+                    self.pri_clicks += 1
+                    c = (x - 100) // 100
+                    r = (y - 100) // 100
+                    if button == "left":
+                        if (r, c) in mines:
+                            self.failed = True
+                        else:
+                            self.revealed.add((r, c))
+                    else:
+                        self.flagged.add((r, c))
+
+            @staticmethod
+            def assert_valid_reject(d: int, l: int) -> None:
+                if cipher[l] == d:
+                    raise AssertionError(f"Incorrectly rejected true mapping {chr(65+l)}={d}")
+
+            @staticmethod
+            def assert_valid_lock(d: int, l: int) -> None:
+                if cipher[l] != d:
+                    raise AssertionError(f"Incorrectly locked false mapping {chr(65+l)}={d}")
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _Fake2EBackend()
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))  # type: ignore[arg-type]
+        result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertFalse(backend.failed)
+        self.assertGreater(backend.sec_left_clicks, 0)
+        self.assertGreater(backend.sec_right_clicks, 0)
+        self.assertGreater(backend.pri_clicks, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

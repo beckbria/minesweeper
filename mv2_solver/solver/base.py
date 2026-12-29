@@ -26,7 +26,14 @@ class UnsatisfiableBoardError(SolverError):
 class SolverState:
     """Mutable assignment state with fast trail-based undo for backtracking."""
 
-    def __init__(self, rows: int, cols: int, total_mines: int | None = None) -> None:
+    def __init__(
+        self,
+        rows: int,
+        cols: int,
+        total_mines: int | None = None,
+        sec_rows: int = 0,
+        sec_cols: int = 0,
+    ) -> None:
         self.rows = rows
         self.cols = cols
         self.n = rows * cols
@@ -34,6 +41,16 @@ class SolverState:
         self.vals: list[int] = [UNKNOWN] * self.n
         self.mine_count = 0
         self.safe_count = 0
+
+        # Optional secondary board binary matrix (-1=UNKNOWN, 0=REJECTED, 1=LOCKED)
+        self.sec_rows = sec_rows
+        self.sec_cols = sec_cols
+        self.sec_n = sec_rows * sec_cols
+        self.sec_vals: list[int] = [UNKNOWN] * self.sec_n
+        self.sec_locked_count = 0
+        self.sec_rejected_count = 0
+
+        # Trail encodes primary indices as `idx >= 0`, secondary indices as `~sidx < 0`
         self.trail: list[int] = []
         self.changed = False
 
@@ -59,20 +76,34 @@ class SolverState:
     def unknown_count(self) -> int:
         return self.n - self.mine_count - self.safe_count
 
+    @property
+    def sec_unknown_count(self) -> int:
+        return self.sec_n - self.sec_locked_count - self.sec_rejected_count
+
     def mark(self) -> int:
         return len(self.trail)
 
     def undo_to(self, mark: int) -> None:
         trail = self.trail
         vals = self.vals
+        sec_vals = self.sec_vals
         while len(trail) > mark:
-            idx = trail.pop()
-            v = vals[idx]
-            vals[idx] = UNKNOWN
-            if v == MINE:
-                self.mine_count -= 1
-            elif v == SAFE:
-                self.safe_count -= 1
+            entry = trail.pop()
+            if entry >= 0:
+                v = vals[entry]
+                vals[entry] = UNKNOWN
+                if v == MINE:
+                    self.mine_count -= 1
+                elif v == SAFE:
+                    self.safe_count -= 1
+            else:
+                sidx = ~entry
+                sv = sec_vals[sidx]
+                sec_vals[sidx] = UNKNOWN
+                if sv == MINE:
+                    self.sec_locked_count -= 1
+                elif sv == SAFE:
+                    self.sec_rejected_count -= 1
 
     def assign(self, idx: int, val: int) -> bool:
         """Assign cell `idx` to SAFE (0) or MINE (1). Returns False on conflict."""
@@ -90,8 +121,27 @@ class SolverState:
             self.safe_count += 1
         return True
 
+    def assign_sec(self, sidx: int, val: int) -> bool:
+        """Assign secondary cell `sidx` to REJECTED (0) or LOCKED (1). Returns False on conflict."""
+        cur = self.sec_vals[sidx]
+        if cur == val:
+            return True
+        if cur != UNKNOWN:
+            return False
+        self.sec_vals[sidx] = val
+        self.trail.append(~sidx)
+        self.changed = True
+        if val == MINE:
+            self.sec_locked_count += 1
+        else:
+            self.sec_rejected_count += 1
+        return True
+
     def snapshot(self) -> list[int]:
         return list(self.vals)
+
+    def snapshot_sec(self) -> list[int]:
+        return list(self.sec_vals)
 
 
 class RuleConstraint(ABC):
@@ -109,7 +159,11 @@ class RuleConstraint(ABC):
         """Verify a fully assigned board satisfies this constraint."""
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
-        """Optional heuristic ordering of UNKNOWN cell indices to branch on next."""
+        """Optional heuristic ordering of UNKNOWN primary cell indices to branch on next."""
+        return []
+
+    def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
+        """Optional heuristic ordering of UNKNOWN secondary cell indices to branch on next."""
         return []
 
 

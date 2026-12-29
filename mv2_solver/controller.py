@@ -81,7 +81,17 @@ def _cell_symbol(cell: Cell) -> str:
         return "F"
     if cell.state == CellState.HIDDEN_CLUE:
         return "?"
+    if cell.state == CellState.SECONDARY_UNDECIDED:
+        return "."
+    if cell.state == CellState.SECONDARY_REJECTED:
+        return "X"
+    if cell.state == CellState.SECONDARY_LOCKED:
+        return "O"
     if cell.state == CellState.CLUE:
+        if cell.liar_marked and cell.clue_value is not None:
+            return f"{cell.clue_value}±"
+        if cell.clue_letter:
+            return cell.clue_letter
         if cell.clue_value is not None:
             return str(cell.clue_value)
         return cell.raw_text or "C"
@@ -101,10 +111,12 @@ def _diff_boards(prev: Board, curr: Board) -> list[str]:
                 or old.clue_value != new.clue_value
                 or old.clue_pair != new.clue_pair
                 or old.product_sq != new.product_sq
+                or old.clue_letter != new.clue_letter
+                or old.liar_marked != new.liar_marked
                 or old.raw_text != new.raw_text
             ):
                 new_sym = _cell_symbol(new)
-                if old.state == CellState.UNREVEALED:
+                if old.state in (CellState.UNREVEALED, CellState.SECONDARY_UNDECIDED):
                     changes.append(f"({r}, {c})={new_sym}")
                 else:
                     changes.append(f"({r}, {c}): {_cell_symbol(old)}->{new_sym}")
@@ -117,6 +129,8 @@ def _is_hud_consistent(state: GameState) -> bool:
     hud = state.hud
     board = state.board
     if board.count_state(CellState.UNKNOWN) > 0:
+        return False
+    if state.secondary_board is not None and state.secondary_board.count_state(CellState.UNKNOWN) > 0:
         return False
     if hud.remaining_cells is not None:
         unrev = board.count_state(CellState.UNREVEALED)
@@ -229,6 +243,7 @@ class SolverController:
 
         while True:
             prev_board: Board | None = None
+            prev_sec_board: Board | None = None
             puzzle_steps = 0
             puzzle_start_perfect_clears: int | None = None
 
@@ -489,8 +504,18 @@ class SolverController:
                             state.board.cols,
                             state.board.to_ascii(),
                         )
+                        if state.secondary_board is not None:
+                            logger.info(
+                                "Initial secondary board (%dx%d):\n%s",
+                                state.secondary_board.rows,
+                                state.secondary_board.cols,
+                                state.secondary_board.to_ascii(),
+                            )
                     else:
                         changes = _diff_boards(prev_board, state.board)
+                        sec_changes: list[str] = []
+                        if prev_sec_board is not None and state.secondary_board is not None:
+                            sec_changes = _diff_boards(prev_sec_board, state.secondary_board)
                         if changes:
                             logger.info(
                                 "Board update (rem mines=%s, cells=%s): %s",
@@ -498,13 +523,19 @@ class SolverController:
                                 state.hud.remaining_cells,
                                 ", ".join(changes),
                             )
-                        else:
+                        if sec_changes:
+                            logger.info(
+                                "Secondary board update: %s",
+                                ", ".join(sec_changes),
+                            )
+                        if not changes and not sec_changes:
                             logger.warning(
                                 "No board cell changes detected after previous step (rem mines=%s, cells=%s)",
                                 state.hud.remaining_mines,
                                 state.hud.remaining_cells,
                             )
                 prev_board = state.board
+                prev_sec_board = state.secondary_board
 
                 try:
                     moves = self.solver.find_forced_moves(state, find_all=True)

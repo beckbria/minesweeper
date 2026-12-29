@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from mv2_solver.models import Action, CellState, GameState, Move
+from mv2_solver.models import Action, CellState, GameState, Move, RuleId
 from mv2_solver.solver.base import (
     MINE,
     SAFE,
@@ -30,7 +30,24 @@ class SolverEngine:
             total_mines = game_state.hud.remaining_mines + board.count_state(CellState.FLAG)
 
         constraints = build_constraints(game_state)
-        state = SolverState(board.rows, board.cols, total_mines=total_mines)
+        rules = game_state.hud.rules
+        needs_sec = RuleId.R2E in rules or RuleId.R2L in rules
+        sec_board = game_state.secondary_board
+        if needs_sec:
+            if sec_board is not None:
+                sec_rows, sec_cols = sec_board.rows, sec_board.cols
+            else:
+                sec_rows, sec_cols = board.rows, board.cols
+        else:
+            sec_rows, sec_cols = 0, 0
+
+        state = SolverState(
+            board.rows,
+            board.cols,
+            total_mines=total_mines,
+            sec_rows=sec_rows,
+            sec_cols=sec_cols,
+        )
 
         for r in range(board.rows):
             for c in range(board.cols):
@@ -42,10 +59,35 @@ class SolverEngine:
                 elif cell.state in (CellState.CLUE, CellState.HIDDEN_CLUE):
                     if not state.assign(idx, SAFE):
                         raise UnsatisfiableBoardError(f"Conflict assigning clue at ({r}, {c})")
+                    if RuleId.R2L in rules and cell.liar_marked and needs_sec:
+                        if not state.assign_sec(idx, MINE):
+                            raise UnsatisfiableBoardError(
+                                f"Conflict assigning liar marker at ({r}, {c})"
+                            )
                 elif cell.state == CellState.UNKNOWN:
                     raise UnsatisfiableBoardError(
                         f"Unrecognized cell at ({r}, {c}) (raw_text={cell.raw_text!r})"
                     )
+
+        if needs_sec and sec_board is not None:
+            for r in range(sec_board.rows):
+                for c in range(sec_board.cols):
+                    sidx = r * sec_board.cols + c
+                    scell = sec_board.cell(r, c)
+                    if scell.state == CellState.SECONDARY_LOCKED:
+                        if not state.assign_sec(sidx, MINE):
+                            raise UnsatisfiableBoardError(
+                                f"Conflict assigning secondary lock at ({r}, {c})"
+                            )
+                    elif scell.state == CellState.SECONDARY_REJECTED:
+                        if not state.assign_sec(sidx, SAFE):
+                            raise UnsatisfiableBoardError(
+                                f"Conflict assigning secondary reject at ({r}, {c})"
+                            )
+                    elif scell.state == CellState.UNKNOWN:
+                        raise UnsatisfiableBoardError(
+                            f"Unrecognized secondary cell at ({r}, {c}) (raw_text={scell.raw_text!r})"
+                        )
 
         if not self._propagate_all(state, constraints):
             raise UnsatisfiableBoardError("Initial board state contradicts active rules")
@@ -66,38 +108,60 @@ class SolverEngine:
         return all(cons.check_complete(state) for cons in constraints)
 
     @staticmethod
-    def _choose_branch_var(state: SolverState, constraints: list[RuleConstraint]) -> int:
-        # Ask clue and structural constraints for priority candidates
-        for cons in constraints:
-            cands = cons.priority_branch_candidates(state)
-            if cands:
-                for idx in cands:
-                    if state.vals[idx] == UNKNOWN:
-                        return idx
-        # Fallback: pick first unknown cell with the most already-assigned 4-neighbors
-        best_idx = -1
-        best_deg = -1
-        vals = state.vals
-        neigh4 = state.neigh4
-        for i in range(state.n):
-            if vals[i] == UNKNOWN:
-                deg = sum(1 for nb in neigh4[i] if vals[nb] != UNKNOWN)
-                if deg > best_deg:
-                    best_deg = deg
-                    best_idx = i
-        return best_idx
+    def _choose_branch_var(
+        state: SolverState, constraints: list[RuleConstraint]
+    ) -> tuple[str, int]:
+        # 1. Rule-provided secondary variable hints (e.g. tightest 2E letter or 2L liar row/col)
+        if state.sec_unknown_count > 0:
+            for cons in constraints:
+                cands = cons.priority_sec_branch_candidates(state)
+                if cands:
+                    for sidx in cands:
+                        if state.sec_vals[sidx] == UNKNOWN:
+                            return ("sec", sidx)
 
-    def solve_feasibility(
+        # 2. Rule-provided primary variable hints
+        if state.unknown_count > 0:
+            for cons in constraints:
+                cands = cons.priority_branch_candidates(state)
+                if cands:
+                    for idx in cands:
+                        if state.vals[idx] == UNKNOWN:
+                            return ("pri", idx)
+
+            # 3. Fallback primary: highest already-assigned 4-neighbor degree
+            best_idx = -1
+            best_deg = -1
+            vals = state.vals
+            neigh4 = state.neigh4
+            for i in range(state.n):
+                if vals[i] == UNKNOWN:
+                    deg = sum(1 for nb in neigh4[i] if vals[nb] != UNKNOWN)
+                    if deg > best_deg:
+                        best_deg = deg
+                        best_idx = i
+            if best_idx >= 0:
+                return ("pri", best_idx)
+
+        # 4. Fallback secondary
+        for sidx in range(state.sec_n):
+            if state.sec_vals[sidx] == UNKNOWN:
+                return ("sec", sidx)
+
+        return ("", -1)
+
+    def solve_feasibility_full(
         self,
         state: SolverState,
         constraints: list[RuleConstraint],
         assumptions: list[tuple[int, int]] | None = None,
+        sec_assumptions: list[tuple[int, int]] | None = None,
         node_limit: int | None = None,
         prefer_val: int = MINE,
-    ) -> tuple[list[int] | None, bool]:
-        """Search for one valid complete assignment satisfying assumptions.
+    ) -> tuple[tuple[list[int], list[int]] | None, bool]:
+        """Search for one valid complete assignment `(primary_vals, sec_vals)`.
 
-        Returns `(witness_vals, timed_out)`. When `timed_out` is True, callers
+        Returns `(witness_pair, timed_out)`. When `timed_out` is True, callers
         MUST NOT treat `None` as a proof of unsatisfiability.
         """
         limit = node_limit if node_limit is not None else self.default_node_limit
@@ -110,29 +174,35 @@ class SolverEngine:
                 if not state.assign(idx, val):
                     state.undo_to(base_mark)
                     return None, False
-            if not self._propagate_all(state, constraints):
-                state.undo_to(base_mark)
-                return None, False
+        if sec_assumptions:
+            for sidx, val in sec_assumptions:
+                if not state.assign_sec(sidx, val):
+                    state.undo_to(base_mark)
+                    return None, False
+        if (assumptions or sec_assumptions) and not self._propagate_all(state, constraints):
+            state.undo_to(base_mark)
+            return None, False
 
         second_val = SAFE if prefer_val == MINE else MINE
 
-        def dfs() -> list[int] | None:
+        def dfs() -> tuple[list[int], list[int]] | None:
             nodes[0] += 1
             if nodes[0] > limit:
                 timed_out[0] = True
                 return None
-            if state.unknown_count == 0:
+            if state.unknown_count == 0 and state.sec_unknown_count == 0:
                 if self._check_all(state, constraints):
-                    return state.snapshot()
+                    return (state.snapshot(), state.snapshot_sec())
                 return None
 
-            var = self._choose_branch_var(state, constraints)
+            kind, var = self._choose_branch_var(state, constraints)
             if var < 0:
                 return None
 
+            assign_fn = state.assign_sec if kind == "sec" else state.assign
             for val in (prefer_val, second_val):
                 m = state.mark()
-                if state.assign(var, val) and self._propagate_all(state, constraints):
+                if assign_fn(var, val) and self._propagate_all(state, constraints):
                     sol = dfs()
                     if sol is not None:
                         return sol
@@ -146,23 +216,46 @@ class SolverEngine:
         state.undo_to(base_mark)
         return witness, timed_out[0]
 
+    def solve_feasibility(
+        self,
+        state: SolverState,
+        constraints: list[RuleConstraint],
+        assumptions: list[tuple[int, int]] | None = None,
+        node_limit: int | None = None,
+        prefer_val: int = MINE,
+    ) -> tuple[list[int] | None, bool]:
+        """Backwards-compatible feasibility wrapper returning only primary witness values."""
+        res, timed_out = self.solve_feasibility_full(
+            state,
+            constraints,
+            assumptions=assumptions,
+            node_limit=node_limit,
+            prefer_val=prefer_val,
+        )
+        return (res[0] if res is not None else None), timed_out
+
     def find_forced_moves(
         self,
         game_state: GameState,
         find_all: bool = True,
         node_limit: int | None = None,
     ) -> list[Move]:
-        """Return deterministically forced moves for all UNREVEALED cells."""
+        """Return deterministically forced moves for primary UNREVEALED and secondary UNDECIDED cells."""
         board = game_state.board
         if board is None:
             return []
 
         state, constraints = self._init_state(game_state)
         cols = board.cols
+        sec_board = game_state.secondary_board
+        has_sec = sec_board is not None and state.sec_n > 0
+        sec_cols = sec_board.cols if sec_board is not None else 0
 
-        # Collect any cells already forced purely by initial fixpoint propagation
+        # Collect forced moves already implied by initial fixpoint propagation
         forced_moves: list[Move] = []
-        forced_indices: set[int] = set()
+        forced_pri: set[int] = set()
+        forced_sec: set[int] = set()
+
         for r in range(board.rows):
             for c in range(cols):
                 idx = r * cols + c
@@ -173,36 +266,75 @@ class SolverEngine:
                             row=r,
                             col=c,
                             action=action,
+                            board_target="primary",
                             reason="Unit/structural propagation",
                         )
                     )
-                    forced_indices.add(idx)
+                    forced_pri.add(idx)
+
+        if has_sec and sec_board is not None:
+            for r in range(sec_board.rows):
+                for c in range(sec_cols):
+                    sidx = r * sec_cols + c
+                    if (
+                        sec_board.cell(r, c).state == CellState.SECONDARY_UNDECIDED
+                        and state.sec_vals[sidx] != UNKNOWN
+                    ):
+                        action = (
+                            Action.SECONDARY_LOCK
+                            if state.sec_vals[sidx] == MINE
+                            else Action.SECONDARY_REJECT
+                        )
+                        forced_moves.append(
+                            Move(
+                                row=r,
+                                col=c,
+                                action=action,
+                                board_target="secondary",
+                                reason="Unit/bijection propagation",
+                            )
+                        )
+                        forced_sec.add(sidx)
 
         if forced_moves and not find_all:
-            return forced_moves
+            return self._sort_moves(forced_moves)
 
-        unknown_cells = [
+        unknown_pri = [
             r * cols + c
             for r in range(board.rows)
             for c in range(cols)
             if state.vals[r * cols + c] == UNKNOWN
         ]
-        if not unknown_cells:
+        unknown_sec = (
+            [
+                r * sec_cols + c
+                for r in range(sec_board.rows)
+                for c in range(sec_cols)
+                if sec_board.cell(r, c).state == CellState.SECONDARY_UNDECIDED
+                and state.sec_vals[r * sec_cols + c] == UNKNOWN
+            ]
+            if (has_sec and sec_board is not None)
+            else []
+        )
+
+        if not unknown_pri and not unknown_sec:
             return self._sort_moves(forced_moves)
 
         # Find initial witness solution
-        witness0, timed_out = self.solve_feasibility(
-            state, constraints, assumptions=None, node_limit=node_limit
+        witness0, timed_out = self.solve_feasibility_full(
+            state, constraints, node_limit=node_limit
         )
         if timed_out:
             return self._sort_moves(forced_moves)
         if witness0 is None:
             raise UnsatisfiableBoardError("No valid solution exists for current board")
 
-        cand_mine = {u for u in unknown_cells if witness0[u] == MINE}
-        cand_safe = {u for u in unknown_cells if witness0[u] == SAFE}
+        w0_pri, w0_sec = witness0
+        cand_pri_mine = {u for u in unknown_pri if w0_pri[u] == MINE}
+        cand_pri_safe = {u for u in unknown_pri if w0_pri[u] == SAFE}
+        cand_sec_lock = {u for u in unknown_sec if w0_sec[u] == MINE}
+        cand_sec_rej = {u for u in unknown_sec if w0_sec[u] == SAFE}
 
-        # Order candidates: frontier cells adjacent to revealed clues or flags first
         def frontier_key(idx: int) -> tuple[int, int]:
             has_revealed = any(
                 board.cell(nb // cols, nb % cols).state != CellState.UNREVEALED
@@ -210,18 +342,15 @@ class SolverEngine:
             )
             return (0 if has_revealed else 1, idx)
 
-        ordered = sorted(unknown_cells, key=frontier_key)
-        for u in ordered:
-            if u in cand_mine:
-                alt_val = SAFE
-                action = Action.FLAG
-            elif u in cand_safe:
-                alt_val = MINE
-                action = Action.REVEAL
+        for u in sorted(unknown_pri, key=frontier_key):
+            if u in cand_pri_mine:
+                alt_val, action = SAFE, Action.FLAG
+            elif u in cand_pri_safe:
+                alt_val, action = MINE, Action.REVEAL
             else:
                 continue
 
-            alt_witness, alt_to = self.solve_feasibility(
+            alt_w, alt_to = self.solve_feasibility_full(
                 state,
                 constraints,
                 assumptions=[(u, alt_val)],
@@ -229,30 +358,73 @@ class SolverEngine:
                 prefer_val=alt_val,
             )
             if alt_to:
-                # Never treat timeout as UNSAT; skip this cell safely
-                cand_mine.discard(u)
-                cand_safe.discard(u)
+                cand_pri_mine.discard(u)
+                cand_pri_safe.discard(u)
                 continue
-
-            if alt_witness is not None:
-                # Intersect both candidate sets against counterexample witness
-                cand_mine = {x for x in cand_mine if alt_witness[x] == MINE}
-                cand_safe = {x for x in cand_safe if alt_witness[x] == SAFE}
+            if alt_w is not None:
+                ap, asec = alt_w
+                cand_pri_mine = {x for x in cand_pri_mine if ap[x] == MINE}
+                cand_pri_safe = {x for x in cand_pri_safe if ap[x] == SAFE}
+                cand_sec_lock = {x for x in cand_sec_lock if asec[x] == MINE}
+                cand_sec_rej = {x for x in cand_sec_rej if asec[x] == SAFE}
             else:
-                # Proven UNSAT under opposite assumption -> u is forced!
-                if u not in forced_indices:
+                if u not in forced_pri:
                     r, c = divmod(u, cols)
                     forced_moves.append(
                         Move(
                             row=r,
                             col=c,
                             action=action,
+                            board_target="primary",
                             reason="Proven by refutation",
                         )
                     )
-                    forced_indices.add(u)
-                cand_mine.discard(u)
-                cand_safe.discard(u)
+                    forced_pri.add(u)
+                cand_pri_mine.discard(u)
+                cand_pri_safe.discard(u)
+                if not find_all:
+                    return self._sort_moves(forced_moves)
+
+        for sidx in unknown_sec:
+            if sidx in cand_sec_lock:
+                alt_val, action = SAFE, Action.SECONDARY_LOCK
+            elif sidx in cand_sec_rej:
+                alt_val, action = MINE, Action.SECONDARY_REJECT
+            else:
+                continue
+
+            alt_w, alt_to = self.solve_feasibility_full(
+                state,
+                constraints,
+                sec_assumptions=[(sidx, alt_val)],
+                node_limit=node_limit,
+                prefer_val=alt_val,
+            )
+            if alt_to:
+                cand_sec_lock.discard(sidx)
+                cand_sec_rej.discard(sidx)
+                continue
+            if alt_w is not None:
+                ap, asec = alt_w
+                cand_pri_mine = {x for x in cand_pri_mine if ap[x] == MINE}
+                cand_pri_safe = {x for x in cand_pri_safe if ap[x] == SAFE}
+                cand_sec_lock = {x for x in cand_sec_lock if asec[x] == MINE}
+                cand_sec_rej = {x for x in cand_sec_rej if asec[x] == SAFE}
+            else:
+                if sidx not in forced_sec:
+                    r, c = divmod(sidx, sec_cols)
+                    forced_moves.append(
+                        Move(
+                            row=r,
+                            col=c,
+                            action=action,
+                            board_target="secondary",
+                            reason="Proven by refutation",
+                        )
+                    )
+                    forced_sec.add(sidx)
+                cand_sec_lock.discard(sidx)
+                cand_sec_rej.discard(sidx)
                 if not find_all:
                     return self._sort_moves(forced_moves)
 
@@ -260,8 +432,10 @@ class SolverEngine:
 
     @staticmethod
     def _sort_moves(moves: list[Move]) -> list[Move]:
-        # Prefer REVEAL before FLAG (revealing gains information faster), then row-major
-        return sorted(
-            moves,
-            key=lambda m: (0 if m.action == Action.REVEAL else 1, m.row, m.col),
-        )
+        order = {
+            Action.REVEAL: 0,
+            Action.FLAG: 1,
+            Action.SECONDARY_LOCK: 2,
+            Action.SECONDARY_REJECT: 3,
+        }
+        return sorted(moves, key=lambda m: (order.get(m.action, 9), m.row, m.col))

@@ -39,8 +39,9 @@ def _format_state(state: GameState) -> str:
         lines.append(state.board.to_ascii())
     if state.secondary_board is not None:
         lines.append(
-            f"Secondary:{state.secondary_board.rows}x{state.secondary_board.cols} detected"
+            f"Secondary:{state.secondary_board.rows}x{state.secondary_board.cols}"
         )
+        lines.append(state.secondary_board.to_ascii())
     return "\n".join(lines)
 
 
@@ -59,12 +60,20 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             moves = solver.find_forced_moves(state, find_all=True)
             print(f"\nForced moves ({len(moves)}):")
             for mv in moves:
+                tboard = (
+                    state.secondary_board
+                    if mv.board_target == "secondary"
+                    else state.board
+                )
                 cx, cy = (
-                    state.board.geometry.cell_center(mv.row, mv.col)
-                    if state.board.geometry
+                    tboard.geometry.cell_center(mv.row, mv.col)
+                    if tboard is not None and tboard.geometry
                     else (-1, -1)
                 )
-                print(f"  - {mv.action.value:6s} ({mv.row}, {mv.col}) px=({cx}, {cy}) [{mv.reason}]")
+                tag = " [sec]" if mv.board_target == "secondary" else ""
+                print(
+                    f"  - {mv.action.value:16s}{tag} ({mv.row}, {mv.col}) px=({cx}, {cy}) [{mv.reason}]"
+                )
         except SolverError as exc:
             print(f"\nSolver: {exc}")
     return 0

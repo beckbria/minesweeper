@@ -599,21 +599,110 @@ def extract_board_templates() -> dict[str, dict]:
     return avg_dict_templates(buckets)
 
 
+def extract_board_letter_templates() -> dict[str, dict]:
+    """Extract uppercase board letters A..H for Rule [2E] (Encrypted)."""
+    buckets: dict[str, list[tuple[list[float], float, int]]] = defaultdict(list)
+
+    def local_lines(crop_im: Image.Image) -> tuple[list[int], list[int]]:
+        cw, ch = crop_im.size
+        cd = crop_im.tobytes()
+
+        def grp(vs: list[int]) -> list[int]:
+            runs: list[list[int]] = []
+            for v in vs:
+                if not runs or v > runs[-1][1] + 4:
+                    runs.append([v, v])
+                else:
+                    runs[-1][1] = v
+            return [(a + b) // 2 for a, b in runs]
+
+        hr = grp([y for y in range(ch) if sum(1 for v in cd[y * cw : (y + 1) * cw] if v > 190) > cw * 0.5])
+        vc = grp([x for x in range(cw) if sum(1 for y in range(ch) if cd[y * cw + x] > 190) > ch * 0.5])
+        return vc, hr
+
+    # 1. Extract A..E from left 5x5 grid in 2e-rule.png
+    im_er = Image.open(RULES2 / "2e-rule.png").convert("L")
+    ew, eh = im_er.size
+    left_er = im_er.crop((int(ew * 0.20), int(eh * 0.02), int(ew * 0.52), int(eh * 0.70)))
+    exs, eys = local_lines(left_er)
+    if len(exs) == 6 and len(eys) == 6:
+        rule_coords = [
+            (3, 2, "A"),
+            (0, 2, "B"), (0, 3, "B"), (1, 0, "B"), (1, 4, "B"), (2, 4, "B"), (3, 0, "B"),
+            (2, 0, "C"),
+            (1, 1, "D"), (1, 3, "D"), (2, 2, "D"), (3, 1, "D"), (3, 4, "D"), (4, 3, "D"),
+            (2, 1, "E"),
+        ]
+        for r, c, ch in rule_coords:
+            fg = extract_cell_fg(left_er, exs, eys, r, c)
+            buckets[ch].append((normalize_glyph(fg), fg.size[0] / max(1, fg.size[1]), count_holes(fg)))
+    else:
+        print(f"WARN 2e-rule grid: xs={len(exs)} ys={len(eys)}")
+
+    # 2. Extract C..F from primary 6x6 grid in 2e-board.png
+    im2e, _, _ = normalize_canvas(Image.open(RULES2 / "2e-board.png"))
+    g2e = im2e.convert("L")
+    w2e, h2e = g2e.size
+    left_2e = g2e.crop((int(w2e * 0.18), int(h2e * 0.28), int(w2e * 0.50), int(h2e * 0.85)))
+    bxs, bys = local_lines(left_2e)
+    if len(bxs) == 7 and len(bys) == 7:
+        board_coords = [
+            (1, 4, "C"), (4, 5, "C"),
+            (0, 3, "D"),
+            (5, 3, "E"),
+            (0, 0, "F"), (0, 1, "F"), (0, 4, "F"),
+        ]
+        for r, c, ch in board_coords:
+            fg = extract_cell_fg(left_2e, bxs, bys, r, c)
+            buckets[ch].append((normalize_glyph(fg), fg.size[0] / max(1, fg.size[1]), count_holes(fg)))
+    else:
+        print(f"WARN 2e-board primary grid: xs={len(bxs)} ys={len(bys)}")
+
+    # 3. Synthesize geometric 'G' and 'H' matching ~6px stroke weight on 54px height (for 7x7 and 8x8)
+    im_g = Image.new("L", (56, 56), 0)
+    dg = ImageDraw.Draw(im_g)
+    dg.arc((3, 2, 53, 52), start=35, end=330, fill=255, width=7)
+    dg.rectangle((30, 26, 52, 33), fill=255)
+    dg.rectangle((45, 26, 52, 48), fill=255)
+    bb_g = im_g.getbbox()
+    if bb_g:
+        gg = im_g.crop(bb_g)
+        buckets["G"].append((normalize_glyph(gg), gg.size[0] / max(1, gg.size[1]), count_holes(gg)))
+
+    im_h = Image.new("L", (52, 56), 0)
+    dh = ImageDraw.Draw(im_h)
+    dh.rectangle((3, 2, 10, 54), fill=255)
+    dh.rectangle((41, 2, 48, 54), fill=255)
+    dh.rectangle((3, 24, 48, 31), fill=255)
+    bb_h = im_h.getbbox()
+    if bb_h:
+        gh = im_h.crop(bb_h)
+        buckets["H"].append((normalize_glyph(gh), gh.size[0] / max(1, gh.size[1]), count_holes(gh)))
+
+    print(f"Board letter extraction: { {k: len(v) for k, v in sorted(buckets.items())} }")
+    return avg_dict_templates(buckets)
+
+
 def main() -> None:
     hud = extract_hud_templates()
     board = extract_board_templates()
+    board_letters = extract_board_letter_templates()
     payload = {
         "template_size": TEMPLATE_SIZE,
         "hud": hud,
         "board": board,
+        "board_letters": board_letters,
     }
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     OUT_PATH.write_text(json.dumps(payload, separators=(",", ":")))
     print(f"Wrote {OUT_PATH} ({OUT_PATH.stat().st_size} bytes)")
     print("HUD chars:", "".join(sorted(hud.keys())))
     print("Board chars:", "".join(sorted(board.keys())))
+    print("Board letters:", "".join(sorted(board_letters.keys())))
     for k, v in sorted(board.items()):
         print(f"  board[{k!r}]: samples={v['samples']} aspect={v['aspect']} holes={v['holes']}")
+    for k, v in sorted(board_letters.items()):
+        print(f"  letter[{k!r}]: samples={v['samples']} aspect={v['aspect']} holes={v['holes']}")
 
 
 if __name__ == "__main__":

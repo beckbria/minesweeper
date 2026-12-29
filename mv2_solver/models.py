@@ -47,6 +47,9 @@ class CellState(str, Enum):
     FLAG = "FLAG"
     CLUE = "CLUE"
     HIDDEN_CLUE = "HIDDEN_CLUE"
+    SECONDARY_UNDECIDED = "SECONDARY_UNDECIDED"
+    SECONDARY_REJECTED = "SECONDARY_REJECTED"
+    SECONDARY_LOCKED = "SECONDARY_LOCKED"
     UNKNOWN = "UNKNOWN"
 
 
@@ -138,8 +141,18 @@ class Board:
                     sym = "F"
                 elif cell.state == CellState.HIDDEN_CLUE:
                     sym = "?"
+                elif cell.state == CellState.SECONDARY_UNDECIDED:
+                    sym = "."
+                elif cell.state == CellState.SECONDARY_REJECTED:
+                    sym = "X"
+                elif cell.state == CellState.SECONDARY_LOCKED:
+                    sym = "O"
                 elif cell.state == CellState.CLUE:
-                    if cell.clue_value is not None:
+                    if cell.liar_marked and cell.clue_value is not None:
+                        sym = f"{cell.clue_value}±"
+                    elif cell.clue_letter:
+                        sym = cell.clue_letter
+                    elif cell.clue_value is not None:
                         sym = str(cell.clue_value)
                     elif cell.raw_text:
                         sym = cell.raw_text

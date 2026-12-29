@@ -7,7 +7,11 @@ import re
 from PIL import Image
 
 from mv2_solver.models import Board, Cell, CellState, GridGeometry, RuleId
-from mv2_solver.vision.glyphs import recognize_board_glyph, segment_text_line
+from mv2_solver.vision.glyphs import (
+    recognize_board_glyph,
+    recognize_board_letter,
+    segment_text_line,
+)
 
 _RADICAL_RE = re.compile(r"^(\d*)√(\d+)$")
 
@@ -36,14 +40,23 @@ def _classify_cell(
     has_coloring: bool,
     rules: list[RuleId],
     valid_product_sqs: set[int] | None = None,
+    max_letters: int = 8,
 ) -> Cell:
     rect = grid.cell_rect(r, c)
     is_2p = RuleId.R2P in rules
-    pad_x = max(2, int(rect.w * (0.04 if is_2p else 0.11)))
-    pad_y = max(2, int(rect.h * (0.08 if is_2p else 0.11)))
-    # At lower resolutions (e.g. 1280x720), 0.04*rect.w can be only 2px which touches the
-    # anti-aliased grid border line; ensure at least 4px inset when cell is wide enough.
-    if is_2p and rect.w >= 40:
+    is_2l = RuleId.R2L in rules
+    if is_2p:
+        pad_x = max(2, int(rect.w * 0.04))
+        pad_y = max(2, int(rect.h * 0.08))
+    elif is_2l:
+        pad_x = max(2, int(rect.w * 0.06))
+        pad_y = max(2, int(rect.h * 0.06))
+    else:
+        pad_x = max(2, int(rect.w * 0.11))
+        pad_y = max(2, int(rect.h * 0.11))
+    # At lower resolutions (e.g. 1280x720), small fractional padding can touch the
+    # anti-aliased grid border line; ensure at least 3px inset when cell is wide enough.
+    if (is_2p or is_2l) and rect.w >= 40:
         pad_x = max(pad_x, 3)
         pad_y = max(pad_y, 3)
     crop_rgb = rgb_im.crop(
@@ -219,6 +232,90 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
+    # Rule [2E] Encrypted: single uppercase letter clue or '?'
+    if RuleId.R2E in rules:
+        ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
+        if ch_q == "?" and score_q > 0.35:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.HIDDEN_CLUE,
+                raw_text="?",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        ch_l, score_l = recognize_board_letter(fg_tight, max_letters=max_letters)
+        if ch_l and score_l > 0.35:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.CLUE,
+                clue_letter=ch_l,
+                raw_text=ch_l,
+                colored=colored,
+                dimmed=dimmed,
+            )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text=ch_l,
+            colored=colored,
+            dimmed=dimmed,
+        )
+
+    # Rule [2L] Liar: digit clue with optional upper-right `±` superscript
+    if is_2l:
+        ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
+        if ch_q == "?" and score_q > 0.35:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.HIDDEN_CLUE,
+                raw_text="?",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        for split_th in (70, 95, 120):
+            boxes = segment_text_line(fg_tight, thresh=60, do_strip=False, split_thresh=split_th)
+            if len(boxes) == 2:
+                b0, b1 = boxes[0], boxes[1]
+                b0_h = b0[3] - b0[1]
+                b1_h = b1[3] - b1[1]
+                if b1_h <= b0_h * 0.58 and b1[3] <= b0[1] + b0_h * 0.50:
+                    d_ch, d_sc = recognize_board_glyph(fg_tight.crop(b0), allow_question=False)
+                    if d_ch.isdigit() and d_sc > 0.35:
+                        return Cell(
+                            row=r,
+                            col=c,
+                            state=CellState.CLUE,
+                            clue_value=int(d_ch),
+                            raw_text=f"{d_ch}±",
+                            colored=colored,
+                            dimmed=dimmed,
+                            liar_marked=True,
+                        )
+        ch_d, score_d = recognize_board_glyph(fg_tight, allow_question=False)
+        if ch_d.isdigit() and score_d > 0.35:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.CLUE,
+                clue_value=int(ch_d),
+                raw_text=ch_d,
+                colored=colored,
+                dimmed=dimmed,
+                liar_marked=False,
+            )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text=ch_d,
+            colored=colored,
+            dimmed=dimmed,
+        )
+
     # Rule [2A] Area: support multi-digit clues >= 10
     if RuleId.R2A in rules:
         ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
@@ -283,6 +380,7 @@ def classify_board(
     grid: GridGeometry,
     has_coloring: bool = False,
     rules: list[RuleId] | None = None,
+    max_letters: int | None = None,
 ) -> Board:
     """Classify every cell of a detected board grid."""
     rgb = im.convert("RGB")
@@ -292,6 +390,7 @@ def classify_board(
         if RuleId.R2P in active_rules
         else None
     )
+    letter_limit = max_letters if max_letters is not None else max(grid.rows, grid.cols)
     cells: list[list[Cell]] = []
     colored_count = 0
     for r in range(grid.rows):
@@ -305,6 +404,7 @@ def classify_board(
                 has_coloring=has_coloring,
                 rules=active_rules,
                 valid_product_sqs=valid_psqs,
+                max_letters=letter_limit,
             )
             if cell.colored:
                 colored_count += 1
@@ -318,3 +418,110 @@ def classify_board(
         geometry=grid,
         is_checkerboard=is_checker,
     )
+
+
+def classify_secondary_board(
+    im: Image.Image,
+    grid: GridGeometry,
+    rules: list[RuleId] | None = None,
+) -> Board:
+    """Classify every cell of a secondary tracking board ([2E] cipher or [2L] liar grid)."""
+    rgb = im.convert("RGB")
+    active_rules = rules or []
+    is_2e = RuleId.R2E in active_rules
+    cells: list[list[Cell]] = []
+    for r in range(grid.rows):
+        row_cells: list[Cell] = []
+        for c in range(grid.cols):
+            rect = grid.cell_rect(r, c)
+            pad_x = max(2, int(rect.w * 0.10))
+            pad_y = max(2, int(rect.h * 0.10))
+            if rect.w >= 40:
+                pad_x = max(pad_x, 3)
+                pad_y = max(pad_y, 3)
+            crop_rgb = rgb.crop(
+                (rect.x + pad_x, rect.y + pad_y, rect.x + rect.w - pad_x, rect.y + rect.h - pad_y)
+            )
+            cw, ch = crop_rgb.size
+            if cw <= 2 or ch <= 2:
+                row_cells.append(Cell(row=r, col=c, state=CellState.UNKNOWN))
+                continue
+
+            raw_rgb = crop_rgb.tobytes()
+            raw_l = crop_rgb.convert("L").tobytes()
+            total_px = cw * ch
+
+            # Local perimeter background luminance (immune to hover highlight bg~51)
+            ring: list[int] = []
+            for x in range(cw):
+                ring.append(raw_l[x])
+                ring.append(raw_l[(ch - 1) * cw + x])
+            for y in range(ch):
+                ring.append(raw_l[y * cw])
+                ring.append(raw_l[y * cw + cw - 1])
+            ring.sort()
+            bg_lum = ring[len(ring) // 2]
+
+            # Yellow 'O' lock marker (used in [2L] and optionally highlighted)
+            yellow_px = 0
+            for i in range(0, len(raw_rgb), 3):
+                if raw_rgb[i] > 160 and raw_rgb[i + 1] > 160 and raw_rgb[i + 2] < 70:
+                    yellow_px += 1
+            if yellow_px > total_px * 0.005:
+                row_cells.append(
+                    Cell(row=r, col=c, state=CellState.SECONDARY_LOCKED, raw_text="O")
+                )
+                continue
+
+            fg_thresh = bg_lum + 30
+            fg_count = 0
+            peak_lum = 0
+            min_x, min_y, max_x, max_y = cw, ch, -1, -1
+            for y in range(ch):
+                roff = y * cw
+                for x in range(cw):
+                    v = raw_l[roff + x]
+                    if v > fg_thresh:
+                        fg_count += 1
+                        if v > peak_lum:
+                            peak_lum = v
+                        if x < min_x:
+                            min_x = x
+                        if x > max_x:
+                            max_x = x
+                        if y < min_y:
+                            min_y = y
+                        if y > max_y:
+                            max_y = y
+
+            if fg_count < total_px * 0.004 or max_x < min_x:
+                row_cells.append(
+                    Cell(row=r, col=c, state=CellState.SECONDARY_UNDECIDED, raw_text=".")
+                )
+                continue
+
+            rel_w = (max_x - min_x + 1) / cw
+            rel_h = (max_y - min_y + 1) / ch
+
+            if is_2e:
+                if rel_h > 0.50 and rel_w > 0.50 and peak_lum > 165:
+                    st_cell = CellState.SECONDARY_REJECTED
+                    sym = "X"
+                elif rel_h <= 0.50 and peak_lum > 165:
+                    st_cell = CellState.SECONDARY_LOCKED
+                    sym = "O"
+                else:
+                    st_cell = CellState.SECONDARY_UNDECIDED
+                    sym = "."
+            else:
+                if fg_count > total_px * 0.01 and rel_h > 0.45:
+                    st_cell = CellState.SECONDARY_REJECTED
+                    sym = "X"
+                else:
+                    st_cell = CellState.SECONDARY_UNDECIDED
+                    sym = "."
+
+            row_cells.append(Cell(row=r, col=c, state=st_cell, raw_text=sym))
+        cells.append(row_cells)
+
+    return Board(rows=grid.rows, cols=grid.cols, cells=cells, geometry=grid)

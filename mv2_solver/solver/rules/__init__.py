@@ -1,4 +1,4 @@
-"""Rule constraint registry for composable solving."""
+"""Rule constraint registry for composable solving (all 16 rules supported)."""
 
 from __future__ import annotations
 
@@ -13,9 +13,11 @@ from mv2_solver.solver.rules.bridge_2b import Bridge2BConstraint
 from mv2_solver.solver.rules.connected_2c import Connected2CConstraint
 from mv2_solver.solver.rules.cross_2x import Cross2XConstraint
 from mv2_solver.solver.rules.deviation_2d import Deviation2DConstraint
+from mv2_solver.solver.rules.encrypted_2e import Encrypted2EConstraint
 from mv2_solver.solver.rules.flowers_2f import Flowers2FConstraint
 from mv2_solver.solver.rules.group_2g import GROUP_SIZE, Group2GConstraint
 from mv2_solver.solver.rules.horizontal_2h import Horizontal2HConstraint
+from mv2_solver.solver.rules.liar_2l import Liar2LConstraint
 from mv2_solver.solver.rules.modulo_2m import Modulo2MConstraint
 from mv2_solver.solver.rules.product_2p import Product2PConstraint
 from mv2_solver.solver.rules.segment_2s import Segment2SConstraint
@@ -30,9 +32,11 @@ IMPLEMENTED_RULES: frozenset[RuleId] = frozenset(
         RuleId.R2B,
         RuleId.R2C,
         RuleId.R2D,
+        RuleId.R2E,
         RuleId.R2F,
         RuleId.R2G,
         RuleId.R2H,
+        RuleId.R2L,
         RuleId.R2M,
         RuleId.R2P,
         RuleId.R2S,
@@ -42,14 +46,22 @@ IMPLEMENTED_RULES: frozenset[RuleId] = frozenset(
 )
 
 ALTERNATE_CLUE_RULES: frozenset[RuleId] = frozenset(
-    {RuleId.R2A, RuleId.R2D, RuleId.R2M, RuleId.R2P, RuleId.R2X}
+    {
+        RuleId.R2A,
+        RuleId.R2D,
+        RuleId.R2E,
+        RuleId.R2L,
+        RuleId.R2M,
+        RuleId.R2P,
+        RuleId.R2X,
+    }
 )
 
 
 def build_constraints(game_state: GameState) -> list[RuleConstraint]:
     """Build the full constraint stack for a parsed GameState.
 
-    Raises UnsupportedRuleError if any active rule is not yet implemented or if
+    Raises UnsupportedRuleError if any active rule is not implemented or if
     conflicting clue-interpretation rules are combined.
     """
     active_rules = list(game_state.hud.rules)
@@ -100,6 +112,10 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             constraints.append(
                 Deviation2DConstraint(rows, cols, build_clue_list(game_state))
             )
+        elif clue_rule == RuleId.R2E:
+            constraints.append(Encrypted2EConstraint(game_state))
+        elif clue_rule == RuleId.R2L:
+            constraints.append(Liar2LConstraint(game_state))
         elif clue_rule == RuleId.R2M:
             constraints.append(Modulo2MConstraint(build_clue_list(game_state)))
         elif clue_rule == RuleId.R2P:

@@ -151,9 +151,10 @@ class TestSolver2G(unittest.TestCase):
         self.assertTrue(_check_2g_layout(5, 5, valid_right))
 
     def test_unsupported_rule_raises(self) -> None:
-        st = ScreenReader().read(Image.open(RULES2 / "2e-board.png"))
+        # All 16 individual rules are implemented; combining two alternate clue rules must raise.
+        gs = _make_game_state([RuleId.R2D, RuleId.R2M], 5, 5, 10, set(), set(), set())
         with self.assertRaises(UnsupportedRuleError):
-            SolverEngine().find_forced_moves(st)
+            SolverEngine().find_forced_moves(gs)
 
     def test_vanilla_board_sound_moves(self) -> None:
         # Classic 5x5 Vanilla puzzle:

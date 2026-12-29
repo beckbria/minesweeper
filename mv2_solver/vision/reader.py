@@ -6,7 +6,7 @@ from PIL import Image
 
 from mv2_solver.models import DialogKind, GameState, GameStatus
 from mv2_solver.vision.board_detector import detect_grids, normalize_canvas
-from mv2_solver.vision.cell_classifier import classify_board
+from mv2_solver.vision.cell_classifier import classify_board, classify_secondary_board
 from mv2_solver.vision.dialog import detect_dialog
 from mv2_solver.vision.hud import parse_hud
 
@@ -52,20 +52,25 @@ class ScreenReader:
         secondary_board = None
 
         if primary_grid is not None:
+            max_letters = (
+                secondary_grid.cols
+                if secondary_grid is not None
+                else primary_grid.rows
+            )
             primary_board = classify_board(
                 canvas,
                 primary_grid,
                 has_coloring=hud.has_coloring,
                 rules=hud.rules,
+                max_letters=max_letters,
             )
             if off_x or off_y:
                 primary_board.geometry = primary_grid.offset(off_x, off_y)
 
         if secondary_grid is not None:
-            secondary_board = classify_board(
+            secondary_board = classify_secondary_board(
                 canvas,
                 secondary_grid,
-                has_coloring=False,
                 rules=hud.rules,
             )
             if off_x or off_y:

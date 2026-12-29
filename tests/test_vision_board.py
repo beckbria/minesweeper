@@ -236,6 +236,74 @@ class TestVisionBoard(unittest.TestCase):
                         self.assertEqual(cell.product_sq, psq, f"({r},{c})")
                         self.assertEqual(cell.raw_text, txt, f"({r},{c})")
 
+    def test_2e_board_letters_and_secondary(self) -> None:
+        exp_letters = {
+            (0, 0): "F",
+            (0, 1): "F",
+            (0, 3): "D",
+            (0, 4): "F",
+            (1, 4): "C",
+            (4, 5): "C",
+            (5, 3): "E",
+        }
+        exp_sec_x = {(2, 0), (2, 2), (2, 4), (5, 0)}
+        base = Image.open(RULES2 / "2e-board.png").convert("RGB")
+        for sz in [None, (1280, 720), (1920, 1080)]:
+            im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+            with self.subTest(size=sz or base.size):
+                st = self.reader.read(im)
+                self.assertIsNotNone(st.board)
+                self.assertIsNotNone(st.secondary_board)
+                self.assertEqual(st.board.count_state(CellState.UNKNOWN), 0)
+                self.assertEqual(st.secondary_board.count_state(CellState.UNKNOWN), 0)
+                for r in range(6):
+                    for c in range(6):
+                        cell = st.board.cell(r, c)
+                        if (r, c) in exp_letters:
+                            self.assertEqual(cell.state, CellState.CLUE)
+                            self.assertEqual(cell.clue_letter, exp_letters[(r, c)])
+                        elif (r, c) == (5, 5):
+                            self.assertEqual(cell.state, CellState.HIDDEN_CLUE)
+                        else:
+                            self.assertEqual(cell.state, CellState.UNREVEALED)
+                        scell = st.secondary_board.cell(r, c)
+                        if (r, c) in exp_sec_x:
+                            self.assertEqual(scell.state, CellState.SECONDARY_REJECTED)
+                        else:
+                            self.assertEqual(scell.state, CellState.SECONDARY_UNDECIDED)
+
+    def test_2l_board_clues_superscripts_and_secondary(self) -> None:
+        exp_liars = {(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 4)}
+        exp_clues = {
+            (0, 0): 1, (0, 1): 2, (0, 2): 3,
+            (1, 2): 2,
+            (2, 3): 4, (2, 5): 3,
+            (3, 0): 4, (3, 3): 3, (3, 4): 3,
+            (4, 3): 4, (4, 5): 4,
+            (5, 4): 4,
+        }
+        base = Image.open(RULES2 / "2l-board.png").convert("RGB")
+        for sz in [None, (1280, 720), (1920, 1080)]:
+            im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+            with self.subTest(size=sz or base.size):
+                st = self.reader.read(im)
+                self.assertIsNotNone(st.board)
+                self.assertIsNotNone(st.secondary_board)
+                self.assertEqual(st.board.count_state(CellState.UNKNOWN), 0)
+                self.assertEqual(st.secondary_board.count_state(CellState.UNKNOWN), 0)
+                for r in range(6):
+                    for c in range(6):
+                        cell = st.board.cell(r, c)
+                        if (r, c) in exp_clues:
+                            self.assertEqual(cell.state, CellState.CLUE)
+                            self.assertEqual(cell.clue_value, exp_clues[(r, c)])
+                            self.assertEqual(cell.liar_marked, (r, c) in exp_liars)
+                        scell = st.secondary_board.cell(r, c)
+                        if (r, c) in exp_liars:
+                            self.assertEqual(scell.state, CellState.SECONDARY_LOCKED)
+                        else:
+                            self.assertEqual(scell.state, CellState.SECONDARY_REJECTED)
+
 
 if __name__ == "__main__":
     unittest.main()

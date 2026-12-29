@@ -95,7 +95,12 @@ def _diff_boards(prev: Board, curr: Board) -> list[str]:
         for c in range(curr.cols):
             old = prev.cell(r, c)
             new = curr.cell(r, c)
-            if old.state != new.state or old.clue_value != new.clue_value or old.raw_text != new.raw_text:
+            if (
+                old.state != new.state
+                or old.clue_value != new.clue_value
+                or old.clue_pair != new.clue_pair
+                or old.raw_text != new.raw_text
+            ):
                 new_sym = _cell_symbol(new)
                 if old.state == CellState.UNREVEALED:
                     changes.append(f"({r}, {c})={new_sym}")

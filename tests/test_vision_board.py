@@ -168,6 +168,48 @@ class TestVisionBoard(unittest.TestCase):
                     self.assertIsNotNone(st.board)
                     self.assertEqual(_board_to_compact(st.board), expected_rows)
 
+    def test_2x_and_plus_board2_exact_pairs_and_coloring(self) -> None:
+        expected_2x_pairs = {
+            (0, 1): (2, 2),
+            (2, 3): (1, 3),
+            (4, 0): (0, 0),
+        }
+        expected_p2_pairs = {
+            (0, 3): (0, 1),
+            (2, 0): (1, 1),
+            (2, 5): (1, 2),
+            (3, 1): (1, 1),
+            (3, 2): (1, 1),
+            (3, 3): (0, 2),
+            (3, 5): (0, 1),
+            (4, 0): (1, 1),
+            (4, 3): (1, 1),
+            (4, 5): (0, 0),
+            (5, 4): (0, 1),
+            (5, 5): (0, 0),
+        }
+        for fname, exp_pairs in [
+            ("2x-board.png", expected_2x_pairs),
+            ("plus-board2.png", expected_p2_pairs),
+        ]:
+            base = Image.open(RULES2 / fname).convert("RGB")
+            for sz in [None, (1280, 720), (1920, 1080)]:
+                im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+                with self.subTest(file=fname, size=sz or base.size):
+                    st = self.reader.read(im)
+                    self.assertIsNotNone(st.board)
+                    self.assertTrue(st.board.is_checkerboard)
+                    self.assertEqual(st.board.count_state(CellState.UNKNOWN), 0)
+                    for r in range(st.board.rows):
+                        for c in range(st.board.cols):
+                            cell = st.board.cell(r, c)
+                            self.assertEqual(cell.colored, (r + c) % 2 == 1, f"({r},{c})")
+                            if (r, c) in exp_pairs:
+                                self.assertEqual(cell.state, CellState.CLUE, f"({r},{c})")
+                                self.assertEqual(cell.clue_pair, exp_pairs[(r, c)], f"({r},{c})")
+                            else:
+                                self.assertIsNone(cell.clue_pair, f"({r},{c})")
+
 
 if __name__ == "__main__":
     unittest.main()

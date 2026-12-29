@@ -2,7 +2,7 @@
 
 Pure-Python Windows automation and deterministic constraint-satisfaction solver for **14 Minesweeper Variants 2**.
 
-Currently implements the full Win32 capture/input pipeline, resolution-independent vision engine, modal dialog detection, composable solver framework, and **Phase 1 rules: `[R]` Mine Count, `[V]` Vanilla, and `[2G]` Group**.
+Currently implements the full Win32 capture/input pipeline, resolution-independent vision engine, modal dialog detection, composable solver framework, and **Phase 1 & 2 rules: `[R]`, `[V]`, `[2G]`, `[2H]`, `[2T]`, `[2S]`, `[2F]`, `[2D]`, `[2M]`, `[2X]`** (including multi-rule combinations such as `[2G][2X]`).
 
 See [DESIGN.md](DESIGN.md) for the complete architecture and specifications for all 15 rules.
 

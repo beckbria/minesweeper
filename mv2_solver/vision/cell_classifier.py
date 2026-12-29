@@ -84,23 +84,44 @@ def _classify_cell(
     fg_full = Image.frombytes("L", (cw, ch), bytes(fg_bytes))
     fg_tight = fg_full.crop((min_x, min_y, max_x + 1, max_y + 1))
 
-    # Detect multi-component clues (e.g. 2X two-digit pair or 2P radical) without crashing
+    # Detect multi-component clues (e.g. 2X two-digit pair) with strict safety guard
     is_2x = RuleId.R2X in rules
     if is_2x:
-        boxes = segment_text_line(fg_tight, thresh=80, do_strip=False, split_thresh=80)
-        if len(boxes) == 2:
-            d1, s1 = recognize_board_glyph(fg_tight.crop(boxes[0]))
-            d2, s2 = recognize_board_glyph(fg_tight.crop(boxes[1]))
-            if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
-                return Cell(
-                    row=r,
-                    col=c,
-                    state=CellState.CLUE,
-                    clue_pair=(int(d1), int(d2)),
-                    raw_text=f"{d1}{d2}",
-                    colored=colored,
-                    dimmed=dimmed,
-                )
+        # Check '?' first (it has two vertically stacked components that segment_text_line may see as 1)
+        ch_q, score_q = recognize_board_glyph(fg_tight)
+        if ch_q == "?" and score_q > 0.35:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.HIDDEN_CLUE,
+                raw_text="?",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        for split_th in (80, 110, 135):
+            boxes = segment_text_line(fg_tight, thresh=80, do_strip=False, split_thresh=split_th)
+            if len(boxes) == 2:
+                d1, s1 = recognize_board_glyph(fg_tight.crop(boxes[0]))
+                d2, s2 = recognize_board_glyph(fg_tight.crop(boxes[1]))
+                if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_pair=(int(d1), int(d2)),
+                        raw_text=f"{d1}{d2}",
+                        colored=colored,
+                        dimmed=dimmed,
+                    )
+        # Never silently fall back to single-digit CLUE on a 2X board
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text=ch_q,
+            colored=colored,
+            dimmed=dimmed,
+        )
 
     ch_pred, score = recognize_board_glyph(fg_tight)
     if ch_pred == "?" and score > 0.35:

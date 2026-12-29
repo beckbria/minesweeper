@@ -1,4 +1,4 @@
-"""End-of-level modal dialog and solved-state detection."""
+"""Modal dialog (intro rules, end-of-level) and solved-state detection."""
 
 from __future__ import annotations
 
@@ -148,7 +148,7 @@ def _find_modal_buttons(gray: Image.Image, modal: Rect) -> list[Rect]:
 
 
 def detect_dialog(im: Image.Image) -> tuple[DialogInfo, bool]:
-    """Detect modal dialog (Failure / Perfect clear) and yellow Next button state."""
+    """Detect modal dialog (Rules start / Failure / Perfect clear) and yellow Next button state."""
     yellow_next = is_next_button_yellow(im)
     modal = _find_modal_rect(im)
     if modal is None:
@@ -171,11 +171,36 @@ def detect_dialog(im: Image.Image) -> tuple[DialogInfo, bool]:
             recognized_lines.append(txt)
 
     header_text = recognized_lines[0] if recognized_lines else ""
+    header_lower = header_text.lower()
     joined_lower = " ".join(recognized_lines).lower()
     raw_buttons = _find_modal_buttons(gray, modal)
+    button_texts = [
+        recognize_hud_line(
+            gray.crop((rect.x, rect.y, rect.x + rect.w, rect.y + rect.h)),
+            do_strip=True,
+            thresh=140,
+        )
+        .strip()
+        .lower()
+        for rect in raw_buttons
+    ]
 
     kind = DialogKind.NONE
-    if any(k in joined_lower for k in ("perfect", "clear")):
+    start_idx = next((i for i, txt in enumerate(button_texts) if txt == "start"), None)
+    single_bottom_right_button = (
+        len(raw_buttons) == 1 and (raw_buttons[0].x - modal.x) / max(1, modal.w) >= 0.70
+    )
+
+    if start_idx is not None:
+        kind = DialogKind.RULES_START
+    elif (
+        single_bottom_right_button
+        and not yellow_next
+        and not any(k in header_lower for k in ("perfect", "clear", "clicked"))
+    ):
+        kind = DialogKind.RULES_START
+        start_idx = 0
+    elif any(k in joined_lower for k in ("perfect", "clear")):
         kind = DialogKind.PERFECT_CLEAR
     elif any(k in joined_lower for k in ("clicked", "mine", "undo", "mistake")):
         kind = DialogKind.FAILURE
@@ -189,18 +214,25 @@ def detect_dialog(im: Image.Image) -> tuple[DialogInfo, bool]:
         kind = DialogKind.FAILURE
 
     buttons: dict[str, Rect] = {}
-    if kind == DialogKind.PERFECT_CLEAR:
-        labels = ["Next Level", "Restart", "Back"]
-    else:
-        labels = ["Why?", "Hint", "Restart", "Undo"]
-
-    if len(raw_buttons) == len(labels):
-        for label, rect in zip(labels, raw_buttons):
-            buttons[label] = rect
-    else:
-        # Store indexed fallback if exact count differed
+    if kind == DialogKind.RULES_START:
         for idx, rect in enumerate(raw_buttons):
-            buttons[f"button_{idx}"] = rect
+            if idx == start_idx:
+                buttons["Start"] = rect
+            else:
+                buttons[f"button_{idx}"] = rect
+    else:
+        if kind == DialogKind.PERFECT_CLEAR:
+            labels = ["Next Level", "Restart", "Back"]
+        else:
+            labels = ["Why?", "Hint", "Restart", "Undo"]
+
+        if len(raw_buttons) == len(labels):
+            for label, rect in zip(labels, raw_buttons):
+                buttons[label] = rect
+        else:
+            # Store indexed fallback if exact count differed
+            for idx, rect in enumerate(raw_buttons):
+                buttons[f"button_{idx}"] = rect
 
     return (
         DialogInfo(

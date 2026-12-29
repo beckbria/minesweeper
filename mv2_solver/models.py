@@ -58,12 +58,14 @@ BOARD_RULE_CODES: frozenset[RuleId] = frozenset(r for r in RuleId if r != RuleId
 
 class DialogKind(str, Enum):
     NONE = "NONE"
+    RULES_START = "RULES_START"
     FAILURE = "FAILURE"
     PERFECT_CLEAR = "PERFECT_CLEAR"
 
 
 class GameStatus(str, Enum):
     PLAYING = "PLAYING"
+    RULES_START = "RULES_START"
     SOLVED = "SOLVED"
     PERFECT_CLEAR = "PERFECT_CLEAR"
     FAILURE = "FAILURE"

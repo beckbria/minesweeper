@@ -46,6 +46,16 @@ class ScreenReader:
                 image_size=orig_size,
                 canvas_offset=(off_x, off_y),
             )
+        if dialog.kind == DialogKind.RULES_START:
+            return GameState(
+                status=GameStatus.RULES_START,
+                dialog=dialog,
+                hud=hud,
+                board=None,
+                secondary_board=None,
+                image_size=orig_size,
+                canvas_offset=(off_x, off_y),
+            )
 
         primary_grid, secondary_grid = detect_grids(canvas)
         primary_board = None

@@ -200,8 +200,15 @@ class SolverController:
         im = self.backend.capture()
         state = self.reader.read(im)
         for _ in range(retries):
-            counter_ok = (not require_perfect_counter) or (state.hud.perfect_clears is not None)
-            if (state.status != GameStatus.PLAYING or _is_hud_consistent(state)) and counter_ok:
+            board_ready = (state.status != GameStatus.PLAYING) or (
+                state.board is not None and _is_hud_consistent(state)
+            )
+            counter_ok = (
+                (not require_perfect_counter)
+                or (state.status == GameStatus.RULES_START)
+                or (state.hud.perfect_clears is not None)
+            )
+            if board_ready and counter_ok:
                 break
             time.sleep(retry_delay)
             im = self.backend.capture()
@@ -238,6 +245,7 @@ class SolverController:
         solve_count: int | None = None,
         solve_to: int | None = None,
         next_level_delay: float = 2.0,
+        rules_start_delay: float = 2.0,
         modal_wait_timeout: float = 1.5,
     ) -> RunResult:
         if mode not in ("single", "batch"):
@@ -256,6 +264,7 @@ class SolverController:
         puzzles_cleared = 0
         stalled_clears = 0
         consecutive_next_clicks = 0
+        consecutive_start_clicks = 0
 
         while True:
             prev_board: Board | None = None
@@ -278,6 +287,76 @@ class SolverController:
                     require_perfect_counter=(solve_to is not None)
                 )
                 last_state = state
+
+                while state.status == GameStatus.RULES_START:
+                    if dry_run:
+                        return RunResult(
+                            outcome="DRY_RUN",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Dry-run stopped on intro rules dialog (would click Start).",
+                        )
+
+                    consecutive_start_clicks += 1
+                    if consecutive_start_clicks > 2:
+                        self._save_debug(debug_dir, im, "rules_start_stuck")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Failed to dismiss intro rules dialog after clicking Start.",
+                        )
+
+                    start_btn = state.dialog.buttons.get("Start")
+                    if start_btn is None:
+                        self._save_debug(debug_dir, im, "no_start_button")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Could not locate 'Start' button on intro rules dialog.",
+                        )
+
+                    if self.backend.should_abort():
+                        return RunResult(
+                            outcome="ABORTED",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Aborted by user (ESC pressed).",
+                        )
+
+                    sx, sy = start_btn.center
+                    logger.info(
+                        "Intro rules dialog detected; clicking 'Start' at (%d, %d) and waiting %.1fs.",
+                        sx,
+                        sy,
+                        rules_start_delay,
+                    )
+                    self.backend.click(sx, sy, "left")
+                    if self._sleep_abortable(rules_start_delay):
+                        return RunResult(
+                            outcome="ABORTED",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Aborted by user (ESC pressed).",
+                        )
+
+                    im, state = self._capture_consistent_state(
+                        require_perfect_counter=(solve_to is not None)
+                    )
+                    last_state = state
+
+                consecutive_start_clicks = 0
 
                 if state.status == GameStatus.SOLVED and not dry_run and puzzle_steps > 0 and modal_wait_timeout > 0:
                     deadline = time.monotonic() + modal_wait_timeout

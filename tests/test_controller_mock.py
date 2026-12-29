@@ -27,12 +27,14 @@ from mv2_solver.models import (
 )
 
 RULES2 = Path(__file__).resolve().parent.parent / "rules2"
+UX = Path(__file__).resolve().parent.parent / "ux"
 
 
 class _FakeBackend:
     """In-memory game simulator with distinct images per board state."""
 
     NEXT_LEVEL_RECT = Rect(350, 620, 120, 40)
+    START_RECT = Rect(620, 620, 120, 40)
 
     def __init__(
         self,
@@ -46,6 +48,9 @@ class _FakeBackend:
         include_next_button: bool = True,
         solved_delay_frames: int = 0,
         start_on_perfect_clear: bool = False,
+        start_on_rules_dialog: bool = False,
+        include_start_button: bool = True,
+        rules_dialog_stuck: bool = False,
         abort_on_call: int | None = None,
     ) -> None:
         self.rows = rows
@@ -61,10 +66,14 @@ class _FakeBackend:
         self.solved_delay_frames = solved_delay_frames
         self._solved_frames_seen = 0
         self.on_perfect_clear_dialog = start_on_perfect_clear
+        self.on_rules_start_dialog = start_on_rules_dialog
+        self.include_start_button = include_start_button
+        self.rules_dialog_stuck = rules_dialog_stuck
         self.abort_on_call = abort_on_call
         self._abort_calls = 0
         self.clicks: list[tuple[int, int, str]] = []
         self.next_level_clicks = 0
+        self.start_clicks = 0
         self.puzzle_index = 0
         self.geom = GridGeometry(
             rows=rows,
@@ -82,6 +91,7 @@ class _FakeBackend:
                     frozenset(self.flagged),
                     self.failed,
                     self.on_perfect_clear_dialog,
+                    self.on_rules_start_dialog,
                     self._solved_frames_seen,
                 )
             )
@@ -96,6 +106,17 @@ class _FakeBackend:
         return im
 
     def build_state(self) -> GameState:
+        if self.on_rules_start_dialog:
+            buttons = {"Start": self.START_RECT} if self.include_start_button else {}
+            return GameState(
+                status=GameStatus.RULES_START,
+                dialog=DialogInfo(
+                    kind=DialogKind.RULES_START,
+                    header_text="Rules (click for tutorials)",
+                    buttons=buttons,
+                ),
+                hud=HudInfo(),
+            )
         if self.failed:
             return GameState(
                 status=GameStatus.FAILURE,
@@ -177,6 +198,13 @@ class _FakeBackend:
 
     def click(self, x: int, y: int, button: str) -> None:
         self.clicks.append((x, y, button))
+        if self.on_rules_start_dialog:
+            r = self.START_RECT
+            if button == "left" and r.x <= x <= r.x + r.w and r.y <= y <= r.y + r.h:
+                self.start_clicks += 1
+                if not self.rules_dialog_stuck:
+                    self.on_rules_start_dialog = False
+            return
         if self.on_perfect_clear_dialog:
             r = self.NEXT_LEVEL_RECT
             if button == "left" and r.x <= x <= r.x + r.w and r.y <= y <= r.y + r.h:
@@ -415,6 +443,110 @@ class TestControllerMock(unittest.TestCase):
         result = ctrl.run(mode="batch", click_delay=0.0, solve_count=2, next_level_delay=2.0)
         self.assertEqual(result.outcome, "ABORTED")
         self.assertEqual(backend.next_level_clicks, 1)
+
+    def test_rules_start_dialog_clicked_waits_2s_and_solves(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(
+            5, 5, mines, init_rev, perfect_clears=3, start_on_rules_dialog=True
+        )
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False) as sleep_mock:
+            result = ctrl.run(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.1,
+                solve_to=5,
+            )
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 2)
+        self.assertEqual(backend.start_clicks, 1)
+        self.assertEqual(backend.perfect_clears, 5)
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(2.0), mock.call(2.0)])
+
+    def test_rules_start_dialog_solve_to_already_at_target_after_start(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(
+            5, 5, mines, init_rev, perfect_clears=5, start_on_rules_dialog=True
+        )
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False) as sleep_mock:
+            result = ctrl.run(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.1,
+                solve_to=5,
+            )
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 0)
+        self.assertEqual(result.steps, 0)
+        self.assertEqual(backend.start_clicks, 1)
+        self.assertEqual(len(backend.clicks), 1)
+        sleep_mock.assert_called_once_with(2.0)
+
+    def test_rules_start_dialog_dry_run_does_not_click(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(5, 5, mines, init_rev, start_on_rules_dialog=True)
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        result = ctrl.run(mode="batch", dry_run=True, click_delay=0.0)
+        self.assertEqual(result.outcome, "DRY_RUN")
+        self.assertEqual(backend.start_clicks, 0)
+        self.assertEqual(len(backend.clicks), 0)
+
+    def test_rules_start_dialog_missing_button_or_stuck_returns_error(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+
+        backend_no_btn = _FakeBackend(
+            5, 5, mines, init_rev, start_on_rules_dialog=True, include_start_button=False
+        )
+        ctrl_no_btn = SolverController(backend=backend_no_btn, reader=_FakeReader(backend_no_btn))
+        res_no_btn = ctrl_no_btn.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+        self.assertEqual(res_no_btn.outcome, "ERROR")
+        self.assertIn("Start", res_no_btn.message)
+
+        backend_stuck = _FakeBackend(
+            5, 5, mines, init_rev, start_on_rules_dialog=True, rules_dialog_stuck=True
+        )
+        ctrl_stuck = SolverController(backend=backend_stuck, reader=_FakeReader(backend_stuck))
+        with mock.patch.object(ctrl_stuck, "_sleep_abortable", return_value=False) as sleep_mock:
+            res_stuck = ctrl_stuck.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+        self.assertEqual(res_stuck.outcome, "ERROR")
+        self.assertIn("Start", res_stuck.message)
+        self.assertEqual(backend_stuck.start_clicks, 2)
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(2.0), mock.call(2.0)])
+
+    def test_rules_start_dialog_real_screenshot_clicks_start(self) -> None:
+        rules_im = Image.open(UX / "rules-start-dialog.png")
+        pc_im = Image.open(RULES2 / "perfectclear.png")
+
+        class _RealRulesBackend:
+            def __init__(self) -> None:
+                self.started = False
+                self.clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                return pc_im if self.started else rules_im
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                # Real Start button on ux/rules-start-dialog.png is Rect(1906, 1061, 313, 87)
+                if button == "left" and 1906 <= x <= 1906 + 313 and 1061 <= y <= 1061 + 87:
+                    self.started = True
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _RealRulesBackend()
+        ctrl = SolverController(backend=backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False) as sleep_mock:
+            result = ctrl.run(mode="single", click_delay=0.0)
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertTrue(backend.started)
+        self.assertEqual(len(backend.clicks), 1)
+        sleep_mock.assert_called_once_with(2.0)
 
     def test_controller_plays_2e_dual_board_to_perfect_clear(self) -> None:
         # 5x5 [2E] Encrypted game with C=0, E=1, B=2, D=3, A=4 (exact layout from 2e-rule.png)

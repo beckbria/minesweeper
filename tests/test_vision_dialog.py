@@ -5,12 +5,13 @@ from __future__ import annotations
 import unittest
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from mv2_solver.models import DialogKind, GameStatus
 from mv2_solver.vision.reader import ScreenReader
 
 RULES2 = Path(__file__).resolve().parent.parent / "rules2"
+UX = Path(__file__).resolve().parent.parent / "ux"
 
 
 class TestVisionDialog(unittest.TestCase):
@@ -46,6 +47,70 @@ class TestVisionDialog(unittest.TestCase):
                 self.assertLessEqual(abs(nxt.h - rst.h), 2)
                 self.assertLessEqual(abs(nxt.h - bck.h), 2)
                 self.assertGreater(nxt.h, im.size[1] * 0.04)
+
+    def test_rules_start_dialog_native_and_rescaled(self) -> None:
+        base = Image.open(UX / "rules-start-dialog.png").convert("RGB")
+        for sz in [None, (1280, 720), (1920, 1080), (3840, 2160)]:
+            im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+            with self.subTest(size=sz or base.size):
+                st = self.reader.read(im)
+                self.assertEqual(st.status, GameStatus.RULES_START)
+                self.assertEqual(st.dialog.kind, DialogKind.RULES_START)
+                self.assertIn("Start", st.dialog.buttons)
+                self.assertIsNotNone(st.dialog.modal_rect)
+                btn = st.dialog.buttons["Start"]
+                modal = st.dialog.modal_rect
+                assert modal is not None
+                rel_x = (btn.x - modal.x) / max(1, modal.w)
+                self.assertGreaterEqual(rel_x, 0.75)
+                self.assertGreater(btn.h, im.size[1] * 0.04)
+
+    def test_rules_start_dialog_varying_text_and_window_title_bar(self) -> None:
+        base = Image.open(UX / "rules-start-dialog.png").convert("RGB")
+        native = self.reader.read(base)
+        self.assertEqual(native.dialog.kind, DialogKind.RULES_START)
+        native_start = native.dialog.buttons["Start"]
+
+        # Mask out the interior rules text with the modal background color
+        masked = base.copy()
+        draw = ImageDraw.Draw(masked)
+        modal = native.dialog.modal_rect
+        assert modal is not None
+        draw.rectangle(
+            (
+                int(modal.x + modal.w * 0.03),
+                int(modal.y + modal.h * 0.05),
+                int(modal.x + modal.w * 0.88),
+                int(modal.y + modal.h * 0.75),
+            ),
+            fill=(45, 45, 45),
+        )
+        st_masked = self.reader.read(masked)
+        self.assertEqual(st_masked.status, GameStatus.RULES_START)
+        self.assertEqual(st_masked.dialog.kind, DialogKind.RULES_START)
+        self.assertIn("Start", st_masked.dialog.buttons)
+
+        # Prepend a 40px bright window title bar and verify coordinate offset
+        bar_h = 40
+        with_bar = Image.new("RGB", (base.width, base.height + bar_h), (220, 220, 220))
+        with_bar.paste(base, (0, bar_h))
+        st_bar = self.reader.read(with_bar)
+        self.assertEqual(st_bar.status, GameStatus.RULES_START)
+        self.assertEqual(st_bar.dialog.kind, DialogKind.RULES_START)
+        self.assertEqual(st_bar.canvas_offset, (0, bar_h))
+        self.assertEqual(st_bar.dialog.buttons["Start"].y, native_start.y + bar_h)
+
+    def test_non_dialog_ux_screens(self) -> None:
+        for fname in [
+            "extra-levels.png",
+            "grid-solved.png",
+            "grid-unsolved.png",
+            "level-list-full.png",
+            "level-list-unsolved.png",
+        ]:
+            with self.subTest(file=fname):
+                st = self.reader.read(Image.open(UX / fname))
+                self.assertEqual(st.dialog.kind, DialogKind.NONE)
 
     def test_solved_boards(self) -> None:
         for fname in ["plus-board.png", "plus-board2.png", "2b-board.png", "2l-board.png", "2t-board.png"]:

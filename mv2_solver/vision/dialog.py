@@ -95,37 +95,55 @@ def _find_modal_buttons(gray: Image.Image, modal: Rect) -> list[Rect]:
     for x in range(x_lo, x_hi):
         cnt = 0
         for y in range(y_lo, y_hi):
-            if data[y * w + x] >= 72:
+            if data[y * w + x] >= 65:
                 cnt += 1
-        col_fill.append(cnt >= scan_h * 0.75)
+        col_fill.append(cnt >= scan_h * 0.70)
 
-    min_btn_w = max(25, int(modal.w * 0.09))
-    vy_lo = int(modal.y + modal.h * 0.83)
-    vy_hi = min(h, int(modal.y + modal.h * 0.97))
-    buttons: list[Rect] = []
+    # Collect horizontal runs and bridge tiny gaps from resampling ringing
+    max_gap = max(2, int(modal.w * 0.003))
+    raw_runs: list[tuple[int, int]] = []
     start = -1
     for i in range(len(col_fill) + 1):
         on = i < len(col_fill) and col_fill[i]
         if on and start == -1:
             start = i
         elif not on and start != -1:
-            bw = i - start
-            if bw >= min_btn_w:
-                bx0 = x_lo + start
-                bx1 = x_lo + i
-                probe_x = bx0 + max(2, bw // 10)
-                by0, by1 = -1, -1
-                for y in range(vy_lo, vy_hi):
-                    if data[y * w + probe_x] >= 72:
-                        if by0 < 0:
-                            by0 = y
-                        by1 = y + 1
-                    elif by0 >= 0:
-                        # Stop at end of button's first contiguous vertical run
-                        break
-                if by0 >= 0 and by1 > by0:
-                    buttons.append(Rect(bx0, by0, bx1 - bx0, by1 - by0))
+            if raw_runs and start - raw_runs[-1][1] <= max_gap:
+                raw_runs[-1] = (raw_runs[-1][0], i)
+            else:
+                raw_runs.append((start, i))
             start = -1
+
+    min_btn_w = max(25, int(modal.w * 0.09))
+    vy_lo = int(modal.y + modal.h * 0.83)
+    vy_hi = min(h, int(modal.y + modal.h * 0.97))
+    buttons: list[Rect] = []
+    for s, e in raw_runs:
+        bw = e - s
+        if bw < min_btn_w:
+            continue
+        bx0 = x_lo + s
+        bx1 = x_lo + e
+        # Pick the longest contiguous vertical run across the button width so dimmed
+        # board cells above the button do not shift the detected button rect.
+        best_run: tuple[int, int] | None = None
+        rstart = -1
+        for y in range(vy_lo, vy_hi + 1):
+            if y < vy_hi:
+                roff = y * w
+                cnt = sum(1 for x in range(bx0, bx1) if data[roff + x] >= 65)
+                on = cnt >= bw * 0.80
+            else:
+                on = False
+            if on and rstart == -1:
+                rstart = y
+            elif not on and rstart != -1:
+                if best_run is None or (y - rstart) > (best_run[1] - best_run[0]):
+                    best_run = (rstart, y)
+                rstart = -1
+        if best_run is not None:
+            by0, by1 = best_run
+            buttons.append(Rect(bx0, by0, bx1 - bx0, by1 - by0))
     return buttons
 
 

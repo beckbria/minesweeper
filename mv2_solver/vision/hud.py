@@ -12,6 +12,7 @@ from mv2_solver.vision.glyphs import find_text_lines, recognize_hud_line
 _BRACKET_RE = re.compile(r"\[([^\]]+)\]")
 _MINE_COUNT_RE = re.compile(r"(?:Mine|M[i\-]ne)\s*Count\s*[:;]?\s*(\d+)", re.IGNORECASE)
 _REMAINING_RE = re.compile(r"(\d+)\s*/\s*(\d+)\s*\)?")
+_PERFECT_CLEAR_COUNTER_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 _TAG_SPEC_RE = re.compile(r"(\d+)\s*[xX]\s*(\d+)\s*[-.]\s*(\d+)\s*[-.]\s*(\d+)")
 
 
@@ -73,10 +74,34 @@ def _read_region_lines(
     return texts
 
 
+def _read_perfect_clear_counter(im: Image.Image) -> tuple[int | None, int | None, list[str]]:
+    """Read the lower-right perfect-solve counter (e.g. `3/10`, `10/10`)."""
+    w, h = im.size
+    crop = im.crop(
+        (int(w * 0.78), int(h * 0.90), int(w * 0.995), int(h * 0.99))
+    ).convert("L")
+    peak = max(crop.tobytes(), default=0)
+    if 50 < peak < 245:
+        scale = 255.0 / peak
+        crop = crop.point(lambda p: min(255, int(p * scale)))
+    lines = find_text_lines(crop, thresh=110)
+    texts: list[str] = []
+    for ly0, ly1 in lines:
+        line_im = crop.crop((0, ly0, crop.size[0], ly1))
+        txt = recognize_hud_line(line_im, do_strip=False, thresh=80)
+        if txt:
+            texts.append(txt)
+    m = _PERFECT_CLEAR_COUNTER_RE.search(" ".join(texts))
+    if m:
+        return int(m.group(1)), int(m.group(2)), texts
+    return None, None, texts
+
+
 def parse_hud(im: Image.Image) -> HudInfo:
     """Parse active rules, mine counts, coloring flag, and puzzle ID from HUD."""
     raw_lines = _read_region_lines(im, 0.01, 0.01, 0.67, 0.22, thresh=140, do_strip=True)
     tag_lines = _read_region_lines(im, 0.048, 0.90, 0.55, 0.99, thresh=160, do_strip=True)
+    perfect_clears, perfect_clears_target, counter_lines = _read_perfect_clear_counter(im)
 
     rules: list[RuleId] = []
     has_coloring = False
@@ -128,7 +153,9 @@ def parse_hud(im: Image.Image) -> HudInfo:
         total_mines=total_mines,
         remaining_mines=remaining_mines,
         remaining_cells=remaining_cells,
+        perfect_clears=perfect_clears,
+        perfect_clears_target=perfect_clears_target,
         puzzle_id=puzzle_id,
         grid_spec=grid_spec,
-        raw_lines=raw_lines + tag_lines,
+        raw_lines=raw_lines + tag_lines + counter_lines,
     )

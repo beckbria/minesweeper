@@ -61,6 +61,7 @@ class Win32Backend:
 class RunResult:
     outcome: str  # PERFECT_CLEAR, SOLVED, FAILURE, DRY_RUN, STUCK, ABORTED, ERROR, MAX_STEPS
     steps: int = 0
+    puzzles_cleared: int = 0
     moves_executed: list[Move] = field(default_factory=list)
     last_state: GameState | None = None
     message: str = ""
@@ -147,13 +148,30 @@ class SolverController:
         self.reader = reader if reader is not None else ScreenReader()
         self.solver = solver if solver is not None else SolverEngine()
 
+    def _sleep_abortable(self, seconds: float) -> bool:
+        """Sleep for `seconds` in small slices; return True if aborted via ESC."""
+        if seconds <= 0:
+            return self.backend.should_abort()
+        deadline = time.monotonic() + seconds
+        while True:
+            if self.backend.should_abort():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.1, remaining))
+
     def _capture_consistent_state(
-        self, retries: int = 3, retry_delay: float = 0.15
+        self,
+        retries: int = 3,
+        retry_delay: float = 0.15,
+        require_perfect_counter: bool = False,
     ) -> tuple[Image.Image, GameState]:
         im = self.backend.capture()
         state = self.reader.read(im)
         for _ in range(retries):
-            if state.status != GameStatus.PLAYING or _is_hud_consistent(state):
+            counter_ok = (not require_perfect_counter) or (state.hud.perfect_clears is not None)
+            if (state.status != GameStatus.PLAYING or _is_hud_consistent(state)) and counter_ok:
                 break
             time.sleep(retry_delay)
             im = self.backend.capture()
@@ -187,189 +205,401 @@ class SolverController:
         max_steps: int = 200,
         debug_dir: Path | None = None,
         frame_wait_timeout: float = 1.0,
+        solve_count: int | None = None,
+        solve_to: int | None = None,
+        next_level_delay: float = 2.0,
+        modal_wait_timeout: float = 1.5,
     ) -> RunResult:
         if mode not in ("single", "batch"):
             raise ValueError(f"Unsupported mode: {mode!r}")
+        if solve_count is not None and solve_to is not None:
+            raise ValueError("solve_count and solve_to are mutually exclusive.")
+        for name, val in (("solve_count", solve_count), ("solve_to", solve_to)):
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, int) or not (1 <= val <= 20):
+                    raise ValueError(f"{name} must be an integer between 1 and 20, got {val!r}.")
 
+        multi_mode = (solve_count is not None) or (solve_to is not None)
         executed: list[Move] = []
         last_state: GameState | None = None
-        prev_board: Board | None = None
+        total_steps = 0
+        puzzles_cleared = 0
+        stalled_clears = 0
+        consecutive_next_clicks = 0
 
-        for step in range(1, max_steps + 1):
-            if self.backend.should_abort():
-                return RunResult(
-                    outcome="ABORTED",
-                    steps=step - 1,
-                    moves_executed=executed,
-                    last_state=last_state,
-                    message="Aborted by user (ESC pressed).",
-                )
+        while True:
+            prev_board: Board | None = None
+            puzzle_steps = 0
+            puzzle_start_perfect_clears: int | None = None
 
-            im, state = self._capture_consistent_state()
-            last_state = state
-
-            if state.status == GameStatus.PERFECT_CLEAR:
-                return RunResult(
-                    outcome="PERFECT_CLEAR",
-                    steps=step - 1,
-                    moves_executed=executed,
-                    last_state=state,
-                    message="Perfect clear detected!",
-                )
-            if state.status == GameStatus.SOLVED:
-                if not dry_run and prev_board is not None and state.board is not None:
-                    changes = _diff_boards(prev_board, state.board)
-                    if changes:
-                        logger.info(
-                            "Board update (rem mines=%s, cells=%s): %s",
-                            state.hud.remaining_mines,
-                            state.hud.remaining_cells,
-                            ", ".join(changes),
-                        )
-                return RunResult(
-                    outcome="SOLVED",
-                    steps=step - 1,
-                    moves_executed=executed,
-                    last_state=state,
-                    message="Level solved (0/0 remaining, Next button highlighted).",
-                )
-            if state.status == GameStatus.FAILURE:
-                if prev_board is not None:
-                    logger.info("Last board before failure:\n%s", prev_board.to_ascii())
-                self._save_debug(debug_dir, im, "failure")
-                return RunResult(
-                    outcome="FAILURE",
-                    steps=step - 1,
-                    moves_executed=executed,
-                    last_state=state,
-                    message="Failure dialog detected (clicked a mine).",
-                )
-
-            if state.board is None or state.board.geometry is None:
-                self._save_debug(debug_dir, im, "no_board")
-                return RunResult(
-                    outcome="ERROR",
-                    steps=step - 1,
-                    moves_executed=executed,
-                    last_state=state,
-                    message="Could not detect game board in screenshot.",
-                )
-
-            if not dry_run:
-                if prev_board is None:
-                    logger.info(
-                        "Initial board: %s rules=%s mines=%s/%s cells=%s (%dx%d)\n%s",
-                        state.hud.puzzle_id or "<unknown>",
-                        [r.value for r in state.hud.rules],
-                        state.hud.remaining_mines,
-                        state.hud.total_mines,
-                        state.hud.remaining_cells,
-                        state.board.rows,
-                        state.board.cols,
-                        state.board.to_ascii(),
-                    )
-                else:
-                    changes = _diff_boards(prev_board, state.board)
-                    if changes:
-                        logger.info(
-                            "Board update (rem mines=%s, cells=%s): %s",
-                            state.hud.remaining_mines,
-                            state.hud.remaining_cells,
-                            ", ".join(changes),
-                        )
-                    else:
-                        logger.warning(
-                            "No board cell changes detected after previous step (rem mines=%s, cells=%s)",
-                            state.hud.remaining_mines,
-                            state.hud.remaining_cells,
-                        )
-            prev_board = state.board
-
-            try:
-                moves = self.solver.find_forced_moves(state, find_all=True)
-            except SolverError as exc:
-                self._save_debug(debug_dir, im, "solver_error")
-                return RunResult(
-                    outcome="ERROR",
-                    steps=step - 1,
-                    moves_executed=executed,
-                    last_state=state,
-                    message=str(exc),
-                )
-
-            if not moves:
-                self._save_debug(debug_dir, im, "stuck")
-                return RunResult(
-                    outcome="STUCK",
-                    steps=step - 1,
-                    moves_executed=executed,
-                    last_state=state,
-                    message="No deterministically forced moves found (refusing to guess).",
-                )
-
-            if dry_run:
-                return RunResult(
-                    outcome="DRY_RUN",
-                    steps=step,
-                    moves_executed=moves,
-                    last_state=state,
-                    message=f"Dry-run found {len(moves)} forced move(s).",
-                )
-
-            to_run = moves[:1] if mode == "single" else moves
-            prev_im = im
-            for mv in to_run:
+            for _ in range(1, max_steps + 1):
                 if self.backend.should_abort():
                     return RunResult(
                         outcome="ABORTED",
-                        steps=step,
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
                         moves_executed=executed,
-                        last_state=state,
+                        last_state=last_state,
                         message="Aborted by user (ESC pressed).",
                     )
-                target_board = (
-                    state.secondary_board
-                    if mv.board_target == "secondary"
-                    else state.board
+
+                im, state = self._capture_consistent_state(
+                    require_perfect_counter=(solve_to is not None)
                 )
-                if target_board is None or target_board.geometry is None:
+                last_state = state
+
+                if state.status == GameStatus.SOLVED and not dry_run and puzzle_steps > 0 and modal_wait_timeout > 0:
+                    deadline = time.monotonic() + modal_wait_timeout
+                    while state.status == GameStatus.SOLVED and time.monotonic() < deadline:
+                        if self.backend.should_abort():
+                            return RunResult(
+                                outcome="ABORTED",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Aborted by user (ESC pressed).",
+                            )
+                        time.sleep(0.1)
+                        im, state = self._capture_consistent_state(
+                            require_perfect_counter=(solve_to is not None)
+                        )
+                        last_state = state
+
+                if state.status == GameStatus.PERFECT_CLEAR:
+                    if not multi_mode:
+                        return RunResult(
+                            outcome="PERFECT_CLEAR",
+                            steps=total_steps,
+                            puzzles_cleared=1 if puzzle_steps > 0 else 0,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Perfect clear detected!",
+                        )
+
+                    if puzzle_steps > 0:
+                        puzzles_cleared += 1
+
+                    if solve_count is not None:
+                        logger.info(
+                            "Perfect clear %d/%d completed.", puzzles_cleared, solve_count
+                        )
+                        if puzzles_cleared >= solve_count:
+                            return RunResult(
+                                outcome="PERFECT_CLEAR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message=f"Perfect-cleared {puzzles_cleared}/{solve_count} puzzle(s)!",
+                            )
+
+                    if solve_to is not None:
+                        curr_pc = state.hud.perfect_clears
+                        if curr_pc is None:
+                            self._save_debug(debug_dir, im, "missing_counter")
+                            return RunResult(
+                                outcome="ERROR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Could not read lower-right perfect-solve counter.",
+                            )
+                        if puzzle_steps > 0:
+                            if puzzle_start_perfect_clears is not None and curr_pc <= puzzle_start_perfect_clears:
+                                stalled_clears += 1
+                            else:
+                                stalled_clears = 0
+                        logger.info(
+                            "Perfect clear counter at %d (target: %d, cleared this run: %d).",
+                            curr_pc,
+                            solve_to,
+                            puzzles_cleared,
+                        )
+                        if curr_pc >= solve_to:
+                            return RunResult(
+                                outcome="PERFECT_CLEAR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message=(
+                                    f"Reached perfect-solve counter {curr_pc} "
+                                    f"(target: {solve_to}) after clearing {puzzles_cleared} puzzle(s)."
+                                ),
+                            )
+                        if stalled_clears >= 2:
+                            self._save_debug(debug_dir, im, "counter_stalled")
+                            return RunResult(
+                                outcome="ERROR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message=(
+                                    f"Perfect-solve counter stalled at {curr_pc} after "
+                                    f"{stalled_clears} consecutive clears."
+                                ),
+                            )
+
+                    if dry_run:
+                        return RunResult(
+                            outcome="DRY_RUN",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Dry-run stopped on Perfect clear dialog (would click Next Level).",
+                        )
+
+                    consecutive_next_clicks += 1
+                    if consecutive_next_clicks > 2:
+                        self._save_debug(debug_dir, im, "next_level_stuck")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Failed to advance past Perfect clear dialog after clicking Next Level.",
+                        )
+
+                    next_btn = state.dialog.buttons.get("Next Level")
+                    if next_btn is None:
+                        self._save_debug(debug_dir, im, "no_next_level_button")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Could not locate 'Next Level' button on Perfect clear dialog.",
+                        )
+
+                    if self.backend.should_abort():
+                        return RunResult(
+                            outcome="ABORTED",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Aborted by user (ESC pressed).",
+                        )
+
+                    nx, ny = next_btn.center
+                    logger.info(
+                        "Clicking 'Next Level' at (%d, %d) and waiting %.1fs before next puzzle.",
+                        nx,
+                        ny,
+                        next_level_delay,
+                    )
+                    self.backend.click(nx, ny, "left")
+                    if self._sleep_abortable(next_level_delay):
+                        return RunResult(
+                            outcome="ABORTED",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Aborted by user (ESC pressed).",
+                        )
+                    break
+
+                if state.status == GameStatus.SOLVED:
+                    if not dry_run and prev_board is not None and state.board is not None:
+                        changes = _diff_boards(prev_board, state.board)
+                        if changes:
+                            logger.info(
+                                "Board update (rem mines=%s, cells=%s): %s",
+                                state.hud.remaining_mines,
+                                state.hud.remaining_cells,
+                                ", ".join(changes),
+                            )
                     return RunResult(
-                        outcome="ERROR",
-                        steps=step,
+                        outcome="SOLVED",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
                         moves_executed=executed,
                         last_state=state,
-                        message=f"Missing geometry for target board {mv.board_target!r}.",
+                        message="Level solved (0/0 remaining, Next button highlighted).",
                     )
-                cx, cy = target_board.geometry.cell_center(mv.row, mv.col)
-                btn = _button_for_action(mv.action)
-                logger.info(
-                    "Step %d: %s (%d, %d) via %s click at (%d, %d) [%s]",
-                    step,
-                    mv.action.value,
-                    mv.row,
-                    mv.col,
-                    btn,
-                    cx,
-                    cy,
-                    mv.reason,
+                if state.status == GameStatus.FAILURE:
+                    if prev_board is not None:
+                        logger.info("Last board before failure:\n%s", prev_board.to_ascii())
+                    self._save_debug(debug_dir, im, "failure")
+                    return RunResult(
+                        outcome="FAILURE",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=executed,
+                        last_state=state,
+                        message="Failure dialog detected (clicked a mine).",
+                    )
+
+                if state.board is None or state.board.geometry is None:
+                    self._save_debug(debug_dir, im, "no_board")
+                    return RunResult(
+                        outcome="ERROR",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=executed,
+                        last_state=state,
+                        message="Could not detect game board in screenshot.",
+                    )
+
+                consecutive_next_clicks = 0
+
+                if solve_to is not None and puzzle_steps == 0:
+                    curr_pc = state.hud.perfect_clears
+                    if curr_pc is None:
+                        self._save_debug(debug_dir, im, "missing_counter")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Could not read lower-right perfect-solve counter.",
+                        )
+                    puzzle_start_perfect_clears = curr_pc
+                    if curr_pc >= solve_to:
+                        return RunResult(
+                            outcome="PERFECT_CLEAR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message=(
+                                f"Perfect-solve counter already at {curr_pc} "
+                                f"(target: {solve_to})."
+                            ),
+                        )
+
+                if not dry_run:
+                    if prev_board is None:
+                        logger.info(
+                            "Initial board: %s rules=%s mines=%s/%s cells=%s (%dx%d)\n%s",
+                            state.hud.puzzle_id or "<unknown>",
+                            [r.value for r in state.hud.rules],
+                            state.hud.remaining_mines,
+                            state.hud.total_mines,
+                            state.hud.remaining_cells,
+                            state.board.rows,
+                            state.board.cols,
+                            state.board.to_ascii(),
+                        )
+                    else:
+                        changes = _diff_boards(prev_board, state.board)
+                        if changes:
+                            logger.info(
+                                "Board update (rem mines=%s, cells=%s): %s",
+                                state.hud.remaining_mines,
+                                state.hud.remaining_cells,
+                                ", ".join(changes),
+                            )
+                        else:
+                            logger.warning(
+                                "No board cell changes detected after previous step (rem mines=%s, cells=%s)",
+                                state.hud.remaining_mines,
+                                state.hud.remaining_cells,
+                            )
+                prev_board = state.board
+
+                try:
+                    moves = self.solver.find_forced_moves(state, find_all=True)
+                except SolverError as exc:
+                    self._save_debug(debug_dir, im, "solver_error")
+                    return RunResult(
+                        outcome="ERROR",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=executed,
+                        last_state=state,
+                        message=str(exc),
+                    )
+
+                if not moves:
+                    self._save_debug(debug_dir, im, "stuck")
+                    return RunResult(
+                        outcome="STUCK",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=executed,
+                        last_state=state,
+                        message="No deterministically forced moves found (refusing to guess).",
+                    )
+
+                total_steps += 1
+                puzzle_steps += 1
+
+                if dry_run:
+                    return RunResult(
+                        outcome="DRY_RUN",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=moves,
+                        last_state=state,
+                        message=f"Dry-run found {len(moves)} forced move(s).",
+                    )
+
+                to_run = moves[:1] if mode == "single" else moves
+                prev_im = im
+                for mv in to_run:
+                    if self.backend.should_abort():
+                        return RunResult(
+                            outcome="ABORTED",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Aborted by user (ESC pressed).",
+                        )
+                    target_board = (
+                        state.secondary_board
+                        if mv.board_target == "secondary"
+                        else state.board
+                    )
+                    if target_board is None or target_board.geometry is None:
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message=f"Missing geometry for target board {mv.board_target!r}.",
+                        )
+                    cx, cy = target_board.geometry.cell_center(mv.row, mv.col)
+                    btn = _button_for_action(mv.action)
+                    logger.info(
+                        "Step %d: %s (%d, %d) via %s click at (%d, %d) [%s]",
+                        total_steps,
+                        mv.action.value,
+                        mv.row,
+                        mv.col,
+                        btn,
+                        cx,
+                        cy,
+                        mv.reason,
+                    )
+                    self.backend.click(cx, cy, btn)
+                    executed.append(mv)
+                    if click_delay > 0:
+                        time.sleep(click_delay)
+
+                # Wait briefly for visual frame update before re-reading
+                deadline = time.monotonic() + frame_wait_timeout
+                while time.monotonic() < deadline:
+                    next_im = self.backend.capture()
+                    if _images_differ(prev_im, next_im):
+                        break
+                    time.sleep(0.05)
+            else:
+                return RunResult(
+                    outcome="MAX_STEPS",
+                    steps=total_steps,
+                    puzzles_cleared=puzzles_cleared,
+                    moves_executed=executed,
+                    last_state=last_state,
+                    message=f"Reached max_steps={max_steps}.",
                 )
-                self.backend.click(cx, cy, btn)
-                executed.append(mv)
-                if click_delay > 0:
-                    time.sleep(click_delay)
-
-            # Wait briefly for visual frame update before re-reading
-            deadline = time.monotonic() + frame_wait_timeout
-            while time.monotonic() < deadline:
-                next_im = self.backend.capture()
-                if _images_differ(prev_im, next_im):
-                    break
-                time.sleep(0.05)
-
-        return RunResult(
-            outcome="MAX_STEPS",
-            steps=max_steps,
-            moves_executed=executed,
-            last_state=last_state,
-            message=f"Reached max_steps={max_steps}.",
-        )

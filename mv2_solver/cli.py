@@ -23,6 +23,10 @@ def _format_state(state: GameState) -> str:
         f"Rules:    {[r.value for r in state.hud.rules]} (coloring={state.hud.has_coloring})",
         f"Mines:    total={state.hud.total_mines} rem={state.hud.remaining_mines} cells={state.hud.remaining_cells}",
     ]
+    if state.hud.perfect_clears is not None:
+        lines.append(
+            f"Clears:   {state.hud.perfect_clears}/{state.hud.perfect_clears_target}"
+        )
     if state.hud.puzzle_id:
         lines.append(f"PuzzleID: {state.hud.puzzle_id}")
     if state.dialog.kind.value != "NONE":
@@ -76,6 +80,16 @@ def _cmd_capture(args: argparse.Namespace) -> int:
     return 0
 
 
+def _bounded_int_1_20(value: str) -> int:
+    try:
+        ival = int(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"Expected integer between 1 and 20, got {value!r}") from exc
+    if not (1 <= ival <= 20):
+        raise argparse.ArgumentTypeError(f"Value must be between 1 and 20, got {ival}")
+    return ival
+
+
 def _cmd_solve(args: argparse.Namespace) -> int:
     backend = Win32Backend(class_name=args.window_class, caption=args.caption)
     ctrl = SolverController(backend=backend)
@@ -85,10 +99,13 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         click_delay=args.click_delay,
         max_steps=args.max_steps,
         debug_dir=Path(args.debug_dir) if args.debug_dir else None,
+        solve_count=args.solve_count,
+        solve_to=args.solve_to,
     )
     if result.last_state is not None:
         print(_format_state(result.last_state))
-    print(f"\nResult: {result.outcome} ({result.steps} steps) — {result.message}")
+    cleared_info = f", {result.puzzles_cleared} cleared" if result.puzzles_cleared else ""
+    print(f"\nResult: {result.outcome} ({result.steps} steps{cleared_info}) — {result.message}")
     if result.outcome == "DRY_RUN":
         for mv in result.moves_executed:
             print(f"  - {mv.action.value:6s} ({mv.row}, {mv.col}) [{mv.reason}]")
@@ -119,6 +136,23 @@ def build_parser() -> argparse.ArgumentParser:
     p_solve.add_argument("--click-delay", type=float, default=0.15)
     p_solve.add_argument("--max-steps", type=int, default=200)
     p_solve.add_argument("--debug-dir", default=None)
+    solve_target = p_solve.add_mutually_exclusive_group()
+    solve_target.add_argument(
+        "--solve-count",
+        "--solve_count",
+        dest="solve_count",
+        type=_bounded_int_1_20,
+        default=None,
+        help="Perfect-clear N puzzles in a row (1..20), clicking 'Next Level' between puzzles",
+    )
+    solve_target.add_argument(
+        "--solve-to",
+        "--solve_to",
+        dest="solve_to",
+        type=_bounded_int_1_20,
+        default=None,
+        help="Keep solving until the lower-right perfect-solve counter reaches N (1..20)",
+    )
     p_solve.add_argument("--window-class", default="Engine")
     p_solve.add_argument("--caption", default="Minesweeper Variants 2")
     p_solve.set_defaults(func=_cmd_solve)

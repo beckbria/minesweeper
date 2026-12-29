@@ -30,13 +30,22 @@ class TestVisionDialog(unittest.TestCase):
 
     def test_perfect_clear_dialog_native_and_rescaled(self) -> None:
         base = Image.open(RULES2 / "perfectclear.png").convert("RGB")
-        for sz in [None, (1280, 720), (1920, 1080)]:
+        for sz in [None, (1280, 720), (1920, 1080), (3840, 2160)]:
             im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
             with self.subTest(size=sz or base.size):
                 st = self.reader.read(im)
                 self.assertEqual(st.status, GameStatus.PERFECT_CLEAR)
                 self.assertEqual(st.dialog.kind, DialogKind.PERFECT_CLEAR)
                 self.assertIn("Next Level", st.dialog.buttons)
+                self.assertIn("Restart", st.dialog.buttons)
+                self.assertIn("Back", st.dialog.buttons)
+                nxt = st.dialog.buttons["Next Level"]
+                rst = st.dialog.buttons["Restart"]
+                bck = st.dialog.buttons["Back"]
+                self.assertLessEqual(abs(nxt.y - rst.y), 2)
+                self.assertLessEqual(abs(nxt.h - rst.h), 2)
+                self.assertLessEqual(abs(nxt.h - bck.h), 2)
+                self.assertGreater(nxt.h, im.size[1] * 0.04)
 
     def test_solved_boards(self) -> None:
         for fname in ["plus-board.png", "plus-board2.png", "2b-board.png", "2l-board.png", "2t-board.png"]:

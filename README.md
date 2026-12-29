@@ -36,6 +36,12 @@ python -m mv2_solver solve --mode single
 
 # Batch mode (executes all currently provable moves per screenshot)
 python -m mv2_solver solve --mode batch --click-delay 0.15 --debug-dir debug_caps
+
+# Perfect-clear 3 puzzles in a row (clicks "Next Level" and waits 2s between puzzles)
+python -m mv2_solver solve --mode batch --solve-count 3
+
+# Keep solving until the lower-right perfect-solve counter reaches 10
+python -m mv2_solver solve --mode batch --solve-to 10
 ```
 
 Press **`ESC`** at any time during live solving to abort cleanly.

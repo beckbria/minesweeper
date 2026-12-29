@@ -162,6 +162,8 @@ class HudInfo:
     total_mines: int | None = None
     remaining_mines: int | None = None
     remaining_cells: int | None = None
+    perfect_clears: int | None = None
+    perfect_clears_target: int | None = None
     puzzle_id: str | None = None
     grid_spec: tuple[int, int] | None = None
     raw_lines: list[str] = field(default_factory=list)

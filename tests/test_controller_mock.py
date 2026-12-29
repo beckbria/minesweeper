@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import unittest
+from contextlib import redirect_stderr
 from pathlib import Path
+from unittest import mock
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
+from mv2_solver.cli import build_parser
 from mv2_solver.controller import SolverController
 from mv2_solver.models import (
-    Action,
     Board,
     Cell,
     CellState,
@@ -19,6 +22,7 @@ from mv2_solver.models import (
     GameStatus,
     GridGeometry,
     HudInfo,
+    Rect,
     RuleId,
 )
 
@@ -28,14 +32,40 @@ RULES2 = Path(__file__).resolve().parent.parent / "rules2"
 class _FakeBackend:
     """In-memory game simulator with distinct images per board state."""
 
-    def __init__(self, rows: int, cols: int, mines: set[tuple[int, int]], init_rev: set[tuple[int, int]]) -> None:
+    NEXT_LEVEL_RECT = Rect(350, 620, 120, 40)
+
+    def __init__(
+        self,
+        rows: int,
+        cols: int,
+        mines: set[tuple[int, int]],
+        init_rev: set[tuple[int, int]],
+        *,
+        perfect_clears: int | None = 3,
+        perfect_clears_target: int | None = 10,
+        include_next_button: bool = True,
+        solved_delay_frames: int = 0,
+        start_on_perfect_clear: bool = False,
+        abort_on_call: int | None = None,
+    ) -> None:
         self.rows = rows
         self.cols = cols
         self.mines = mines
+        self.init_rev = set(init_rev)
         self.revealed = set(init_rev)
         self.flagged: set[tuple[int, int]] = set()
         self.failed = False
+        self.perfect_clears = perfect_clears
+        self.perfect_clears_target = perfect_clears_target
+        self.include_next_button = include_next_button
+        self.solved_delay_frames = solved_delay_frames
+        self._solved_frames_seen = 0
+        self.on_perfect_clear_dialog = start_on_perfect_clear
+        self.abort_on_call = abort_on_call
+        self._abort_calls = 0
         self.clicks: list[tuple[int, int, str]] = []
+        self.next_level_clicks = 0
+        self.puzzle_index = 0
         self.geom = GridGeometry(
             rows=rows,
             cols=cols,
@@ -44,7 +74,19 @@ class _FakeBackend:
         )
 
     def _frame_key(self) -> int:
-        return hash((frozenset(self.revealed), frozenset(self.flagged), self.failed)) & 0xFFFFFF
+        return (
+            hash(
+                (
+                    self.puzzle_index,
+                    frozenset(self.revealed),
+                    frozenset(self.flagged),
+                    self.failed,
+                    self.on_perfect_clear_dialog,
+                    self._solved_frames_seen,
+                )
+            )
+            & 0xFFFFFF
+        )
 
     def capture(self) -> Image.Image:
         # Encode current state into a tiny RGB image so frame-diff detects changes
@@ -58,17 +100,47 @@ class _FakeBackend:
             return GameState(
                 status=GameStatus.FAILURE,
                 dialog=DialogInfo(kind=DialogKind.FAILURE, header_text="You clicked a mine!"),
-                hud=HudInfo(rules=[RuleId.R2G], total_mines=len(self.mines)),
+                hud=HudInfo(
+                    rules=[RuleId.R2G],
+                    total_mines=len(self.mines),
+                    perfect_clears=self.perfect_clears,
+                    perfect_clears_target=self.perfect_clears_target,
+                ),
             )
-        if len(self.revealed) + len(self.flagged) == self.rows * self.cols:
+        if self.on_perfect_clear_dialog or len(self.revealed) + len(self.flagged) == self.rows * self.cols:
+            if not self.on_perfect_clear_dialog and self._solved_frames_seen < self.solved_delay_frames:
+                self._solved_frames_seen += 1
+                return GameState(
+                    status=GameStatus.SOLVED,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(
+                        rules=[RuleId.R2G],
+                        total_mines=len(self.mines),
+                        remaining_mines=0,
+                        remaining_cells=0,
+                        perfect_clears=self.perfect_clears,
+                        perfect_clears_target=self.perfect_clears_target,
+                    ),
+                )
+            if not self.on_perfect_clear_dialog:
+                self.on_perfect_clear_dialog = True
+                if self.perfect_clears is not None:
+                    self.perfect_clears += 1
+            buttons = {"Next Level": self.NEXT_LEVEL_RECT} if self.include_next_button else {}
             return GameState(
                 status=GameStatus.PERFECT_CLEAR,
-                dialog=DialogInfo(kind=DialogKind.PERFECT_CLEAR, header_text="Perfect clear!"),
+                dialog=DialogInfo(
+                    kind=DialogKind.PERFECT_CLEAR,
+                    header_text="Perfect clear!",
+                    buttons=buttons,
+                ),
                 hud=HudInfo(
                     rules=[RuleId.R2G],
                     total_mines=len(self.mines),
                     remaining_mines=0,
                     remaining_cells=0,
+                    perfect_clears=self.perfect_clears,
+                    perfect_clears_target=self.perfect_clears_target,
                 ),
             )
         cells = []
@@ -93,6 +165,8 @@ class _FakeBackend:
             total_mines=len(self.mines),
             remaining_mines=len(self.mines) - len(self.flagged),
             remaining_cells=self.rows * self.cols - len(self.revealed) - len(self.flagged),
+            perfect_clears=self.perfect_clears,
+            perfect_clears_target=self.perfect_clears_target,
         )
         return GameState(
             status=GameStatus.PLAYING,
@@ -103,6 +177,16 @@ class _FakeBackend:
 
     def click(self, x: int, y: int, button: str) -> None:
         self.clicks.append((x, y, button))
+        if self.on_perfect_clear_dialog:
+            r = self.NEXT_LEVEL_RECT
+            if button == "left" and r.x <= x <= r.x + r.w and r.y <= y <= r.y + r.h:
+                self.next_level_clicks += 1
+                self.puzzle_index += 1
+                self.revealed = set(self.init_rev)
+                self.flagged = set()
+                self.on_perfect_clear_dialog = False
+                self._solved_frames_seen = 0
+            return
         c = (x - 100) // 100
         r = (y - 100) // 100
         if button == "left":
@@ -117,7 +201,8 @@ class _FakeBackend:
                 self.flagged.add((r, c))
 
     def should_abort(self) -> bool:
-        return False
+        self._abort_calls += 1
+        return self.abort_on_call is not None and self._abort_calls >= self.abort_on_call
 
 
 class _FakeReader:
@@ -164,6 +249,172 @@ class TestControllerMock(unittest.TestCase):
         result = ctrl.run(mode="single", click_delay=0.0)
         self.assertEqual(result.outcome, "FAILURE")
         self.assertEqual(backend.clicks, 0)
+
+    def test_cli_parser_solve_count_and_solve_to(self) -> None:
+        parser = build_parser()
+        for flag in ("--solve-count", "--solve_count"):
+            for val in ("1", "20"):
+                args = parser.parse_args(["solve", flag, val])
+                self.assertEqual(args.solve_count, int(val))
+                self.assertIsNone(args.solve_to)
+        for flag in ("--solve-to", "--solve_to"):
+            for val in ("1", "20"):
+                args = parser.parse_args(["solve", flag, val])
+                self.assertEqual(args.solve_to, int(val))
+                self.assertIsNone(args.solve_count)
+
+        # Reject out-of-range, non-int, and mutually exclusive combinations
+        invalid = [
+            ["solve", "--solve-count", "0"],
+            ["solve", "--solve-count", "21"],
+            ["solve", "--solve-count", "-1"],
+            ["solve", "--solve-count", "abc"],
+            ["solve", "--solve-to", "0"],
+            ["solve", "--solve-to", "21"],
+            ["solve", "--solve_to", "-1"],
+            ["solve", "--solve-to", "xyz"],
+            ["solve", "--solve-count", "2", "--solve-to", "5"],
+            ["solve", "--solve_count", "2", "--solve_to", "5"],
+        ]
+        for argv in invalid:
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(argv)
+
+    def test_controller_parameter_validation(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(5, 5, mines, init_rev)
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        with self.assertRaises(ValueError):
+            ctrl.run(solve_count=2, solve_to=5)
+        for bad in (0, 21, -3, True, False, 2.5, "3"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ValueError):
+                    ctrl.run(solve_count=bad)  # type: ignore[arg-type]
+                with self.assertRaises(ValueError):
+                    ctrl.run(solve_to=bad)  # type: ignore[arg-type]
+
+    def test_solve_count_clears_multiple_puzzles_with_2s_wait(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(5, 5, mines, init_rev)
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False) as sleep_mock:
+            result = ctrl.run(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.1,
+                solve_count=3,
+            )
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 3)
+        self.assertEqual(backend.next_level_clicks, 2)
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(2.0), mock.call(2.0)])
+        self.assertEqual(backend.perfect_clears, 6)
+
+    def test_solve_to_reaches_target_counter(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(5, 5, mines, init_rev, perfect_clears=3)
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False) as sleep_mock:
+            result = ctrl.run(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.1,
+                solve_to=5,
+            )
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 2)
+        self.assertEqual(backend.perfect_clears, 5)
+        self.assertEqual(backend.next_level_clicks, 1)
+        sleep_mock.assert_called_once_with(2.0)
+
+    def test_solve_to_already_at_target_returns_immediately(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(5, 5, mines, init_rev, perfect_clears=3)
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        result = ctrl.run(mode="batch", click_delay=0.0, solve_to=3)
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 0)
+        self.assertEqual(result.steps, 0)
+        self.assertEqual(len(backend.clicks), 0)
+
+    def test_solve_to_starting_on_perfect_clear_dialog(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(
+            5, 5, mines, init_rev, perfect_clears=4, start_on_perfect_clear=True
+        )
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            result = ctrl.run(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.1,
+                solve_to=5,
+            )
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 1)
+        self.assertEqual(backend.perfect_clears, 5)
+        self.assertEqual(backend.next_level_clicks, 1)
+
+    def test_delayed_solved_to_perfect_clear_transition(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(5, 5, mines, init_rev, solved_delay_frames=2)
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            result = ctrl.run(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.1,
+                solve_count=2,
+                modal_wait_timeout=1.0,
+            )
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 2)
+        self.assertEqual(backend.next_level_clicks, 1)
+
+    def test_missing_next_level_button_or_counter_returns_error(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+
+        backend_no_btn = _FakeBackend(5, 5, mines, init_rev, include_next_button=False)
+        ctrl_no_btn = SolverController(backend=backend_no_btn, reader=_FakeReader(backend_no_btn))
+        res_no_btn = ctrl_no_btn.run(
+            mode="batch", click_delay=0.0, frame_wait_timeout=0.1, solve_count=2
+        )
+        self.assertEqual(res_no_btn.outcome, "ERROR")
+        self.assertIn("Next Level", res_no_btn.message)
+
+        backend_no_cnt = _FakeBackend(5, 5, mines, init_rev, perfect_clears=None)
+        ctrl_no_cnt = SolverController(backend=backend_no_cnt, reader=_FakeReader(backend_no_cnt))
+        res_no_cnt = ctrl_no_cnt.run(
+            mode="batch", click_delay=0.0, frame_wait_timeout=0.1, solve_to=5
+        )
+        self.assertEqual(res_no_cnt.outcome, "ERROR")
+        self.assertIn("counter", res_no_cnt.message.lower())
+
+    def test_abort_during_next_level_wait(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(5, 5, mines, init_rev, start_on_perfect_clear=True)
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        # Allow pre-click abort checks to pass, then abort inside the 2s wait loop.
+        calls = 0
+
+        def abort_after_click() -> bool:
+            nonlocal calls
+            calls += 1
+            return backend.next_level_clicks >= 1
+
+        backend.should_abort = abort_after_click  # type: ignore[method-assign]
+        result = ctrl.run(mode="batch", click_delay=0.0, solve_count=2, next_level_delay=2.0)
+        self.assertEqual(result.outcome, "ABORTED")
+        self.assertEqual(backend.next_level_clicks, 1)
 
 
 if __name__ == "__main__":

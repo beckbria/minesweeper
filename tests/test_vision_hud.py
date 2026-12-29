@@ -35,6 +35,29 @@ EXPECTED_HUDS: dict[str, tuple[list[RuleId], int, int, int, bool]] = {
 }
 
 
+EXPECTED_PERFECT_CLEARS: dict[str, tuple[int, int]] = {
+    "2a-board.png": (3, 10),
+    "2b-board.png": (3, 10),
+    "2c-board.png": (4, 10),
+    "2d-board.png": (3, 10),
+    "2e-board.png": (2, 10),
+    "2f-board.png": (3, 10),
+    "2g-board.png": (3, 10),
+    "2h-board.png": (3, 10),
+    "2l-board.png": (2, 10),
+    "2m-board.png": (3, 10),
+    "2p-board.png": (3, 10),
+    "2s-board.png": (3, 10),
+    "2t-board.png": (3, 10),
+    "2x-board.png": (5, 10),
+    "plus-board.png": (3, 10),
+    "plus-board2.png": (3, 10),
+    "v-board.png": (10, 10),
+    "failure.png": (3, 10),
+    "perfectclear.png": (4, 10),
+}
+
+
 class TestVisionHud(unittest.TestCase):
     def test_all_boards_native_resolution(self) -> None:
         for fname, (rules, total, rem_m, rem_c, coloring) in EXPECTED_HUDS.items():
@@ -46,6 +69,35 @@ class TestVisionHud(unittest.TestCase):
                 self.assertEqual(hud.remaining_mines, rem_m, f"raw={hud.raw_lines}")
                 self.assertEqual(hud.remaining_cells, rem_c, f"raw={hud.raw_lines}")
                 self.assertEqual(hud.has_coloring, coloring, f"raw={hud.raw_lines}")
+                exp_pc, exp_target = EXPECTED_PERFECT_CLEARS[fname]
+                self.assertEqual(hud.perfect_clears, exp_pc, f"raw={hud.raw_lines}")
+                self.assertEqual(hud.perfect_clears_target, exp_target, f"raw={hud.raw_lines}")
+
+    def test_perfect_clear_counter_dialogs_and_multiresolution(self) -> None:
+        sizes = [(1280, 720), (1920, 1080), (3840, 2160)]
+        for fname, (exp_pc, exp_target) in EXPECTED_PERFECT_CLEARS.items():
+            base_im = Image.open(RULES2 / fname).convert("RGB")
+            with self.subTest(file=fname, size=base_im.size):
+                canvas, _, _ = normalize_canvas(base_im)
+                hud = parse_hud(canvas)
+                self.assertEqual((hud.perfect_clears, hud.perfect_clears_target), (exp_pc, exp_target), f"raw={hud.raw_lines}")
+            for sz in sizes:
+                if fname not in ("2g-board.png", "2e-board.png", "2x-board.png", "v-board.png", "perfectclear.png", "failure.png"):
+                    continue
+                with self.subTest(file=fname, size=sz):
+                    scaled = base_im.resize(sz, Image.Resampling.LANCZOS)
+                    canvas, _, _ = normalize_canvas(scaled)
+                    hud = parse_hud(canvas)
+                    self.assertEqual((hud.perfect_clears, hud.perfect_clears_target), (exp_pc, exp_target), f"raw={hud.raw_lines}")
+
+    def test_dimmed_yellow_perfect_clear_counter(self) -> None:
+        im = Image.open(RULES2 / "v-board.png").convert("RGB")
+        dimmed = im.point(lambda p: int(p * 0.60))
+        for sz in [None, (1280, 720), (1920, 1080)]:
+            test_im = dimmed if sz is None else dimmed.resize(sz, Image.Resampling.LANCZOS)
+            with self.subTest(size=sz or dimmed.size):
+                hud = parse_hud(test_im)
+                self.assertEqual((hud.perfect_clears, hud.perfect_clears_target), (10, 10), f"raw={hud.raw_lines}")
 
     def test_multiresolution_hud(self) -> None:
         files = ["2g-board.png", "plus-board.png", "plus-board2.png", "v-board.png", "2h-board.png"]

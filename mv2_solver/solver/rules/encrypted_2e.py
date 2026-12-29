@@ -39,6 +39,7 @@ class Encrypted2EConstraint(RuleConstraint):
             self.k = board.rows
 
         self.clues: list[tuple[int, int]] = []
+        self.numeric_clues: list[tuple[int, int]] = []
         present: set[int] = set()
         rows, cols = board.rows, board.cols
         for r in range(rows):
@@ -46,17 +47,29 @@ class Encrypted2EConstraint(RuleConstraint):
                 cell = board.cell(r, c)
                 if cell.state != CellState.CLUE:
                     continue
-                if not cell.clue_letter or len(cell.clue_letter) != 1:
+                idx = r * cols + c
+                if cell.clue_letter:
+                    if len(cell.clue_letter) != 1:
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted [2E] clue at ({r}, {c}) missing clue_letter/clue_value (raw_text={cell.raw_text!r})"
+                        )
+                    li = ord(cell.clue_letter.upper()) - ord("A")
+                    if not (0 <= li < self.k):
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted [2E] letter {cell.clue_letter!r} at ({r}, {c}) out of range for k={self.k}"
+                        )
+                    self.clues.append((idx, li))
+                    present.add(li)
+                elif cell.clue_value is not None:
+                    if not (0 <= cell.clue_value <= 8):
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted [2E] numeric clue {cell.clue_value} at ({r}, {c}) out of range"
+                        )
+                    self.numeric_clues.append((idx, cell.clue_value))
+                else:
                     raise UnsatisfiableBoardError(
-                        f"Encrypted [2E] clue at ({r}, {c}) missing clue_letter (raw_text={cell.raw_text!r})"
+                        f"Encrypted [2E] clue at ({r}, {c}) missing clue_letter/clue_value (raw_text={cell.raw_text!r})"
                     )
-                li = ord(cell.clue_letter.upper()) - ord("A")
-                if not (0 <= li < self.k):
-                    raise UnsatisfiableBoardError(
-                        f"Encrypted [2E] letter {cell.clue_letter!r} at ({r}, {c}) out of range for k={self.k}"
-                    )
-                self.clues.append((r * cols + c, li))
-                present.add(li)
         self.present_letters: list[int] = sorted(present)
 
     def propagate(self, state: SolverState) -> bool:
@@ -70,6 +83,27 @@ class Encrypted2EConstraint(RuleConstraint):
         vals = state.vals
         sec = state.sec_vals
         neigh8 = state.neigh8
+
+        for idx, target in self.numeric_clues:
+            m = 0
+            u = 0
+            for nb in neigh8[idx]:
+                v = vals[nb]
+                if v == MINE:
+                    m += 1
+                elif v == UNKNOWN:
+                    u += 1
+            if m > target or m + u < target:
+                return False
+            if u > 0:
+                if m == target:
+                    for nb in neigh8[idx]:
+                        if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
+                            return False
+                elif m + u == target:
+                    for nb in neigh8[idx]:
+                        if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
+                            return False
 
         for idx, l_col in self.clues:
             m = 0
@@ -128,6 +162,10 @@ class Encrypted2EConstraint(RuleConstraint):
                     letter_to_digit[l_col] = d
         vals = state.vals
         neigh8 = state.neigh8
+        for idx, target in self.numeric_clues:
+            actual = sum(1 for nb in neigh8[idx] if vals[nb] == MINE)
+            if actual != target:
+                return False
         for idx, l_col in self.clues:
             actual = sum(1 for nb in neigh8[idx] if vals[nb] == MINE)
             if actual != letter_to_digit[l_col]:
@@ -144,6 +182,14 @@ class Encrypted2EConstraint(RuleConstraint):
         k = self.k
         best_score = 1000
         best_unks: list[int] = []
+        for idx, _target in self.numeric_clues:
+            unks = [nb for nb in neigh8[idx] if vals[nb] == UNKNOWN]
+            if not unks:
+                continue
+            score = 10 + len(unks)
+            if score < best_score:
+                best_score = score
+                best_unks = unks
         for idx, l_col in self.clues:
             unks = [nb for nb in neigh8[idx] if vals[nb] == UNKNOWN]
             if not unks:

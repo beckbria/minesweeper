@@ -304,6 +304,74 @@ class TestVisionBoard(unittest.TestCase):
                         else:
                             self.assertEqual(scell.state, CellState.SECONDARY_REJECTED)
 
+    def test_2e_encrypted_glyph_digits_and_letters(self) -> None:
+        from mv2_solver.models import RuleId
+        from mv2_solver.vision.board_detector import detect_grids, normalize_canvas
+        from mv2_solver.vision.cell_classifier import classify_board
+        from mv2_solver.vision.glyphs import get_glyph_bank, recognize_board_encrypted_glyph
+
+        bank = get_glyph_bank()
+        sz = bank.size
+
+        def _tmpl_image(t) -> Image.Image:
+            raw = bytes(max(0, min(255, int(round(v * 255)))) for v in t.norm_vec)
+            im = Image.frombytes("L", (sz, sz), raw)
+            target_h = 40
+            target_w = max(1, int(round(t.aspect * target_h)))
+            return im.resize((target_w, target_h), Image.Resampling.BILINEAR)
+
+        # Verify no collision between similar letter/digit pairs (including 'B' vs '8' and 'D' vs '0')
+        for t in bank.board_letters:
+            ch, sc = recognize_board_encrypted_glyph(_tmpl_image(t), max_letters=9)
+            self.assertEqual(ch, t.char, f"letter {t.char} misread as {ch} ({sc:.3f})")
+            self.assertGreater(sc, 0.80)
+        for t in bank.board:
+            if t.char.isdigit() and "0" <= t.char <= "8":
+                ch, sc = recognize_board_encrypted_glyph(_tmpl_image(t), max_letters=9)
+                self.assertEqual(ch, t.char, f"digit {t.char} misread as {ch} ({sc:.3f})")
+                self.assertGreater(sc, 0.80)
+
+        # Verify classify_board with RuleId.R2E decodes real digit clues from 2d-board.png
+        # while still reading letter clues on 2e-board.png
+        im_2d, _, _ = normalize_canvas(Image.open(RULES2 / "2d-board.png"))
+        grid_2d, _ = detect_grids(im_2d)
+        self.assertIsNotNone(grid_2d)
+        board_2d = classify_board(im_2d, grid_2d, rules=[RuleId.R2E], max_letters=6)
+        self.assertEqual(board_2d.count_state(CellState.UNKNOWN), 0)
+        exp_2d_digits = {(0, 4): 0, (2, 0): 3, (2, 3): 2, (3, 3): 1, (4, 1): 4}
+        for (r, c), val in exp_2d_digits.items():
+            cell = board_2d.cell(r, c)
+            self.assertEqual(cell.state, CellState.CLUE, f"({r},{c})")
+            self.assertEqual(cell.clue_value, val, f"({r},{c})")
+            self.assertIsNone(cell.clue_letter, f"({r},{c})")
+
+        # Verify real mixed board (2e letters pasted alongside 2d digits) classifies cleanly
+        im_2e, _, _ = normalize_canvas(Image.open(RULES2 / "2e-board.png").convert("RGB"))
+        grid_2e, sec_2e = detect_grids(im_2e)
+        self.assertIsNotNone(grid_2e)
+        self.assertIsNotNone(sec_2e)
+        mixed = im_2e.copy()
+        rgb_2d = im_2d.convert("RGB")
+        for (src_r, src_c), (dst_r, dst_c) in [((2, 0), (1, 1)), ((2, 3), (2, 2)), ((3, 3), (3, 3))]:
+            sr = grid_2d.cell_rect(src_r, src_c)
+            dr = grid_2e.cell_rect(dst_r, dst_c)
+            pad = 6
+            patch = rgb_2d.crop((sr.x + pad, sr.y + pad, sr.x + sr.w - pad, sr.y + sr.h - pad))
+            patch = patch.resize((dr.w - 2 * pad, dr.h - 2 * pad), Image.Resampling.LANCZOS)
+            mixed.paste(patch, (dr.x + pad, dr.y + pad))
+        board_mixed = classify_board(mixed, grid_2e, rules=[RuleId.R2E], max_letters=sec_2e.cols)
+        self.assertEqual(board_mixed.count_state(CellState.UNKNOWN), 0)
+        for (r, c), val in [((1, 1), 3), ((2, 2), 2), ((3, 3), 1)]:
+            cell = board_mixed.cell(r, c)
+            self.assertEqual(cell.state, CellState.CLUE)
+            self.assertEqual(cell.clue_value, val)
+            self.assertIsNone(cell.clue_letter)
+        for (r, c), lt in [((0, 0), "F"), ((0, 3), "D"), ((1, 4), "C"), ((5, 3), "E")]:
+            cell = board_mixed.cell(r, c)
+            self.assertEqual(cell.state, CellState.CLUE)
+            self.assertEqual(cell.clue_letter, lt)
+            self.assertIsNone(cell.clue_value)
+
 
 if __name__ == "__main__":
     unittest.main()

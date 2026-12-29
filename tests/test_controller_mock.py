@@ -471,7 +471,11 @@ class TestControllerMock(unittest.TestCase):
                         elif (r, c) in self.revealed:
                             cnt = sum(1 for dr in (-1, 0, 1) for dc in (-1, 0, 1) if (dr or dc) and (r + dr, c + dc) in mines)
                             lt = digit_to_letter[cnt]
-                            row.append(Cell(r, c, CellState.CLUE, clue_letter=lt, raw_text=lt))
+                            li = ord(lt) - ord("A")
+                            if (cnt, li) in self.sec_lock:
+                                row.append(Cell(r, c, CellState.CLUE, clue_value=cnt, raw_text=str(cnt)))
+                            else:
+                                row.append(Cell(r, c, CellState.CLUE, clue_letter=lt, raw_text=lt))
                         else:
                             row.append(Cell(r, c, CellState.UNREVEALED))
                     pcells.append(row)

@@ -51,6 +51,7 @@ def _make_2e_state(
     flagged: set[tuple[int, int]] | None = None,
     sec_rej: set[tuple[int, int]] | None = None,
     sec_lock: set[tuple[int, int]] | None = None,
+    decode_locked: bool = False,
 ) -> GameState:
     k = len(cipher)
     d2l = {d: chr(ord("A") + l) for l, d in enumerate(cipher)}
@@ -71,7 +72,11 @@ def _make_2e_state(
                     if (dr or dc) and (r + dr, c + dc) in mines
                 )
                 lt = d2l[cnt]
-                row.append(Cell(r, c, CellState.CLUE, clue_letter=lt, raw_text=lt))
+                li = ord(lt) - ord("A")
+                if decode_locked and (cnt, li) in slock:
+                    row.append(Cell(r, c, CellState.CLUE, clue_value=cnt, raw_text=str(cnt)))
+                else:
+                    row.append(Cell(r, c, CellState.CLUE, clue_letter=lt, raw_text=lt))
             else:
                 row.append(Cell(r, c, CellState.UNREVEALED))
         pcells.append(row)
@@ -435,6 +440,7 @@ class TestPhase4PlaythroughsAndGuards(unittest.TestCase):
         cipher: list[int],
         init_rev: set[tuple[int, int]],
         init_rej: set[tuple[int, int]] | None = None,
+        decode_locked: bool = False,
     ) -> tuple[bool, float]:
         rev = set(init_rev)
         flg: set[tuple[int, int]] = set()
@@ -443,7 +449,18 @@ class TestPhase4PlaythroughsAndGuards(unittest.TestCase):
         solver = SolverEngine(default_node_limit=100_000)
         t0 = time.monotonic()
         while len(rev) + len(flg) < rows * cols:
-            gs = _make_2e_state(extra_rules, rows, cols, mines, rev, cipher, flg, srej, slock)
+            gs = _make_2e_state(
+                extra_rules,
+                rows,
+                cols,
+                mines,
+                rev,
+                cipher,
+                flg,
+                srej,
+                slock,
+                decode_locked=decode_locked,
+            )
             moves = solver.find_forced_moves(gs, find_all=True)
             if not moves:
                 return False, time.monotonic() - t0
@@ -509,10 +526,33 @@ class TestPhase4PlaythroughsAndGuards(unittest.TestCase):
         self.assertTrue(ok)
         self.assertLess(dt, 2.0)
 
+        # 2E single with MV2-style decoding of locked letters to digits mid-game
+        ok, dt = self._play_2e(
+            [],
+            5,
+            5,
+            m_e,
+            c_e,
+            r_e,
+            init_rej={(0, 0), (1, 0), (2, 0)},
+            decode_locked=True,
+        )
+        self.assertTrue(ok)
+        self.assertLess(dt, 2.0)
+
         # 2E + 2H (6x6 cipher A..F because cell (3,2) has 5 adjacent mines)
         m_eh = {(1, 2), (1, 3), (2, 0), (2, 1), (2, 2), (4, 0), (4, 1), (4, 2), (4, 3), (4, 4)}
         r_eh = {(0, 0), (0, 2), (0, 4), (1, 0), (2, 4), (3, 0), (3, 2), (3, 4)}
-        ok, dt = self._play_2e([RuleId.R2H], 5, 5, m_eh, [0, 3, 2, 1, 4, 5], r_eh, init_rej={(0, 1), (0, 3)})
+        ok, dt = self._play_2e(
+            [RuleId.R2H],
+            5,
+            5,
+            m_eh,
+            [0, 3, 2, 1, 4, 5],
+            r_eh,
+            init_rej={(0, 1), (0, 3)},
+            decode_locked=True,
+        )
         self.assertTrue(ok)
         self.assertLess(dt, 2.0)
 
@@ -533,13 +573,87 @@ class TestPhase4PlaythroughsAndGuards(unittest.TestCase):
         self.assertTrue(ok)
         self.assertLess(dt, 2.0)
 
+    def test_2e_partial_decoded_board_6x6(self) -> None:
+        # Exact mid-solve [2E]6x12-14-544 state after locking D=1, F=2, C=3
+        layout = [
+            "22212.",
+            "FF2F3.",
+            ".3?13F",
+            "..323F",
+            "....F3",
+            "...EF?",
+        ]
+        sec_layout = [
+            "..XXXX",
+            "XXXOXX",
+            "XXXXXO",
+            "XXOXXX",
+            "..XX.X",
+            "X.XX.X",
+        ]
+        pcells: list[list[Cell]] = []
+        for r, row_str in enumerate(layout):
+            row: list[Cell] = []
+            for c, ch in enumerate(row_str):
+                if ch == ".":
+                    row.append(Cell(r, c, CellState.UNREVEALED))
+                elif ch == "F":
+                    row.append(Cell(r, c, CellState.FLAG))
+                elif ch == "?":
+                    row.append(Cell(r, c, CellState.HIDDEN_CLUE, raw_text="?"))
+                elif ch.isdigit():
+                    row.append(Cell(r, c, CellState.CLUE, clue_value=int(ch), raw_text=ch))
+                else:
+                    row.append(Cell(r, c, CellState.CLUE, clue_letter=ch, raw_text=ch))
+            pcells.append(row)
+        scells: list[list[Cell]] = []
+        for r, row_str in enumerate(sec_layout):
+            row = []
+            for c, ch in enumerate(row_str):
+                if ch == ".":
+                    row.append(Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text="."))
+                elif ch == "X":
+                    row.append(Cell(r, c, CellState.SECONDARY_REJECTED, raw_text="X"))
+                else:
+                    row.append(Cell(r, c, CellState.SECONDARY_LOCKED, raw_text="O"))
+            scells.append(row)
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2E],
+                total_mines=14,
+                remaining_mines=7,
+                remaining_cells=12,
+            ),
+            board=Board(6, 6, pcells),
+            secondary_board=Board(6, 6, scells),
+        )
+        solver = SolverEngine(default_node_limit=100_000)
+        moves = solver.find_forced_moves(gs, find_all=True)
+        self.assertEqual(len(moves), 16)
+        sstate, cons = solver._init_state(gs)
+        for mv in moves:
+            if mv.board_target == "primary":
+                alt = SAFE if mv.action == Action.FLAG else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, assumptions=[(mv.row * 6 + mv.col, alt)]
+                )
+            else:
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, sec_assumptions=[(mv.row * 6 + mv.col, alt)]
+                )
+            self.assertFalse(to)
+            self.assertIsNone(w, f"Move {mv} had counterexample witness!")
+
     def test_guards_and_error_handling(self) -> None:
         # Conflicting [2E][2L]
         gs_dual = _make_2e_state([RuleId.R2L], 5, 5, set(), set(), [0, 1, 2, 3, 4])
         with self.assertRaises(UnsupportedRuleError):
             build_constraints(gs_dual)
 
-        # Missing clue_letter on 2E clue
+        # Missing clue_letter and clue_value on 2E clue
         p = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]
         p[0][0] = Cell(0, 0, CellState.CLUE, clue_letter=None)
         gs_bad_e = GameState(
@@ -556,6 +670,12 @@ class TestPhase4PlaythroughsAndGuards(unittest.TestCase):
         p[0][0] = Cell(0, 0, CellState.CLUE, clue_letter="Z")
         with self.assertRaises(UnsatisfiableBoardError):
             build_constraints(gs_bad_e)
+
+        # Out-of-range numeric clue_value on 2E clue
+        for bad_val in (-1, 9):
+            p[0][0] = Cell(0, 0, CellState.CLUE, clue_value=bad_val, raw_text=str(bad_val))
+            with self.assertRaises(UnsatisfiableBoardError):
+                build_constraints(gs_bad_e)
 
         # UNKNOWN secondary cell must raise UnsatisfiableBoardError
         p_ok = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]

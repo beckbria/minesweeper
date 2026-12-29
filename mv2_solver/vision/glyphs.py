@@ -359,6 +359,27 @@ def recognize_board_letter(
     )
 
 
+def recognize_board_encrypted_glyph(
+    cell_fg_img: Image.Image,
+    max_letters: int = 8,
+) -> tuple[str, float]:
+    """Recognize a single Rule [2E] clue glyph: uppercase letter ('A'..) or decoded digit ('0'..)."""
+    bank = get_glyph_bank()
+    limit_char = chr(ord("A") + max(1, min(26, max_letters)) - 1)
+    max_digit = str(min(8, max(0, max_letters - 1)))
+    templates = [t for t in bank.board_letters if "A" <= t.char <= limit_char] + [
+        t for t in bank.board if t.char.isdigit() and "0" <= t.char <= max_digit
+    ]
+    return _match_templates(
+        cell_fg_img,
+        templates,
+        size=bank.size,
+        hole_weight=0.20,
+        aspect_weight=0.22,
+        use_topology_override=False,
+    )
+
+
 def recognize_hash_subscript(sub_fg_img: Image.Image) -> tuple[str, float]:
     """Recognize a bottom-right subscript rule tag ('V','M','L','W','N','X','P','E') for Rule [#]."""
     bank = get_glyph_bank()

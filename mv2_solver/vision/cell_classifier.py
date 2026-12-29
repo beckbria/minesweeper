@@ -10,8 +10,8 @@ from mv2_solver.models import Board, Cell, CellState, GridGeometry, RuleId, VALI
 from mv2_solver.solver.rules.mv1_ring_clues import VALID_WALL_TUPLES
 from mv2_solver.vision.glyphs import (
     find_text_lines,
+    recognize_board_encrypted_glyph,
     recognize_board_glyph,
-    recognize_board_letter,
     recognize_hash_subscript,
     segment_text_line,
 )
@@ -467,7 +467,7 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
-    # Rule [2E] Encrypted: single uppercase letter clue or '?'
+    # Rule [2E] Encrypted: single uppercase letter clue, decoded digit, or '?'
     if RuleId.R2E in rules:
         ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
         if ch_q == "?" and score_q > 0.35:
@@ -479,14 +479,24 @@ def _classify_cell(
                 colored=colored,
                 dimmed=dimmed,
             )
-        ch_l, score_l = recognize_board_letter(fg_tight, max_letters=max_letters)
-        if ch_l and score_l > 0.35:
+        ch_e, score_e = recognize_board_encrypted_glyph(fg_tight, max_letters=max_letters)
+        if ch_e and score_e > 0.35:
+            if ch_e.isdigit():
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=int(ch_e),
+                    raw_text=ch_e,
+                    colored=colored,
+                    dimmed=dimmed,
+                )
             return Cell(
                 row=r,
                 col=c,
                 state=CellState.CLUE,
-                clue_letter=ch_l,
-                raw_text=ch_l,
+                clue_letter=ch_e,
+                raw_text=ch_e,
                 colored=colored,
                 dimmed=dimmed,
             )
@@ -494,7 +504,7 @@ def _classify_cell(
             row=r,
             col=c,
             state=CellState.UNKNOWN,
-            raw_text=ch_l,
+            raw_text=ch_e,
             colored=colored,
             dimmed=dimmed,
         )

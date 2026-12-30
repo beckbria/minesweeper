@@ -162,6 +162,7 @@ class Cell:
     clue_pair: tuple[int, int] | None = None
     clue_pair_tokens: tuple[str, str] | None = None
     product_sq: int | None = None
+    product_offset: int = 0
     clue_letter: str | None = None
     liar_marked: bool = False
     wall_lengths: tuple[int, ...] | None = None

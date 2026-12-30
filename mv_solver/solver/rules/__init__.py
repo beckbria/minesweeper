@@ -68,7 +68,10 @@ from mv_solver.solver.rules.mv1_ring_clues import (
     WallWConstraint,
 )
 from mv_solver.solver.rules.mv1_snake import SnakeSConstraint
-from mv_solver.solver.rules.product_2p import Product2PConstraint
+from mv_solver.solver.rules.product_2p import (
+    LiarProduct2L2PConstraint,
+    Product2PConstraint,
+)
 from mv_solver.solver.rules.segment_2s import Segment2SConstraint, SegmentPrime2SConstraint
 from mv_solver.solver.rules.selfref_2eprime import SelfReferential2EPrimeConstraint
 from mv_solver.solver.rules.triplet_2t import Triplet2TConstraint
@@ -442,8 +445,10 @@ def _build_mv2_combined_clue_constraint(
         raise UnsupportedRuleError(
             f"Combining multiple clue-interpretation rules ({names}) is not supported."
         )
-    # Product [2P] radicals do not compose with other clue rules
+    # Product [2P] composes only with Liar [2L]
     if has_2p:
+        if clue_set == {RuleId.R2P, RuleId.R2L}:
+            return LiarProduct2L2PConstraint(game_state)
         raise UnsupportedRuleError(
             f"Combining multiple clue-interpretation rules ({names}) is not supported."
         )

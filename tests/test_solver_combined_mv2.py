@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 import time
 import unittest
@@ -391,12 +392,76 @@ class TestCombinedMV2RegressionAndGuards(unittest.TestCase):
             self.assertFalse(to)
             self.assertIsNone(w, f"Move {mv} had counterexample witness!")
 
+    def test_2l_2p_8x16_26_682_regression(self) -> None:
+        """Exact initial board from user failure report [2L][2P]8x16-26-682."""
+        pcells = [[Cell(r, c, CellState.UNREVEALED) for c in range(8)] for r in range(8)]
+        clues = {
+            (0, 0): (1, "1?"),
+            (0, 7): (8, "2√2?"),
+            (1, 2): (4, "2?"),
+            (1, 5): (4, "2?"),
+            (2, 5): (1, "1?"),
+            (3, 5): (1, "1?"),
+            (4, 0): (4, "2?"),
+            (4, 6): (2, "√2?"),
+            (7, 2): (16, "4?"),
+        }
+        for (r, c), (psq, txt) in clues.items():
+            pcells[r][c] = Cell(r, c, CellState.CLUE, product_sq=psq, raw_text=txt)
+        scells = [
+            [Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text=".") for c in range(8)]
+            for r in range(8)
+        ]
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2P, RuleId.R2L],
+                has_coloring=False,
+                total_mines=26,
+                remaining_mines=26,
+                remaining_cells=55,
+                puzzle_id="[2L][2P]8x16-26-682",
+            ),
+            board=Board(8, 8, pcells),
+            secondary_board=Board(8, 8, scells),
+        )
+        solver = SolverEngine(default_node_limit=100_000)
+        moves = solver.find_forced_moves(gs, find_all=True)
+        pri_moves = {(m.row, m.col): m.action for m in moves if m.board_target == "primary"}
+        sec_rejs = {(m.row, m.col) for m in moves if m.action == Action.SECONDARY_REJECT}
+
+        self.assertEqual(pri_moves[(0, 6)], Action.REVEAL)
+        self.assertEqual(pri_moves[(1, 7)], Action.REVEAL)
+        self.assertEqual(pri_moves[(1, 6)], Action.FLAG)
+        self.assertEqual(pri_moves[(3, 4)], Action.FLAG)
+        self.assertEqual(pri_moves[(4, 7)], Action.REVEAL)
+        self.assertEqual(pri_moves[(5, 6)], Action.REVEAL)
+        # Pure radicals (0,7) and (4,6), forced mine (1,6), and truth-teller (3,5) cannot be liars
+        self.assertTrue({(0, 7), (4, 6), (1, 6), (3, 5)}.issubset(sec_rejs))
+
+        # Verify every returned move is mathematically proven UNSAT under its opposite
+        sstate, cons = solver._init_state(gs)
+        for mv in moves:
+            if mv.board_target == "primary":
+                alt = SAFE if mv.action == Action.FLAG else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, assumptions=[(mv.row * 8 + mv.col, alt)]
+                )
+            else:
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, sec_assumptions=[(mv.row * 8 + mv.col, alt)]
+                )
+            self.assertFalse(to)
+            self.assertIsNone(w, f"Move {mv} had counterexample witness!")
+
     def test_incompatible_combinations_raise_unsupported(self) -> None:
         bad_combos = [
             [RuleId.R2E, RuleId.R2L],
             [RuleId.R2A, RuleId.R2P],
             [RuleId.R2E, RuleId.R2P],
-            [RuleId.R2L, RuleId.R2P],
+            [RuleId.R2L, RuleId.R2P, RuleId.R2M],
             [RuleId.R2X, RuleId.R2P],
             [RuleId.R2D, RuleId.R2P],
             [RuleId.R2M, RuleId.R2P],
@@ -575,6 +640,104 @@ class TestCombinedMV2FuzzSoundness(unittest.TestCase):
         for rules, rows, cols in combos:
             with self.subTest(rules=[r.value for r in rules], size=(rows, cols)):
                 self._fuzz_combo(rules, rows, cols, trials=6)
+
+    def test_fuzz_2l_2p_soundness(self) -> None:
+        """Fuzz [2L][2P] covering integer, pure-radical, zero-liar, and offset-radical clues."""
+        for size in (5, 6):
+            for _trial in range(10):
+                perm = list(range(size))
+                self.rng.shuffle(perm)
+                liars = {(r, perm[r]) for r in range(size)}
+                mines = {
+                    (r, c)
+                    for r in range(size)
+                    for c in range(size)
+                    if (r, c) not in liars and self.rng.random() < 0.30
+                }
+                if len(mines) < 3:
+                    continue
+
+                pcells: list[list[Cell]] = []
+                rev: set[tuple[int, int]] = set()
+                for r in range(size):
+                    row: list[Cell] = []
+                    for c in range(size):
+                        if (r, c) in mines or self.rng.random() >= 0.55:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                            continue
+                        rev.add((r, c))
+                        ds = sorted((mr - r) ** 2 + (mc - c) ** 2 for mr, mc in mines)
+                        actual_sq = ds[0] * ds[1]
+                        root = math.isqrt(actual_sq)
+                        is_int = root * root == actual_sq
+                        if (r, c) in liars:
+                            delta = self.rng.choice([-1, 1])
+                            if is_int:
+                                disp_val = root + delta  # includes 0 when root==1, delta==-1
+                                psq, poff = disp_val * disp_val, 0
+                                raw = f"{disp_val}?"
+                            else:
+                                psq, poff = actual_sq, delta
+                                raw = f"1+√{actual_sq}?" if delta == 1 else f"√{actual_sq}-1?"
+                        else:
+                            psq, poff = actual_sq, 0
+                            raw = f"{root}?" if is_int else f"√{actual_sq}?"
+                        row.append(
+                            Cell(r, c, CellState.CLUE, product_sq=psq, product_offset=poff, raw_text=raw)
+                        )
+                    pcells.append(row)
+
+                scells = [
+                    [Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text=".") for c in range(size)]
+                    for r in range(size)
+                ]
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(
+                        rules=[RuleId.R2L, RuleId.R2P],
+                        total_mines=len(mines),
+                        remaining_mines=len(mines),
+                        remaining_cells=size * size - len(rev),
+                    ),
+                    board=Board(size, size, pcells),
+                    secondary_board=Board(size, size, scells),
+                )
+                cons = build_constraints(gs)
+                t_pri = [MINE if (r, c) in mines else SAFE for r in range(size) for c in range(size)]
+                t_sec = [MINE if (r, c) in liars else SAFE for r in range(size) for c in range(size)]
+
+                full_st = SolverState(size, size, total_mines=len(mines), sec_rows=size, sec_cols=size)
+                for i, v in enumerate(t_pri):
+                    full_st.assign(i, v)
+                for i, v in enumerate(t_sec):
+                    full_st.assign_sec(i, v)
+                for co in cons:
+                    self.assertTrue(co.check_complete(full_st))
+
+                for _t in range(6):
+                    st = SolverState(size, size, total_mines=len(mines), sec_rows=size, sec_cols=size)
+                    frac = self.rng.uniform(0.15, 0.70)
+                    for r, c in rev:
+                        st.assign(r * size + c, SAFE)
+                    for i, v in enumerate(t_pri):
+                        if self.rng.random() < frac:
+                            st.assign(i, v)
+                    for i, v in enumerate(t_sec):
+                        if self.rng.random() < frac:
+                            st.assign_sec(i, v)
+                    while True:
+                        st.changed = False
+                        for co in cons:
+                            self.assertTrue(co.propagate(st))
+                        if not st.changed:
+                            break
+                    for i, v in enumerate(t_pri):
+                        if st.vals[i] != UNKNOWN:
+                            self.assertEqual(st.vals[i], v)
+                    for i, v in enumerate(t_sec):
+                        if st.sec_vals[i] != UNKNOWN:
+                            self.assertEqual(st.sec_vals[i], v)
 
 
 class TestCombinedMV2Playthroughs(unittest.TestCase):
@@ -789,6 +952,120 @@ class TestCombinedMV2Playthroughs(unittest.TestCase):
         self.assertTrue(ok)
         self.assertLess(dt, 2.0)
 
+    def test_2l_2p_and_global_playthroughs(self) -> None:
+        """Full deterministic playthroughs for [2L][2P] and [2H][2L][2P] including 0 and offset-radical liars."""
+        # Valid [2H] mine layout (every mine has a horizontal neighbor), disjoint from liars
+        mines = {(0, 0), (0, 1), (1, 3), (1, 4), (3, 0), (3, 1), (4, 2), (4, 3)}
+        liars = {(0, 2), (1, 0), (2, 3), (3, 4), (4, 1)}
+        # Include both delta=-1 (creates 0 liar on actual=1 and √b-1 on irrational) and delta=+1
+        deltas = {(0, 2): 1, (1, 0): -1, (2, 3): 1, (3, 4): -1, (4, 1): -1}
+        init_rev = {(0, 2), (0, 4), (1, 0), (1, 2), (2, 0), (2, 3), (3, 2), (3, 4), (4, 1), (4, 4)}
+
+        def make_2l_2p_state(
+            rules: list[RuleId],
+            rev: set[tuple[int, int]],
+            flg: set[tuple[int, int]],
+            srej: set[tuple[int, int]],
+            slock: set[tuple[int, int]],
+        ) -> GameState:
+            pcells: list[list[Cell]] = []
+            for r in range(5):
+                row: list[Cell] = []
+                for c in range(5):
+                    if (r, c) in flg:
+                        row.append(Cell(r, c, CellState.FLAG))
+                    elif (r, c) not in rev:
+                        row.append(Cell(r, c, CellState.UNREVEALED))
+                    else:
+                        ds = sorted((mr - r) ** 2 + (mc - c) ** 2 for mr, mc in mines)
+                        actual_sq = ds[0] * ds[1]
+                        root = math.isqrt(actual_sq)
+                        is_int = root * root == actual_sq
+                        marked = (r, c) in slock
+                        sup = "±" if marked else ("" if (r, c) in srej else "?")
+                        if (r, c) in liars:
+                            d = deltas[(r, c)]
+                            if is_int:
+                                dv = root + d
+                                psq, poff = dv * dv, 0
+                                raw = f"{dv}{sup}"
+                            else:
+                                psq, poff = actual_sq, d
+                                raw = f"{'1+' if d == 1 else ''}√{actual_sq}{'-1' if d == -1 else ''}{sup}"
+                        else:
+                            psq, poff = actual_sq, 0
+                            raw = f"{root if is_int else f'√{actual_sq}'}{sup}"
+                        row.append(
+                            Cell(
+                                r,
+                                c,
+                                CellState.CLUE,
+                                product_sq=psq,
+                                product_offset=poff,
+                                raw_text=raw,
+                                liar_marked=marked,
+                            )
+                        )
+                pcells.append(row)
+            scells = [
+                [
+                    Cell(
+                        r,
+                        c,
+                        CellState.SECONDARY_LOCKED
+                        if (r, c) in slock
+                        else (
+                            CellState.SECONDARY_REJECTED
+                            if (r, c) in srej
+                            else CellState.SECONDARY_UNDECIDED
+                        ),
+                    )
+                    for c in range(5)
+                ]
+                for r in range(5)
+            ]
+            return GameState(
+                status=GameStatus.PLAYING,
+                dialog=DialogInfo(),
+                hud=HudInfo(
+                    rules=list(rules),
+                    total_mines=len(mines),
+                    remaining_mines=len(mines) - len(flg),
+                    remaining_cells=25 - len(rev) - len(flg),
+                ),
+                board=Board(5, 5, pcells),
+                secondary_board=Board(5, 5, scells),
+            )
+
+        for rules in ([RuleId.R2L, RuleId.R2P], [RuleId.R2H, RuleId.R2L, RuleId.R2P]):
+            with self.subTest(rules=[r.value for r in rules]):
+                rev = set(init_rev)
+                flg: set[tuple[int, int]] = set()
+                srej: set[tuple[int, int]] = set()
+                slock: set[tuple[int, int]] = set()
+                solver = SolverEngine(default_node_limit=100_000)
+                t0 = time.monotonic()
+                while len(rev) + len(flg) < 25:
+                    gs = make_2l_2p_state(rules, rev, flg, srej, slock)
+                    moves = solver.find_forced_moves(gs, find_all=True)
+                    self.assertTrue(moves, "Solver got stuck on solvable [2L][2P] board")
+                    for mv in moves:
+                        pos = (mv.row, mv.col)
+                        if mv.action == Action.REVEAL:
+                            self.assertNotIn(pos, mines)
+                            rev.add(pos)
+                        elif mv.action == Action.FLAG:
+                            self.assertIn(pos, mines)
+                            flg.add(pos)
+                        elif mv.action == Action.SECONDARY_REJECT:
+                            self.assertNotIn(pos, liars)
+                            srej.add(pos)
+                        elif mv.action == Action.SECONDARY_LOCK:
+                            self.assertIn(pos, liars)
+                            slock.add(pos)
+                self.assertEqual(flg, mines)
+                self.assertLess(time.monotonic() - t0, 2.0)
+
 
 class TestCombinedMV2Vision(unittest.TestCase):
     @staticmethod
@@ -981,6 +1258,115 @@ class TestCombinedMV2Vision(unittest.TestCase):
         self.assertEqual(board.cell(0, 2).clue_value, 12)
         self.assertFalse(board.cell(0, 2).liar_marked)
         self.assertEqual(board.cell(0, 2).raw_text, "12?")
+
+    def test_classify_2l_2p_clues_and_superscripts(self) -> None:
+        """Verify [2L][2P] parses integers, 0±, pure radicals, offset radicals (1/2-line), and '?'."""
+        cell_sz = 100
+        rows, cols = 6, 6
+        im = Image.new("RGB", (cols * cell_sz + 40, rows * cell_sz + 40), (0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        ox, oy = 20, 20
+        xs = [ox + c * cell_sz for c in range(cols + 1)]
+        ys = [oy + r * cell_sz for r in range(rows + 1)]
+        for x in xs:
+            draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+        for y in ys:
+            draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+        def paste_glyph(im_dst: Image.Image, gx: int, gy: int, g: Image.Image) -> None:
+            for py in range(g.size[1]):
+                for px in range(g.size[0]):
+                    v = g.getpixel((px, py))
+                    if v > 40:
+                        im_dst.putpixel((gx + px, gy + py), (v, v, v))
+
+        def draw_sup(r: int, c: int, sup: str) -> None:
+            x0, y0 = xs[c], ys[r]
+            if sup == "±":
+                draw.line([(x0 + 78, y0 + 18), (x0 + 92, y0 + 18)], fill=(255, 255, 255), width=2)
+                draw.line([(x0 + 85, y0 + 12), (x0 + 85, y0 + 24)], fill=(255, 255, 255), width=2)
+                draw.line([(x0 + 78, y0 + 28), (x0 + 92, y0 + 28)], fill=(255, 255, 255), width=2)
+            elif sup == "?":
+                gq = self._render_template("?", "digit", 12, 18)
+                paste_glyph(im, x0 + 80, y0 + 10, gq)
+
+        # (0,0): '1?' (must NOT be misread as '17')
+        paste_glyph(im, xs[0] + 40, ys[0] + 30, self._render_template("1", "digit", 18, 42))
+        draw_sup(0, 0, "?")
+
+        # (0,1): '0±' (liar when actual=1)
+        paste_glyph(im, xs[1] + 34, ys[0] + 30, self._render_template("0", "digit", 28, 42))
+        draw_sup(0, 1, "±")
+
+        # (0,2): '2√2?' (wide radical with overlapping upper-right '?')
+        paste_glyph(im, xs[2] + 10, ys[0] + 36, self._render_template("2", "digit", 24, 34))
+        paste_glyph(im, xs[2] + 38, ys[0] + 34, self._render_template("√", "digit", 24, 36))
+        paste_glyph(im, xs[2] + 66, ys[0] + 36, self._render_template("2", "digit", 24, 34))
+        draw_sup(0, 2, "?")
+
+        # (0,3): '√2' (confirmed truth-teller, no superscript)
+        paste_glyph(im, xs[3] + 20, ys[0] + 30, self._render_template("√", "digit", 26, 40))
+        paste_glyph(im, xs[3] + 52, ys[0] + 30, self._render_template("2", "digit", 26, 40))
+
+        # (0,4): '1+√2±' (single-line offset radical liar)
+        paste_glyph(im, xs[4] + 8, ys[0] + 38, self._render_template("1", "digit", 12, 30))
+        draw.line([(xs[4] + 24, ys[0] + 53), (xs[4] + 40, ys[0] + 53)], fill=(255, 255, 255), width=3)
+        draw.line([(xs[4] + 32, ys[0] + 45), (xs[4] + 32, ys[0] + 61)], fill=(255, 255, 255), width=3)
+        paste_glyph(im, xs[4] + 45, ys[0] + 38, self._render_template("√", "digit", 20, 30))
+        paste_glyph(im, xs[4] + 69, ys[0] + 38, self._render_template("2", "digit", 20, 30))
+        draw_sup(0, 4, "±")
+
+        # (0,5): '√2-1?' (single-line negative offset radical)
+        paste_glyph(im, xs[5] + 8, ys[0] + 38, self._render_template("√", "digit", 20, 30))
+        paste_glyph(im, xs[5] + 32, ys[0] + 38, self._render_template("2", "digit", 20, 30))
+        draw.line([(xs[5] + 56, ys[0] + 53), (xs[5] + 70, ys[0] + 53)], fill=(255, 255, 255), width=3)
+        paste_glyph(im, xs[5] + 75, ys[0] + 38, self._render_template("1", "digit", 14, 30))
+        draw_sup(0, 5, "?")
+
+        # (1,0): two-line '1+' / '√2' with '±'
+        paste_glyph(im, xs[0] + 24, ys[1] + 22, self._render_template("1", "digit", 14, 24))
+        draw.line([(xs[0] + 44, ys[1] + 34), (xs[0] + 58, ys[1] + 34)], fill=(255, 255, 255), width=3)
+        draw.line([(xs[0] + 51, ys[1] + 27), (xs[0] + 51, ys[1] + 41)], fill=(255, 255, 255), width=3)
+        paste_glyph(im, xs[0] + 22, ys[1] + 56, self._render_template("√", "digit", 22, 26))
+        paste_glyph(im, xs[0] + 48, ys[1] + 56, self._render_template("2", "digit", 22, 26))
+        draw_sup(1, 0, "±")
+
+        # (1,1): hidden clue '?'
+        paste_glyph(im, xs[1] + 34, ys[1] + 26, self._render_template("?", "digit", 30, 48))
+
+        grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+        board = classify_board(im, grid, has_coloring=False, rules=[RuleId.R2L, RuleId.R2P])
+        self.assertEqual(board.count_state(CellState.UNKNOWN), 0)
+
+        self.assertEqual((board.cell(0, 0).product_sq, board.cell(0, 0).product_offset), (1, 0))
+        self.assertEqual(board.cell(0, 0).raw_text, "1?")
+        self.assertFalse(board.cell(0, 0).liar_marked)
+
+        self.assertEqual((board.cell(0, 1).product_sq, board.cell(0, 1).product_offset), (0, 0))
+        self.assertEqual(board.cell(0, 1).raw_text, "0±")
+        self.assertTrue(board.cell(0, 1).liar_marked)
+
+        self.assertEqual((board.cell(0, 2).product_sq, board.cell(0, 2).product_offset), (8, 0))
+        self.assertEqual(board.cell(0, 2).raw_text, "2√2?")
+        self.assertFalse(board.cell(0, 2).liar_marked)
+
+        self.assertEqual((board.cell(0, 3).product_sq, board.cell(0, 3).product_offset), (2, 0))
+        self.assertEqual(board.cell(0, 3).raw_text, "√2")
+        self.assertFalse(board.cell(0, 3).liar_marked)
+
+        self.assertEqual((board.cell(0, 4).product_sq, board.cell(0, 4).product_offset), (2, 1))
+        self.assertEqual(board.cell(0, 4).raw_text, "1+√2±")
+        self.assertTrue(board.cell(0, 4).liar_marked)
+
+        self.assertEqual((board.cell(0, 5).product_sq, board.cell(0, 5).product_offset), (2, -1))
+        self.assertEqual(board.cell(0, 5).raw_text, "√2-1?")
+        self.assertFalse(board.cell(0, 5).liar_marked)
+
+        self.assertEqual((board.cell(1, 0).product_sq, board.cell(1, 0).product_offset), (2, 1))
+        self.assertEqual(board.cell(1, 0).raw_text, "1+√2±")
+        self.assertTrue(board.cell(1, 0).liar_marked)
+
+        self.assertEqual(board.cell(1, 1).state, CellState.HIDDEN_CLUE)
 
     def test_hud_merges_mv2_rules_from_bottom_left_tag(self) -> None:
         """Verify 3-rule +& bottom-left tags merge missing 2* MV2 rules cleanly."""

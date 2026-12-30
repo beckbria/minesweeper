@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import re
 
 from PIL import Image
@@ -9,6 +10,7 @@ from PIL import Image
 from mv_solver.models import Board, Cell, CellState, GridGeometry, RuleId, VALID_RULE_CODES
 from mv_solver.solver.rules.mv1_ring_clues import VALID_WALL_TUPLES
 from mv_solver.vision.glyphs import (
+    count_holes,
     find_text_lines,
     recognize_board_encrypted_glyph,
     recognize_board_glyph,
@@ -18,6 +20,8 @@ from mv_solver.vision.glyphs import (
 )
 
 _RADICAL_RE = re.compile(r"^(\d*)√(\d+)$")
+_OFFSET_RADICAL_PREFIX_RE = re.compile(r"^([+-]?1)\+(\d*)√(\d+)$")
+_OFFSET_RADICAL_SUFFIX_RE = re.compile(r"^(\d*)√(\d+)([+-]1)$")
 
 
 def _achievable_product_squares(rows: int, cols: int) -> set[int]:
@@ -34,6 +38,196 @@ def _achievable_product_squares(rows: int, cols: int) -> set[int]:
         for b in sq_list[i:]:
             out.add(a * b)
     return out
+
+
+def _recognize_plus_minus_token(glyph: Image.Image, line_h: int) -> str:
+    """Geometrically recognize '+' or '-' operators for [2L][2P] offset-radical clues."""
+    gw, gh = glyph.size
+    if gw <= 0 or gh <= 0:
+        return ""
+    raw = glyph.tobytes()
+    peak = max(raw)
+    if peak <= 30:
+        return ""
+    thresh = max(30, int(peak * 0.35))
+
+    # Minus '-': wide thin horizontal bar with high fill
+    if gw >= 4 and gh <= max(4, int(line_h * 0.35)) and (gw / max(1, gh)) >= 1.6:
+        fg_cnt = sum(1 for v in raw if v > thresh)
+        if fg_cnt / (gw * gh) >= 0.55:
+            return "-"
+
+    # Plus '+': roughly square cross with full central bars, 0 holes, and empty corners
+    if (
+        gw >= 5
+        and gh >= 5
+        and 0.65 <= (gw / gh) <= 1.50
+        and gh <= int(line_h * 0.90) + 1
+        and count_holes(glyph) == 0
+    ):
+        my0 = int(gh * 0.35)
+        my1 = max(my0 + 1, int(gh * 0.65) + 1)
+        mx0 = int(gw * 0.35)
+        mx1 = max(mx0 + 1, int(gw * 0.65) + 1)
+        max_row_w = max(
+            sum(1 for x in range(gw) if raw[y * gw + x] > thresh)
+            for y in range(my0, min(gh, my1))
+        )
+        max_col_h = max(
+            sum(1 for y in range(gh) if raw[y * gw + x] > thresh)
+            for x in range(mx0, min(gw, mx1))
+        )
+        if max_row_w >= gw * 0.80 and max_col_h >= gh * 0.80:
+            cw = max(1, int(gw * 0.28))
+            ch = max(1, int(gh * 0.28))
+            c_area = cw * ch
+            corners = (
+                (0, 0),
+                (gw - cw, 0),
+                (0, gh - ch),
+                (gw - cw, gh - ch),
+            )
+            if all(
+                sum(
+                    1
+                    for y in range(cy, cy + ch)
+                    for x in range(cx, cx + cw)
+                    if raw[y * gw + x] > thresh
+                )
+                <= c_area * 0.12
+                for cx, cy in corners
+            ):
+                return "+"
+    return ""
+
+
+def _parse_2p_string(
+    s: str,
+    achievable: set[int],
+    *,
+    allow_liar_offset: bool = False,
+) -> tuple[int, int] | None:
+    """Validate and decode a [2P] (or [2L][2P]) string into `(product_sq, product_offset)`."""
+    if not s:
+        return None
+    if s.isdigit():
+        a = int(s)
+        if allow_liar_offset:
+            if (
+                (a >= 1 and a * a in achievable)
+                or (a >= 2 and (a - 1) ** 2 in achievable)
+                or ((a + 1) ** 2 in achievable)
+            ):
+                return (a * a, 0)
+        elif a >= 1 and a * a in achievable:
+            return (a * a, 0)
+        return None
+
+    m = _RADICAL_RE.match(s)
+    if m:
+        a = int(m.group(1)) if m.group(1) else 1
+        b = int(m.group(2))
+        if a >= 1 and b >= 2:
+            psq = a * a * b
+            if psq in achievable:
+                return (psq, 0)
+        return None
+
+    if allow_liar_offset:
+        mp = _OFFSET_RADICAL_PREFIX_RE.match(s)
+        if mp:
+            off = int(mp.group(1))
+            a = int(mp.group(2)) if mp.group(2) else 1
+            b = int(mp.group(3))
+            if off in (-1, 1) and a >= 1 and b >= 2:
+                psq = a * a * b
+                if psq in achievable and math.isqrt(psq) ** 2 != psq:
+                    return (psq, off)
+        ms = _OFFSET_RADICAL_SUFFIX_RE.match(s)
+        if ms:
+            a = int(ms.group(1)) if ms.group(1) else 1
+            b = int(ms.group(2))
+            off = int(ms.group(3))
+            if off in (-1, 1) and a >= 1 and b >= 2:
+                psq = a * a * b
+                if psq in achievable and math.isqrt(psq) ** 2 != psq:
+                    return (psq, off)
+    return None
+
+
+def _tokenize_2p_line(
+    line_im: Image.Image,
+    split_th: int,
+    *,
+    allow_liar_offset: bool,
+    max_boxes: int,
+) -> str | None:
+    boxes = segment_text_line(line_im, thresh=55, do_strip=False, split_thresh=split_th)
+    if not (1 <= len(boxes) <= max_boxes):
+        return None
+    line_h = max(b[3] - b[1] for b in boxes)
+    chars: list[str] = []
+    for box in boxes:
+        crop = line_im.crop(box)
+        if allow_liar_offset:
+            op = _recognize_plus_minus_token(crop, line_h)
+            if op:
+                chars.append(op)
+                continue
+        ch_b, sc_b = recognize_board_glyph(
+            crop, allow_radical=True, allow_question=False
+        )
+        if not ch_b or sc_b <= 0.32:
+            return None
+        chars.append(ch_b)
+    return "".join(chars)
+
+
+def _parse_2p_expression(
+    fg_img: Image.Image,
+    achievable: set[int],
+    *,
+    allow_liar_offset: bool = False,
+) -> tuple[int, int, str] | None:
+    """Parse a [2P] or [2L][2P] clue crop into `(product_sq, product_offset, text)`."""
+    max_boxes = 6 if allow_liar_offset else 4
+    for split_th in (65, 95, 120, 145):
+        s = _tokenize_2p_line(
+            fg_img, split_th, allow_liar_offset=allow_liar_offset, max_boxes=max_boxes
+        )
+        if s is None:
+            continue
+        parsed = _parse_2p_string(s, achievable, allow_liar_offset=allow_liar_offset)
+        if parsed is not None:
+            return (parsed[0], parsed[1], s)
+
+    if allow_liar_offset:
+        fw, fh = fg_img.size
+        row_spans = find_text_lines(
+            fg_img, thresh=55, min_line_height=max(4, int(fh * 0.16))
+        )
+        if len(row_spans) == 2:
+            top_im = fg_img.crop((0, row_spans[0][0], fw, row_spans[0][1]))
+            bot_im = fg_img.crop((0, row_spans[1][0], fw, row_spans[1][1]))
+            for st_top in (65, 95, 120, 145):
+                s_top = _tokenize_2p_line(
+                    top_im, st_top, allow_liar_offset=True, max_boxes=4
+                )
+                if s_top is None:
+                    continue
+                for st_bot in (65, 95, 120, 145):
+                    s_bot = _tokenize_2p_line(
+                        bot_im, st_bot, allow_liar_offset=True, max_boxes=4
+                    )
+                    if s_bot is None:
+                        continue
+                    comb = s_top + s_bot
+                    parsed = _parse_2p_string(
+                        comb, achievable, allow_liar_offset=True
+                    )
+                    if parsed is not None:
+                        return (parsed[0], parsed[1], comb)
+    return None
 
 
 def _crop_tight_fg(gray: Image.Image, thresh: int = 30) -> Image.Image | None:
@@ -484,7 +678,8 @@ def _extract_2l_superscript_and_main(
     # Surgically sever any main-digit strokes intruding upward from y >= sy1 into the
     # lower interface rows (y >= leak_y0), preserving superscript columns that extend
     # upward into the crown (y < leak_y0).
-    leak_y0 = max(crown_y1, int(ih * 0.29))
+    leak_y0 = max(crown_y1, int(ih * 0.30))
+    strong_up_th = max(strong_th, int(peak_fg * 0.45))
     if sy1 + 1 < ih and leak_y0 < sh:
         leak_stack: list[int] = []
         for x in range(sw):
@@ -505,10 +700,11 @@ def _extract_2l_superscript_and_main(
                 if 0 <= nx < sw and leak_y0 <= ny < sh:
                     ni = ny * sw + nx
                     if sup_mask[ni]:
-                        # Only protect a pixel that connects continuously upward
-                        # into the crown (no blank gap above it).
+                        # Only protect a pixel that connects strongly upward into the
+                        # crown (no blank or faint anti-aliased gap above it).
                         col_up = all(
-                            sup_mask[ry * sw + nx] for ry in range(leak_y0 - 1, ny + 1)
+                            raw[ry * iw + (sx0 + nx)] > strong_up_th
+                            for ry in range(leak_y0 - 1, ny + 1)
                         )
                         if not col_up:
                             sup_mask[ni] = 0
@@ -672,6 +868,9 @@ def _classify_cell(
     if is_tight_mv1:
         pad_x = max(3, int(rect.w * 0.05))
         pad_y = max(3, int(rect.h * 0.05))
+    elif is_2p and is_2l:
+        pad_x = max(2, int(rect.w * 0.04))
+        pad_y = max(2, int(rect.h * 0.06))
     elif is_2p:
         pad_x = max(2, int(rect.w * 0.04))
         pad_y = max(2, int(rect.h * 0.08))
@@ -906,8 +1105,121 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
-    # Rule [2P] Product: exact integer / radical parsing with achievability safety guard
+    # Rule [2P] Product (optionally combined with [2L] Liar): exact integer / radical parsing
     if is_2p:
+        achievable = (
+            valid_product_sqs
+            if valid_product_sqs is not None
+            else _achievable_product_squares(grid.rows, grid.cols)
+        )
+        if is_2l:
+            # Extract upper-right '?' (undecided) or '±' (confirmed liar) superscript in 2D first
+            # so wide clues like '2√2?' and narrow clues like '1?' never merge '?' into digits.
+            sup_crop, main_tight = _extract_2l_superscript_and_main(fg_full)
+            sup_detected = ""
+            if sup_crop is not None and main_tight is not None:
+                sup_detected = _classify_2l_superscript(sup_crop)
+                if sup_detected in ("±", "?"):
+                    parsed = _parse_2p_expression(
+                        main_tight, achievable, allow_liar_offset=True
+                    )
+                    if parsed is not None:
+                        psq, poff, expr_text = parsed
+                        return Cell(
+                            row=r,
+                            col=c,
+                            state=CellState.CLUE,
+                            product_sq=psq,
+                            product_offset=poff,
+                            raw_text=f"{expr_text}{sup_detected}",
+                            colored=colored,
+                            dimmed=dimmed,
+                            liar_marked=(sup_detected == "±"),
+                        )
+            ch_q, score_q = recognize_board_glyph(
+                fg_tight, allow_radical=False, allow_question=True
+            )
+            if not sup_detected and ch_q == "?" and score_q > 0.35:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.HIDDEN_CLUE,
+                    raw_text="?",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+            # Fallback for horizontally separated upper-right superscripts
+            for split_th in (65, 95, 120, 145):
+                boxes = segment_text_line(
+                    fg_tight, thresh=55, do_strip=False, split_thresh=split_th
+                )
+                if len(boxes) >= 2:
+                    main_boxes = boxes[:-1]
+                    b_sup = boxes[-1]
+                    main_h = max(b[3] - b[1] for b in main_boxes)
+                    main_top = min(b[1] for b in main_boxes)
+                    sup_h = b_sup[3] - b_sup[1]
+                    if (
+                        b_sup[1] < main_top
+                        and sup_h <= main_h * 0.68
+                        and b_sup[3] <= main_top + main_h * 0.55
+                    ):
+                        sup = _classify_2l_superscript(fg_tight.crop(b_sup))
+                        if sup in ("±", "?"):
+                            mx0 = min(b[0] for b in main_boxes)
+                            my0 = min(b[1] for b in main_boxes)
+                            mx1 = max(b[2] for b in main_boxes)
+                            my1 = max(b[3] for b in main_boxes)
+                            parsed = _parse_2p_expression(
+                                fg_tight.crop((mx0, my0, mx1, my1)),
+                                achievable,
+                                allow_liar_offset=True,
+                            )
+                            if parsed is not None:
+                                psq, poff, expr_text = parsed
+                                return Cell(
+                                    row=r,
+                                    col=c,
+                                    state=CellState.CLUE,
+                                    product_sq=psq,
+                                    product_offset=poff,
+                                    raw_text=f"{expr_text}{sup}",
+                                    colored=colored,
+                                    dimmed=dimmed,
+                                    liar_marked=(sup == "±"),
+                                )
+            if sup_detected in ("±", "?"):
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.UNKNOWN,
+                    raw_text=ch_q,
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+            parsed = _parse_2p_expression(fg_tight, achievable, allow_liar_offset=True)
+            if parsed is not None:
+                psq, poff, expr_text = parsed
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    product_sq=psq,
+                    product_offset=poff,
+                    raw_text=expr_text,
+                    colored=colored,
+                    dimmed=dimmed,
+                    liar_marked=False,
+                )
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text=ch_q,
+                colored=colored,
+                dimmed=dimmed,
+            )
+
         ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
         if ch_q == "?" and score_q > 0.35:
             return Cell(
@@ -918,51 +1230,15 @@ def _classify_cell(
                 colored=colored,
                 dimmed=dimmed,
             )
-        # Strip any residual edge border line pixels before segmenting
-        achievable = valid_product_sqs if valid_product_sqs is not None else _achievable_product_squares(grid.rows, grid.cols)
-        parsed_text = ""
-        parsed_psq: int | None = None
-        for split_th in (65, 95, 120, 145):
-            boxes = segment_text_line(fg_tight, thresh=55, do_strip=False, split_thresh=split_th)
-            if not (1 <= len(boxes) <= 4):
-                continue
-            chars: list[str] = []
-            ok_boxes = True
-            for box in boxes:
-                ch_b, sc_b = recognize_board_glyph(
-                    fg_tight.crop(box), allow_radical=True, allow_question=False
-                )
-                if not ch_b or sc_b <= 0.32:
-                    ok_boxes = False
-                    break
-                chars.append(ch_b)
-            if not ok_boxes:
-                continue
-            s = "".join(chars)
-            psq: int | None = None
-            if s.isdigit():
-                a = int(s)
-                if a >= 1:
-                    psq = a * a
-            else:
-                m = _RADICAL_RE.match(s)
-                if m:
-                    a = int(m.group(1)) if m.group(1) else 1
-                    b = int(m.group(2))
-                    if a >= 1 and b >= 2:
-                        psq = a * a * b
-            if psq is not None and psq in achievable:
-                parsed_text = s
-                parsed_psq = psq
-                break
-
-        if parsed_psq is not None:
+        parsed = _parse_2p_expression(fg_tight, achievable, allow_liar_offset=False)
+        if parsed is not None:
+            psq, _poff, expr_text = parsed
             return Cell(
                 row=r,
                 col=c,
                 state=CellState.CLUE,
-                product_sq=parsed_psq,
-                raw_text=parsed_text,
+                product_sq=psq,
+                raw_text=expr_text,
                 colored=colored,
                 dimmed=dimmed,
             )
@@ -970,7 +1246,7 @@ def _classify_cell(
             row=r,
             col=c,
             state=CellState.UNKNOWN,
-            raw_text=parsed_text or ch_q,
+            raw_text=ch_q,
             colored=colored,
             dimmed=dimmed,
         )

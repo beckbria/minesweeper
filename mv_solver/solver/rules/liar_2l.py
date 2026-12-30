@@ -30,6 +30,7 @@ class Liar2LConstraint(RuleConstraint):
         game_state: GameState,
         *,
         use_deviation: bool = False,
+        use_deviation_prime: bool = False,
         use_modulo: bool = False,
     ) -> None:
         board = game_state.board
@@ -41,6 +42,7 @@ class Liar2LConstraint(RuleConstraint):
             )
         self.k = board.rows
         self.use_deviation = use_deviation
+        self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
         self.clues: list[tuple[int, int, list[int]]] = []
         clue_rows: set[int] = set()
@@ -55,7 +57,7 @@ class Liar2LConstraint(RuleConstraint):
                     raise UnsatisfiableBoardError(
                         f"Liar [2L] clue at ({r}, {c}) invalid value {cell.clue_value!r}"
                     )
-                scope = _clue_scope(self.k, self.k, r, c, use_deviation)
+                scope = _clue_scope(self.k, self.k, r, c, use_deviation, use_deviation_prime)
                 self.clues.append((r * self.k + c, cell.clue_value, scope))
                 clue_rows.add(r)
                 clue_cols.add(c)

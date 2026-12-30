@@ -129,3 +129,141 @@ class Segment2SConstraint(RuleConstraint):
                     best_count = len(valid)
                     best_unks = unks
         return best_unks
+
+
+def _valid_segment_prime_mask(mask: int, cols: int) -> bool:
+    """Return True iff no two consecutive mine runs in `mask` have equal length."""
+    prev_len = 0
+    cur_len = 0
+    for c in range(cols):
+        if (mask >> c) & 1:
+            cur_len += 1
+        elif cur_len:
+            if cur_len == prev_len:
+                return False
+            prev_len = cur_len
+            cur_len = 0
+    if cur_len and cur_len == prev_len:
+        return False
+    return True
+
+
+class SegmentPrime2SConstraint(RuleConstraint):
+    """Rule [2S'] Segment': no two consecutive mine segments in the same row have equal length."""
+
+    rule_id = RuleId.R2S_PRIME
+    is_clue_rule = False
+
+    def __init__(self, rows: int, cols: int) -> None:
+        self.rows = rows
+        self.cols = cols
+        self.full_mask = (1 << cols) - 1
+        self.valid_masks: list[tuple[int, int]] = [
+            (mask, mask.bit_count())
+            for mask in range(1 << cols)
+            if _valid_segment_prime_mask(mask, cols)
+        ]
+
+    def _filter_row(self, vals: list[int], r: int) -> list[tuple[int, int]]:
+        cols = self.cols
+        base = r * cols
+        m_mask = 0
+        s_mask = 0
+        for c in range(cols):
+            v = vals[base + c]
+            if v == MINE:
+                m_mask |= 1 << c
+            elif v == SAFE:
+                s_mask |= 1 << c
+        return [
+            (mask, cnt)
+            for mask, cnt in self.valid_masks
+            if (mask & m_mask) == m_mask and (mask & s_mask) == 0
+        ]
+
+    def _apply_masks(
+        self, state: SolverState, r: int, valid: list[tuple[int, int]]
+    ) -> bool:
+        cols = self.cols
+        base = r * cols
+        vals = state.vals
+        all_on = self.full_mask
+        any_on = 0
+        for mask, _cnt in valid:
+            all_on &= mask
+            any_on |= mask
+        for c in range(cols):
+            idx = base + c
+            if vals[idx] != UNKNOWN:
+                continue
+            if (all_on >> c) & 1:
+                if not state.assign(idx, MINE):
+                    return False
+            elif not ((any_on >> c) & 1):
+                if not state.assign(idx, SAFE):
+                    return False
+        return True
+
+    def propagate(self, state: SolverState) -> bool:
+        vals = state.vals
+        row_valid: list[list[tuple[int, int]]] = []
+        row_min: list[int] = []
+        row_max: list[int] = []
+
+        for r in range(self.rows):
+            valid = self._filter_row(vals, r)
+            if not valid:
+                return False
+            if not self._apply_masks(state, r, valid):
+                return False
+            row_valid.append(valid)
+            row_min.append(min(cnt for _m, cnt in valid))
+            row_max.append(max(cnt for _m, cnt in valid))
+
+        total = state.total_mines
+        if total is not None:
+            sum_min = sum(row_min)
+            sum_max = sum(row_max)
+            if total < sum_min or total > sum_max:
+                return False
+            for r in range(self.rows):
+                lo_r = total - (sum_max - row_max[r])
+                hi_r = total - (sum_min - row_min[r])
+                if lo_r > row_min[r] or hi_r < row_max[r]:
+                    filtered = [mc for mc in row_valid[r] if lo_r <= mc[1] <= hi_r]
+                    if not filtered:
+                        return False
+                    prev_mark = state.mark()
+                    if not self._apply_masks(state, r, filtered):
+                        return False
+                    if state.mark() > prev_mark:
+                        return True
+        return True
+
+    def check_complete(self, state: SolverState) -> bool:
+        vals = state.vals
+        cols = self.cols
+        for r in range(self.rows):
+            base = r * cols
+            mask = 0
+            for c in range(cols):
+                if vals[base + c] == MINE:
+                    mask |= 1 << c
+            if not _valid_segment_prime_mask(mask, cols):
+                return False
+        return True
+
+    def priority_branch_candidates(self, state: SolverState) -> list[int]:
+        vals = state.vals
+        cols = self.cols
+        best_count = 10_000
+        best_unks: list[int] = []
+        for r in range(self.rows):
+            valid = self._filter_row(vals, r)
+            if 1 < len(valid) < best_count:
+                base = r * cols
+                unks = [base + c for c in range(cols) if vals[base + c] == UNKNOWN]
+                if unks:
+                    best_count = len(valid)
+                    best_unks = unks
+        return best_unks

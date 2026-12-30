@@ -61,17 +61,43 @@ def _normalize_rule_token(tok: str) -> str:
     t_up = t.upper()
     if t_up in VALID_RULE_CODES:
         return t_up
+    # Common MV2 prime substitutions (`2B'`, `2D'`, `2E'`, `2G'`, `2S'`, `2X'`)
+    if len(t) == 3 and t[0] in ("2", "Z", "z"):
+        mid = t[1].upper()
+        if mid == "8":
+            mid = "B"
+        elif mid == "O":
+            mid = "D"
+        if mid in ("B", "D", "E", "G", "S", "X") and t[2] in (
+            "'",
+            "`",
+            "’",
+            ",",
+            ".",
+            "-",
+            ":",
+            ";",
+            "l",
+            "1",
+            "I",
+            "f",
+            "!",
+        ):
+            return f"2{mid}'"
     # Common MV2 substitutions
-    if len(t_up) == 2 and t_up[0] == "Z":
-        t_up = "2" + t_up[1]
-    if len(t_up) == 2 and t_up[0] == "2":
-        if t_up[1] in ("I", "1"):
-            t_up = "2L"
-        elif t_up[1] == "8":
-            t_up = "2B"
-        elif t_up[1] == "O":
-            t_up = "2D"
-        return t_up
+    if len(t) == 2 and t[0] in ("2", "Z", "z"):
+        ch1 = t[1]
+        if ch1 in ("l", "1"):
+            return "2L"
+        c1_up = ch1.upper()
+        if c1_up == "8":
+            return "2B"
+        if c1_up == "O":
+            return "2D"
+        cand = "2" + c1_up
+        if cand in VALID_RULE_CODES:
+            return cand
+        return cand
     # Common MV1 prime substitutions (`D'`, `E'`, `T'`, `W'`, `X'`)
     if len(t) == 2 and t[0].upper() in ("D", "E", "T", "W", "X"):
         if t[1] in ("'", "`", "’", ",", "l", "1", "I", "f", "!"):
@@ -87,22 +113,48 @@ def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
     low = line.lower()
     m = _BRACKET_RE.search(line)
     # Treat overly long bracket captures (e.g. `[M) Mu]tip]e`) as broken punctuation
-    if m is not None and len(m.group(1).strip()) > 3:
+    if m is not None and len(m.group(1).strip()) > 4:
         m = None
     if m is not None:
         raw_tok = m.group(1).strip()
         tok = _normalize_rule_token(raw_tok)
         if tok == "@c":
             return True
-        # Trust exact MV2 2-prefixed tokens directly (do not confuse with MV1 rule names).
-        if tok.startswith("2") and tok in VALID_RULE_CODES:
-            rid = VALID_RULE_CODES[tok]
-            if rid not in out_rules:
-                out_rules.append(rid)
-            return False
         if tok == "R":
             return False
         after = line[m.end() :].lstrip().lower()
+        # Cross-check distinctive MV2 rule descriptions before trusting 2-prefixed token OCR
+        # (e.g. low-res apostrophe loss `[2B']` -> `[2B]` or `[2I]` -> `[2T]`).
+        if (tok.startswith("2") or raw_tok[:1] in ("2", "Z", "z")) and after:
+            name_part = after.split(":", 1)[0].strip()
+            mv2_override: RuleId | None = None
+            if "completeness" in name_part or "7 of" in after or "7of" in after:
+                mv2_override = RuleId.R2I
+            elif "zero" in name_part:
+                mv2_override = RuleId.R2Z
+            elif "referential" in name_part or "sees n mines" in after or "marked" in after:
+                mv2_override = RuleId.R2E_PRIME
+            elif "bridge" in name_part and ("only diagonally" in after or "bridge'" in name_part):
+                mv2_override = RuleId.R2B_PRIME
+            elif "deviation" in name_part and ("excluding" in after or "deviation'" in name_part):
+                mv2_override = RuleId.R2D_PRIME
+            elif "group" in name_part and ("size 3" in after or "size3" in after or "group'" in name_part):
+                mv2_override = RuleId.R2G_PRIME
+            elif "no two consecutive" in after or ("segment" in name_part and ("same length" in after or "segment'" in name_part)):
+                mv2_override = RuleId.R2S_PRIME
+            elif "cross" in name_part and ("or non" in after or "cross'" in name_part or "cross-" in name_part):
+                mv2_override = RuleId.R2X_PRIME
+            if mv2_override is not None:
+                if mv2_override not in out_rules:
+                    out_rules.append(mv2_override)
+                return False
+        # Trust exact MV2 2-prefixed tokens directly (do not confuse with MV1 rule names).
+        if tok.startswith("2"):
+            if tok in VALID_RULE_CODES:
+                rid = VALID_RULE_CODES[tok]
+                if rid not in out_rules:
+                    out_rules.append(rid)
+            return False
     else:
         # Fallback when bracket punctuation is garbled at lower resolutions (e.g. `[M)` or `m Hashtag:`).
         if "counts as two" in low or "mu]tip" in low or "mu[tip" in low:
@@ -276,9 +328,18 @@ def parse_hud(im: Image.Image) -> HudInfo:
         else:
             # Merge any 2-prefixed MV2 rules from the bottom-left tag so 3+ rule
             # HUDs (e.g. +&) that wrap below y=0.21h never drop a rule.
+            # Avoid duplicating a base/prime pair if the upper-left HUD already
+            # resolved the prime/base variant (e.g. `[2G']` vs `[2G]` at low res).
+            existing_bases = {r.value.rstrip("'") for r in rules if r.value.startswith("2")}
             for tr in tag_rules:
-                if tr.value.startswith("2") and tr not in rules:
-                    rules.append(tr)
+                if not tr.value.startswith("2") or tr in rules:
+                    continue
+                if tr.value.rstrip("'") in existing_bases:
+                    continue
+                if tr == RuleId.R2T and RuleId.R2I in rules:
+                    continue
+                rules.append(tr)
+                existing_bases.add(tr.value.rstrip("'"))
         puzzle_id = tag.split(" ")[0]
         sm = _TAG_SPEC_RE.search(tag)
         if sm:
@@ -287,7 +348,20 @@ def parse_hud(im: Image.Image) -> HudInfo:
             if total_mines is None:
                 total_mines = t_spec
 
-    if any(r in (RuleId.R2F, RuleId.R2X, RuleId.M, RuleId.N, RuleId.HASH) for r in rules):
+    if any(
+        r
+        in (
+            RuleId.R2F,
+            RuleId.R2X,
+            RuleId.R2X_PRIME,
+            RuleId.R2Z,
+            RuleId.R2B_PRIME,
+            RuleId.M,
+            RuleId.N,
+            RuleId.HASH,
+        )
+        for r in rules
+    ):
         has_coloring = True
 
     return HudInfo(

@@ -38,18 +38,26 @@ class RuleId(str, Enum):
     # MV2 rules
     R2A = "2A"
     R2B = "2B"
+    R2B_PRIME = "2B'"
     R2C = "2C"
     R2D = "2D"
+    R2D_PRIME = "2D'"
     R2E = "2E"
+    R2E_PRIME = "2E'"
     R2F = "2F"
     R2G = "2G"
+    R2G_PRIME = "2G'"
     R2H = "2H"
+    R2I = "2I"
     R2L = "2L"
     R2M = "2M"
     R2P = "2P"
     R2S = "2S"
+    R2S_PRIME = "2S'"
     R2T = "2T"
     R2X = "2X"
+    R2X_PRIME = "2X'"
+    R2Z = "2Z"
 
 
 VALID_RULE_CODES: dict[str, RuleId] = {r.value: r for r in RuleId}

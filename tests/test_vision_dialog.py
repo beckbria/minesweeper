@@ -19,7 +19,7 @@ class TestVisionDialog(unittest.TestCase):
         self.reader = ScreenReader()
 
     def test_failure_dialog_native_and_rescaled(self) -> None:
-        base = Image.open(RULES2 / "failure.png").convert("RGB")
+        base = Image.open(UX / "failure.png").convert("RGB")
         for sz in [None, (1280, 720), (1920, 1080)]:
             im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
             with self.subTest(size=sz or base.size):
@@ -30,7 +30,7 @@ class TestVisionDialog(unittest.TestCase):
                 self.assertIn("Restart", st.dialog.buttons)
 
     def test_perfect_clear_dialog_native_and_rescaled(self) -> None:
-        base = Image.open(RULES2 / "perfectclear.png").convert("RGB")
+        base = Image.open(UX / "perfectclear.png").convert("RGB")
         for sz in [None, (1280, 720), (1920, 1080), (3840, 2160)]:
             im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
             with self.subTest(size=sz or base.size):

@@ -91,6 +91,55 @@ EXPECTED_BOARDS: dict[str, list[str]] = {
         "3?F??",
         "FF?FF",
     ],
+    "2xprime-board.png": [
+        "?.3.0",
+        ".....",
+        "..12.",
+        ".3...",
+        "?..20",
+    ],
+    "2i-board.png": [
+        ".....",
+        "...33",
+        "...1.",
+        "?...1",
+        "...2.",
+    ],
+    "2dprime-board.png": [
+        ".2...",
+        "....1",
+        "...?.",
+        ".....",
+        "11...",
+    ],
+    "2z-board.png": [
+        "...1.",
+        ".?...",
+        ".....",
+        ".....",
+        "?.?..",
+    ],
+    "2gprime-board.png": [
+        ".....",
+        ".....",
+        "4....",
+        "....1",
+        ".....",
+    ],
+    "2sprime-board.png": [
+        "..3..",
+        "...?.",
+        "..3.3",
+        ".....",
+        "0....",
+    ],
+    "2bprime-board.png": [
+        ".....",
+        ".....",
+        ".....",
+        ".....",
+        "..1..",
+    ],
 }
 
 
@@ -458,6 +507,66 @@ class TestVisionBoard(unittest.TestCase):
             self.assertEqual(cell.state, CellState.CLUE)
             self.assertEqual(cell.clue_letter, lt)
             self.assertIsNone(cell.clue_value)
+
+    def test_new_mv2_boards_vision_details_multiresolution(self) -> None:
+        # 2E' Self-Referential: letters + '?' + dim X=N unrevealed cells
+        exp_2eprime_letters = {
+            (1, 2): "A",
+            (1, 4): "B",
+            (2, 0): "E",
+            (3, 0): "D",
+            (3, 3): "E",
+            (4, 3): "E",
+        }
+        exp_2eprime_hidden = {(0, 4), (1, 0), (3, 2)}
+        base_2ep = Image.open(RULES2 / "2eprime-board.png").convert("RGB")
+        for sz in [None, (1280, 720), (1920, 1080)]:
+            im = base_2ep if sz is None else base_2ep.resize(sz, Image.Resampling.LANCZOS)
+            with self.subTest(file="2eprime-board.png", size=sz or base_2ep.size):
+                st = self.reader.read(im)
+                self.assertIsNotNone(st.board)
+                self.assertIsNone(st.secondary_board)
+                self.assertEqual(st.board.count_state(CellState.UNKNOWN), 0)
+                self.assertEqual(st.board.count_state(CellState.UNREVEALED), 16)
+                for r in range(5):
+                    for c in range(5):
+                        cell = st.board.cell(r, c)
+                        if (r, c) in exp_2eprime_letters:
+                            self.assertEqual(cell.state, CellState.CLUE)
+                            self.assertEqual(cell.clue_letter, exp_2eprime_letters[(r, c)])
+                        elif (r, c) in exp_2eprime_hidden:
+                            self.assertEqual(cell.state, CellState.HIDDEN_CLUE)
+                        else:
+                            self.assertEqual(cell.state, CellState.UNREVEALED)
+
+        # 2I Incompleteness: 5x5 primary + 3x3 secondary with '7' in center (1, 1)
+        base_2i = Image.open(RULES2 / "2i-board.png").convert("RGB")
+        for sz in [None, (1280, 720), (1920, 1080)]:
+            im = base_2i if sz is None else base_2i.resize(sz, Image.Resampling.LANCZOS)
+            with self.subTest(file="2i-board.png", size=sz or base_2i.size):
+                st = self.reader.read(im)
+                self.assertIsNotNone(st.board)
+                self.assertIsNotNone(st.secondary_board)
+                self.assertEqual((st.secondary_board.rows, st.secondary_board.cols), (3, 3))
+                self.assertEqual(st.secondary_board.count_state(CellState.UNKNOWN), 0)
+                for r in range(3):
+                    for c in range(3):
+                        scell = st.secondary_board.cell(r, c)
+                        if (r, c) == (1, 1):
+                            self.assertEqual(scell.state, CellState.CLUE)
+                            self.assertEqual(scell.clue_value, 7)
+                        else:
+                            self.assertEqual(scell.state, CellState.SECONDARY_UNDECIDED)
+
+        # Checkerboard coloring on 2X', 2Z, 2B'
+        for fname in ["2xprime-board.png", "2z-board.png", "2bprime-board.png"]:
+            with self.subTest(file=fname):
+                st = self.reader.read(Image.open(RULES2 / fname))
+                self.assertIsNotNone(st.board)
+                self.assertTrue(st.board.is_checkerboard)
+                for r in range(5):
+                    for c in range(5):
+                        self.assertEqual(st.board.cell(r, c).colored, (r + c) % 2 == 1, f"({r},{c})")
 
 
 if __name__ == "__main__":

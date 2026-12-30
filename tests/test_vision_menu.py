@@ -150,8 +150,8 @@ class TestVisionMenu(unittest.TestCase):
     def test_unknown_on_non_menu_screens(self) -> None:
         non_menus = [
             UX / "rules-start-dialog.png",
-            RULES2 / "failure.png",
-            RULES2 / "perfectclear.png",
+            UX / "failure.png",
+            UX / "perfectclear.png",
             RULES2 / "2g-board.png",
             RULES1 / "a-board.png",
         ]
@@ -167,8 +167,8 @@ class TestVisionMenu(unittest.TestCase):
         puzzle_paths = [
             RULES2 / "2g-board.png",
             RULES2 / "2e-board.png",
-            RULES2 / "failure.png",
-            RULES2 / "perfectclear.png",
+            UX / "failure.png",
+            UX / "perfectclear.png",
             RULES1 / "a-board.png",
             RULES1 / "hash-plus-board.png",
         ]
@@ -221,7 +221,7 @@ class TestVisionMenu(unittest.TestCase):
         self.assertTrue(entries_match(ll_a, ll_scaled))
 
     def test_perfect_clear_dialog_two_buttons_ocr_fallback(self) -> None:
-        base = Image.open(RULES2 / "perfectclear.png").convert("RGB")
+        base = Image.open(UX / "perfectclear.png").convert("RGB")
         st_orig = ScreenReader().read(base)
         self.assertEqual(st_orig.status, GameStatus.PERFECT_CLEAR)
         nxt = st_orig.dialog.buttons["Next Level"]

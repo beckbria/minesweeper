@@ -12,6 +12,7 @@ from mv_solver.vision.glyphs import (
     find_text_lines,
     recognize_board_encrypted_glyph,
     recognize_board_glyph,
+    recognize_board_letter,
     recognize_hash_subscript,
     segment_text_line,
 )
@@ -491,6 +492,7 @@ def _classify_cell(
     is_2p = RuleId.R2P in rules
     is_2l = RuleId.R2L in rules
     is_2e = RuleId.R2E in rules
+    is_2e_prime = RuleId.R2E_PRIME in rules
     is_2x = RuleId.R2X in rules
     is_2a = RuleId.R2A in rules
     is_hash = RuleId.HASH in rules
@@ -575,6 +577,14 @@ def _classify_cell(
 
     if fg_count < total_px * 0.004 or max_x < min_x:
         return Cell(row=r, col=c, state=CellState.UNREVEALED, colored=colored)
+
+    # Rule [2E'] Self-Referential: unrevealed cells display a dim, short, wide
+    # coordinate tag like `A=0` .. `E=4` across the middle of the cell.
+    if is_2e_prime:
+        rel_h = (max_y - min_y + 1) / ch
+        bbox_aspect = (max_x - min_x + 1) / max(1, max_y - min_y + 1)
+        if rel_h < 0.40 and bbox_aspect > 1.45 and (peak_lum - bg_lum) < 150:
+            return Cell(row=r, col=c, state=CellState.UNREVEALED, colored=colored)
 
     dimmed = peak_lum < 190
     fg_full = Image.frombytes("L", (cw, ch), bytes(fg_bytes))
@@ -752,6 +762,38 @@ def _classify_cell(
             col=c,
             state=CellState.UNKNOWN,
             raw_text=parsed_text or ch_q,
+            colored=colored,
+            dimmed=dimmed,
+        )
+
+    # Rule [2E'] Self-Referential: single uppercase letter clue (`A`..) or `?`
+    if is_2e_prime:
+        ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
+        if ch_q == "?" and score_q > 0.35:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.HIDDEN_CLUE,
+                raw_text="?",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        ch_l, score_l = recognize_board_letter(fg_tight, max_letters=max_letters)
+        if ch_l and score_l > 0.35:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.CLUE,
+                clue_letter=ch_l,
+                raw_text=ch_l,
+                colored=colored,
+                dimmed=dimmed,
+            )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text=ch_l or ch_q,
             colored=colored,
             dimmed=dimmed,
         )
@@ -1256,6 +1298,7 @@ def classify_secondary_board(
     rgb = im.convert("RGB")
     active_rules = rules or []
     is_2e = RuleId.R2E in active_rules
+    is_2i = RuleId.R2I in active_rules
     cells: list[list[Cell]] = []
     for r in range(grid.rows):
         row_cells: list[Cell] = []
@@ -1324,6 +1367,26 @@ def classify_secondary_board(
             if fg_count < total_px * 0.004 or max_x < min_x:
                 row_cells.append(
                     Cell(row=r, col=c, state=CellState.SECONDARY_UNDECIDED, raw_text=".")
+                )
+                continue
+
+            # Rule [2I] Incompleteness: center cell (1, 1) of 3x3 secondary board holds clue count '7'
+            if is_2i and grid.rows == 3 and grid.cols == 3 and r == 1 and c == 1:
+                denom = max(1, 255 - bg_lum)
+                fg_bytes = bytearray(total_px)
+                for y in range(ch):
+                    roff = y * cw
+                    for x in range(cw):
+                        v = raw_l[roff + x]
+                        if v > fg_thresh:
+                            fg_bytes[roff + x] = min(255, int((v - bg_lum) * 255 / denom))
+                fg_im = Image.frombytes("L", (cw, ch), bytes(fg_bytes)).crop(
+                    (min_x, min_y, max_x + 1, max_y + 1)
+                )
+                ch_d, sc_d = recognize_board_glyph(fg_im, allow_radical=False, allow_question=False)
+                val = int(ch_d) if (ch_d.isdigit() and sc_d > 0.35) else 7
+                row_cells.append(
+                    Cell(row=r, col=c, state=CellState.CLUE, clue_value=val, raw_text=str(val))
                 )
                 continue
 

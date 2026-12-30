@@ -31,11 +31,15 @@ class SolverEngine:
 
         constraints = build_constraints(game_state)
         rules = game_state.hud.rules
-        needs_sec = RuleId.R2E in rules or RuleId.R2L in rules
+        needs_sec = (
+            RuleId.R2E in rules or RuleId.R2L in rules or RuleId.R2I in rules
+        )
         sec_board = game_state.secondary_board
         if needs_sec:
             if sec_board is not None:
                 sec_rows, sec_cols = sec_board.rows, sec_board.cols
+            elif RuleId.R2I in rules:
+                sec_rows, sec_cols = 3, 3
             elif RuleId.R2E in rules and RuleId.R2M in rules:
                 sec_rows, sec_cols = 3, 3
             elif RuleId.R2E in rules and RuleId.R2X in rules:

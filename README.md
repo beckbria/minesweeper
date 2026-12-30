@@ -5,7 +5,7 @@ Pure-Python Windows automation and deterministic constraint-satisfaction solver 
 Currently implements the full Win32 capture/input pipeline (with automatic window detection across both games), resolution-independent vision engine, modal dialog detection, composable solver framework, dual-board secondary interaction (`SECONDARY_REJECT` / `SECONDARY_LOCK`), and **all rules for both games**:
 - **Shared**: `[R]`, `[V]`
 - **MV1 (24 rules)**: `[A]`, `[B]`, `[C]`, `[D]`, `[D']`, `[E]`, `[E']`, `[H]`, `[K]`, `[L]`, `[M]`, `[N]`, `[O]`, `[P]`, `[Q]`, `[S]`, `[T]`, `[T']`, `[U]`, `[W]`, `[W']`, `[X]`, `[X']`, `[#]` (including `+` multi-rule, `#` per-cell rule, `+#` combined, and `!` harder-difficulty puzzles)
-- **MV2 (14 rules)**: `[2A]`, `[2B]`, `[2C]`, `[2D]`, `[2E]`, `[2F]`, `[2G]`, `[2H]`, `[2L]`, `[2M]`, `[2P]`, `[2S]`, `[2T]`, `[2X]` (including multi-rule combinations such as `[2G][2X]` and `[2H][2P]`)
+- **MV2 (22 rules)**: `[2A]`, `[2B]`, `[2B']`, `[2C]`, `[2D]`, `[2D']`, `[2E]`, `[2E']`, `[2F]`, `[2G]`, `[2G']`, `[2H]`, `[2I]`, `[2L]`, `[2M]`, `[2P]`, `[2S]`, `[2S']`, `[2T]`, `[2X]`, `[2X']`, `[2Z]` (including multi-rule combinations such as `[2G][2X]` and `[2H][2P]`)
 
 See [DESIGN.md](DESIGN.md) for the complete architecture and rule specifications.
 
@@ -23,8 +23,8 @@ pip install -e .
 ```bash
 python -m mv_solver inspect rules1/hash-plus-board.png
 python -m mv_solver inspect rules2/2g-board.png
-python -m mv_solver inspect rules2/failure.png
-python -m mv_solver inspect rules2/perfectclear.png
+python -m mv_solver inspect ux/failure.png
+python -m mv_solver inspect ux/perfectclear.png
 ```
 
 ### Solve live on Windows

@@ -18,7 +18,14 @@ from mv_solver.solver.rules.bijection import (
 )
 
 
-def _clue_scope(rows: int, cols: int, r: int, c: int, use_deviation: bool) -> list[int]:
+def _clue_scope(
+    rows: int,
+    cols: int,
+    r: int,
+    c: int,
+    use_deviation: bool = False,
+    use_deviation_prime: bool = False,
+) -> list[int]:
     if use_deviation:
         cr = r - 1
         return [
@@ -26,6 +33,13 @@ def _clue_scope(rows: int, cols: int, r: int, c: int, use_deviation: bool) -> li
             for rr in range(cr - 1, cr + 2)
             for cc in range(c - 1, c + 2)
             if 0 <= rr < rows and 0 <= cc < cols
+        ]
+    if use_deviation_prime:
+        return [
+            rr * cols + cc
+            for rr in (r - 1, r)
+            for cc in range(c - 1, c + 2)
+            if (rr != r or cc != c) and 0 <= rr < rows and 0 <= cc < cols
         ]
     return [
         rr * cols + cc
@@ -56,12 +70,14 @@ class Encrypted2EConstraint(RuleConstraint):
         game_state: GameState,
         *,
         use_deviation: bool = False,
+        use_deviation_prime: bool = False,
         use_modulo: bool = False,
     ) -> None:
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Encrypted [2E] constraint")
         self.use_deviation = use_deviation
+        self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
         sec = game_state.secondary_board
         if sec is not None:
@@ -84,7 +100,7 @@ class Encrypted2EConstraint(RuleConstraint):
                 if cell.state != CellState.CLUE:
                     continue
                 idx = r * cols + c
-                scope = _clue_scope(rows, cols, r, c, use_deviation)
+                scope = _clue_scope(rows, cols, r, c, use_deviation, use_deviation_prime)
                 if cell.clue_letter:
                     if len(cell.clue_letter) != 1:
                         raise UnsatisfiableBoardError(

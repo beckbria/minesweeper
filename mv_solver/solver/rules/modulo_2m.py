@@ -24,6 +24,16 @@ def _deviation_scope(rows: int, cols: int, idx: int) -> list[int]:
     ]
 
 
+def _deviation_prime_scope(rows: int, cols: int, idx: int) -> list[int]:
+    r, c = divmod(idx, cols)
+    return [
+        rr * cols + cc
+        for rr in (r - 1, r)
+        for cc in range(c - 1, c + 2)
+        if (rr != r or cc != c) and 0 <= rr < rows and 0 <= cc < cols
+    ]
+
+
 class Modulo2MConstraint(RuleConstraint):
     """Each clue equals the remainder of surrounding mine count divided by 3."""
 
@@ -35,6 +45,7 @@ class Modulo2MConstraint(RuleConstraint):
         clues: list[tuple[int, int]],
         *,
         use_deviation: bool = False,
+        use_deviation_prime: bool = False,
         rows: int = 0,
         cols: int = 0,
     ) -> None:
@@ -45,11 +56,15 @@ class Modulo2MConstraint(RuleConstraint):
                 )
         self.clues = clues
         self.use_deviation = use_deviation
-        self.scopes: list[list[int]] | None = (
-            [_deviation_scope(rows, cols, idx) for idx, _k in clues]
-            if use_deviation
-            else None
-        )
+        self.use_deviation_prime = use_deviation_prime
+        if use_deviation:
+            self.scopes: list[list[int]] | None = [
+                _deviation_scope(rows, cols, idx) for idx, _k in clues
+            ]
+        elif use_deviation_prime:
+            self.scopes = [_deviation_prime_scope(rows, cols, idx) for idx, _k in clues]
+        else:
+            self.scopes = None
 
     def propagate(self, state: SolverState) -> bool:
         vals = state.vals

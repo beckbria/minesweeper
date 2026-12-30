@@ -68,7 +68,9 @@ class ScreenReader:
         secondary_board = None
 
         if primary_grid is not None:
-            if secondary_grid is not None:
+            if RuleId.R2E_PRIME in hud.rules:
+                max_letters = primary_grid.cols
+            elif secondary_grid is not None:
                 max_letters = secondary_grid.cols
             elif RuleId.R2M in hud.rules:
                 max_letters = 3

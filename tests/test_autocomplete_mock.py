@@ -458,9 +458,9 @@ class TestAutocompleteMock(unittest.TestCase):
         ll_unsolved = Image.open(UX / "level-list-unsolved.png").convert("RGB")
         ll_full = Image.open(UX / "level-list-full.png").convert("RGB")
         rules_im = Image.open(UX / "rules-start-dialog.png").convert("RGB")
-        fail_im = Image.open(RULES2 / "failure.png").convert("RGB")
+        fail_im = Image.open(UX / "failure.png").convert("RGB")
         board_im = Image.open(RULES2 / "2g-board.png").convert("RGB")
-        pc_im = Image.open(RULES2 / "perfectclear.png").convert("RGB")
+        pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
 
         reader = ScreenReader()
         first_elig = next(

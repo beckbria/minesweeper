@@ -15,6 +15,7 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parent.parent
 RULES1 = ROOT / "rules1"
 RULES2 = ROOT / "rules2"
+UX = ROOT / "ux"
 OUT_PATH = ROOT / "mv_solver" / "vision" / "glyph_templates.json"
 
 sys.path.insert(0, str(ROOT))
@@ -341,7 +342,7 @@ def extract_hud_templates() -> dict[str, dict]:
             buckets[ch].append((normalize_glyph(g), g.size[0] / max(1, g.size[1]), count_holes(g)))
 
     for fname, text in modal_specs:
-        im, _, _ = normalize_canvas(Image.open(RULES2 / fname))
+        im, _, _ = normalize_canvas(Image.open(UX / fname))
         w, h = im.size
         mc = im.crop((int(w * 0.10), int(h * 0.17), int(w * 0.85), int(h * 0.30))).convert("L")
         lines = find_lines(mc, thresh=180)
@@ -442,6 +443,60 @@ def extract_hud_templates() -> dict[str, dict]:
         used_lines += 1
         for (x0, y0, x1, y1), ch in zip(boxes, text):
             if ch in ("'", "#", "!"):
+                g = stripped.crop((x0, y0, x1, y1))
+                buckets[ch].append((normalize_glyph(g), g.size[0] / max(1, g.size[1]), count_holes(g)))
+
+    # Additional MV2 HUD glyphs ('I', 'Z') from newer rules2/ boards
+    mv2_extra_hud_specs: list[tuple[str, int, str]] = [
+        ("2i-board.png", 1, "[2I]Incompleteness:thenumberrepresentsthenumberofminesin7ofthesurrounding8"),
+        ("2z-board.png", 1, "[2Z]Zero-sum:eachrowhasthesamenumberofminesin"),
+    ]
+    for fname, line_idx, text in mv2_extra_hud_specs:
+        im, _, _ = normalize_canvas(Image.open(RULES2 / fname))
+        w, h = im.size
+        tl = im.crop((int(w * 0.01), int(h * 0.01), int(w * 0.67), int(h * 0.21))).convert("L")
+        lines = find_lines(tl)
+        if line_idx >= len(lines):
+            skipped_lines += 1
+            continue
+        ly0, ly1 = lines[line_idx]
+        line_img = tl.crop((0, ly0, tl.size[0], ly1))
+        boxes = segment_line(line_img, thresh=80, do_strip=True)
+        if len(boxes) != len(text):
+            print(f"SKIP MV2 EXTRA HUD {fname} line {line_idx}: got {len(boxes)} boxes, expected {len(text)}")
+            skipped_lines += 1
+            continue
+        stripped = strip_underline(line_img)
+        used_lines += 1
+        for (x0, y0, x1, y1), ch in zip(boxes, text):
+            if ch in ("I", "Z"):
+                g = stripped.crop((x0, y0, x1, y1))
+                buckets[ch].append((normalize_glyph(g), g.size[0] / max(1, g.size[1]), count_holes(g)))
+
+    mv2_extra_bl_specs: list[tuple[str, str]] = [
+        ("2i-board.png", "[2I]5x8-10-377(ExpertMode)"),
+        ("2z-board.png", "[2Z][@c]5x5-10-823(ExpertMode)"),
+    ]
+    for fname, text in mv2_extra_bl_specs:
+        im, _, _ = normalize_canvas(Image.open(RULES2 / fname))
+        w, h = im.size
+        bl = im.crop((int(w * 0.048), int(h * 0.914), int(w * 0.55), int(h * 0.99))).convert("L")
+        lines = find_lines(bl, thresh=160)
+        if not lines:
+            continue
+        ly0, ly1 = lines[0]
+        line_img = bl.crop((0, ly0, bl.size[0], ly1))
+        boxes = segment_line(line_img, thresh=80, do_strip=True)
+        if len(boxes) == len(text) + 1:
+            boxes = boxes[1:]
+        if len(boxes) != len(text):
+            print(f"SKIP MV2 EXTRA BL {fname}: got {len(boxes)} boxes, expected {len(text)}")
+            skipped_lines += 1
+            continue
+        stripped = strip_underline(line_img)
+        used_lines += 1
+        for (x0, y0, x1, y1), ch in zip(boxes, text):
+            if ch in ("I", "Z"):
                 g = stripped.crop((x0, y0, x1, y1))
                 buckets[ch].append((normalize_glyph(g), g.size[0] / max(1, g.size[1]), count_holes(g)))
 
@@ -944,6 +999,12 @@ def main() -> None:
     board = extract_board_templates()
     board_letters = extract_board_letter_templates()
     hash_subscripts = extract_hash_subscript_templates()
+    if OUT_PATH.exists():
+        existing = json.loads(OUT_PATH.read_text(encoding="utf-8"))
+        for ch, entry in existing.get("hash_subscripts", {}).items():
+            if ch not in hash_subscripts:
+                hash_subscripts[ch] = entry
+        hash_subscripts = dict(sorted(hash_subscripts.items()))
     payload = {
         "template_size": TEMPLATE_SIZE,
         "hud": hud,

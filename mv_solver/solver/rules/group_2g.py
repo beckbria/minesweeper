@@ -6,6 +6,7 @@ from mv_solver.models import RuleId
 from mv_solver.solver.base import MINE, SAFE, UNKNOWN, RuleConstraint, SolverState
 
 GROUP_SIZE = 4
+GROUP_PRIME_SIZE = 3
 
 
 class Group2GConstraint(RuleConstraint):
@@ -222,3 +223,13 @@ class DualDConstraint(Group2GConstraint):
 
     def __init__(self) -> None:
         super().__init__(group_size=2)
+
+
+class GroupPrime2GConstraint(Group2GConstraint):
+    """Rule [2G'] Group': every 4-connected mine region has exact size 3 (diagonal allowed)."""
+
+    rule_id = RuleId.R2G_PRIME
+    is_clue_rule = False
+
+    def __init__(self) -> None:
+        super().__init__(group_size=GROUP_PRIME_SIZE)

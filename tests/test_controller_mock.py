@@ -296,7 +296,7 @@ class TestControllerMock(unittest.TestCase):
         self.assertIn("Board update", joined)
 
     def test_controller_stops_on_failure_dialog_real_screenshot(self) -> None:
-        fail_im = Image.open(RULES2 / "failure.png")
+        fail_im = Image.open(UX / "failure.png")
 
         class _StaticFailBackend:
             def __init__(self) -> None:
@@ -570,7 +570,7 @@ class TestControllerMock(unittest.TestCase):
 
     def test_rules_start_dialog_real_screenshot_clicks_start(self) -> None:
         rules_im = Image.open(UX / "rules-start-dialog.png")
-        pc_im = Image.open(RULES2 / "perfectclear.png")
+        pc_im = Image.open(UX / "perfectclear.png")
 
         class _RealRulesBackend:
             def __init__(self) -> None:
@@ -689,7 +689,7 @@ class TestControllerMock(unittest.TestCase):
 
     def test_starting_on_solved_real_screenshot_clicks_top_next_button(self) -> None:
         solved_im = Image.open(RULES2 / "2b-board.png")
-        pc_im = Image.open(RULES2 / "perfectclear.png")
+        pc_im = Image.open(UX / "perfectclear.png")
 
         class _RealSolvedBackend:
             def __init__(self) -> None:
@@ -1155,7 +1155,7 @@ class TestControllerMock(unittest.TestCase):
         self.assertTrue(any("stopping batch early" in msg for msg in logs.output))
 
     def test_batch_stops_early_when_modal_dialog_appears_mid_batch(self) -> None:
-        failure_im = Image.open(RULES2 / "failure.png").convert("RGB")
+        failure_im = Image.open(UX / "failure.png").convert("RGB")
         geom = GridGeometry(2, 2, [0, 100, 200], [0, 100, 200])
         cells = [
             [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.UNREVEALED)],

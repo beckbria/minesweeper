@@ -92,3 +92,26 @@ class Deviation2DConstraint(RuleConstraint):
                 best_score = score
                 best_unks = unks
         return best_unks
+
+
+class DeviationPrime2DConstraint(Deviation2DConstraint):
+    """Rule [2D'] Deviation': clues count mines in the surrounding 3x3 area excluding the bottom row."""
+
+    rule_id = RuleId.R2D_PRIME
+    is_clue_rule = True
+
+    def __init__(self, rows: int, cols: int, clues: list[tuple[int, int]]) -> None:
+        self.clues = []
+        for idx, target in clues:
+            r, c = divmod(idx, cols)
+            scope = [
+                rr * cols + cc
+                for rr in (r - 1, r)
+                for cc in range(c - 1, c + 2)
+                if (rr != r or cc != c) and 0 <= rr < rows and 0 <= cc < cols
+            ]
+            if not (0 <= target <= len(scope)):
+                raise UnsatisfiableBoardError(
+                    f"Deviation' clue {target} at ({r}, {c}) out of range [0, {len(scope)}]"
+                )
+            self.clues.append((scope, target))

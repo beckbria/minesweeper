@@ -20,12 +20,16 @@ from mv_solver.solver.rules.encrypted_2e import _clue_scope, _matching_counts
 
 
 def _split_colored_scope(
-    board: Board, r: int, c: int, use_deviation: bool
+    board: Board,
+    r: int,
+    c: int,
+    use_deviation: bool = False,
+    use_deviation_prime: bool = False,
 ) -> tuple[list[int], list[int]]:
     rows, cols = board.rows, board.cols
     colored_nbs: list[int] = []
     uncolored_nbs: list[int] = []
-    for nidx in _clue_scope(rows, cols, r, c, use_deviation):
+    for nidx in _clue_scope(rows, cols, r, c, use_deviation, use_deviation_prime):
         nr, nc = divmod(nidx, cols)
         if board.cell(nr, nc).colored:
             colored_nbs.append(nidx)
@@ -147,12 +151,14 @@ class Cross2XConstraint(RuleConstraint):
         game_state: GameState,
         *,
         use_deviation: bool = False,
+        use_deviation_prime: bool = False,
         use_modulo: bool = False,
     ) -> None:
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Cross [2X] constraint")
         self.use_deviation = use_deviation
+        self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
         rows, cols = board.rows, board.cols
         self.clues: list[tuple[list[int], list[int], int, int]] = []
@@ -170,7 +176,9 @@ class Cross2XConstraint(RuleConstraint):
                     raise UnsatisfiableBoardError(
                         f"Cross+Modulo [2X][2M] clue {(a, b)} at ({r}, {c}) not in {{0, 1, 2}}"
                     )
-                colored_nbs, uncolored_nbs = _split_colored_scope(board, r, c, use_deviation)
+                colored_nbs, uncolored_nbs = _split_colored_scope(
+                    board, r, c, use_deviation, use_deviation_prime
+                )
                 self.clues.append((colored_nbs, uncolored_nbs, a, b))
 
     def propagate(self, state: SolverState) -> bool:
@@ -240,12 +248,14 @@ class EncryptedCross2E2XConstraint(RuleConstraint):
         game_state: GameState,
         *,
         use_deviation: bool = False,
+        use_deviation_prime: bool = False,
         use_modulo: bool = False,
     ) -> None:
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Encrypted+Cross [2E][2X] constraint")
         self.use_deviation = use_deviation
+        self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
         sec = game_state.secondary_board
         if sec is not None:
@@ -296,7 +306,7 @@ class EncryptedCross2E2XConstraint(RuleConstraint):
                         raise UnsatisfiableBoardError(
                             f"Encrypted+Cross token {tok!r} at ({r}, {c}) is invalid"
                         )
-                c_nbs, u_nbs = _split_colored_scope(board, r, c, use_deviation)
+                c_nbs, u_nbs = _split_colored_scope(board, r, c, use_deviation, use_deviation_prime)
                 self.clues.append((c_nbs, u_nbs, parsed[0][0], parsed[0][1], parsed[1][0], parsed[1][1]))
         self.present_letters: list[int] = sorted(present)
 
@@ -481,6 +491,7 @@ class LiarCross2L2XConstraint(RuleConstraint):
         game_state: GameState,
         *,
         use_deviation: bool = False,
+        use_deviation_prime: bool = False,
         use_modulo: bool = False,
     ) -> None:
         board = game_state.board
@@ -492,6 +503,7 @@ class LiarCross2L2XConstraint(RuleConstraint):
             )
         self.k = board.rows
         self.use_deviation = use_deviation
+        self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
         max_clue = 3 if use_modulo else 8
         # Each clue: (idx, c_nbs, u_nbs, truth_pairs, liar_pairs)
@@ -514,7 +526,7 @@ class LiarCross2L2XConstraint(RuleConstraint):
                     raise UnsatisfiableBoardError(
                         f"Liar+Cross [2L][2X] clue {(a, b)} at ({r}, {c}) out of range"
                     )
-                c_nbs, u_nbs = _split_colored_scope(board, r, c, use_deviation)
+                c_nbs, u_nbs = _split_colored_scope(board, r, c, use_deviation, use_deviation_prime)
                 max_c = 2 if use_modulo else len(c_nbs)
                 max_u = 2 if use_modulo else len(u_nbs)
                 truth_pairs = {
@@ -672,4 +684,162 @@ class LiarCross2L2XConstraint(RuleConstraint):
             if score < best_score:
                 best_score = score
                 best_unks = unks
+        return best_unks
+
+
+class CrossPrime2XConstraint(RuleConstraint):
+    """Rule [2X'] Cross': clue equals mines in colored OR non-colored surrounding cells."""
+
+    rule_id = RuleId.R2X_PRIME
+    is_clue_rule = True
+
+    def __init__(
+        self,
+        game_state: GameState,
+        *,
+        use_deviation: bool = False,
+        use_deviation_prime: bool = False,
+        use_modulo: bool = False,
+    ) -> None:
+        board = game_state.board
+        if board is None:
+            raise UnsatisfiableBoardError("No board present for Cross' [2X'] constraint")
+        self.use_deviation = use_deviation
+        self.use_deviation_prime = use_deviation_prime
+        self.use_modulo = use_modulo
+        rows, cols = board.rows, board.cols
+        self.clues: list[tuple[list[int], list[int], int]] = []
+        for r in range(rows):
+            for c in range(cols):
+                cell = board.cell(r, c)
+                if cell.state != CellState.CLUE:
+                    continue
+                if cell.clue_value is None:
+                    raise UnsatisfiableBoardError(
+                        f"Cross' [2X'] clue at ({r}, {c}) missing clue_value (raw_text={cell.raw_text!r})"
+                    )
+                target = cell.clue_value
+                colored_nbs, uncolored_nbs = _split_colored_scope(
+                    board, r, c, use_deviation, use_deviation_prime
+                )
+                if use_modulo:
+                    if target not in (0, 1, 2):
+                        raise UnsatisfiableBoardError(
+                            f"Cross'+Modulo [2X'][2M] clue {target} at ({r}, {c}) not in {{0, 1, 2}}"
+                        )
+                elif not (0 <= target <= max(len(colored_nbs), len(uncolored_nbs))):
+                    raise UnsatisfiableBoardError(
+                        f"Cross' [2X'] clue {target} at ({r}, {c}) out of range"
+                    )
+                self.clues.append((colored_nbs, uncolored_nbs, target))
+
+    @staticmethod
+    def _propagate_one_side(
+        state: SolverState,
+        nbs: list[int],
+        m: int,
+        u: int,
+        valid_counts: list[int],
+    ) -> bool:
+        if u == 0:
+            return True
+        vals = state.vals
+        lo, hi = valid_counts[0], valid_counts[-1]
+        if m == hi:
+            for nb in nbs:
+                if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
+                    return False
+        elif m + u == lo:
+            for nb in nbs:
+                if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
+                    return False
+        return True
+
+    def propagate(self, state: SolverState) -> bool:
+        vals = state.vals
+        use_modulo = self.use_modulo
+        for c_nbs, u_nbs, target in self.clues:
+            c_m = 0
+            c_u = 0
+            for nb in c_nbs:
+                v = vals[nb]
+                if v == MINE:
+                    c_m += 1
+                elif v == UNKNOWN:
+                    c_u += 1
+
+            u_m = 0
+            u_u = 0
+            for nb in u_nbs:
+                v = vals[nb]
+                if v == MINE:
+                    u_m += 1
+                elif v == UNKNOWN:
+                    u_u += 1
+
+            c_counts = _matching_counts(c_m, c_u, target, use_modulo)
+            u_counts = _matching_counts(u_m, u_u, target, use_modulo)
+            if not c_counts and not u_counts:
+                return False
+            if c_counts and not u_counts:
+                if not self._propagate_one_side(state, c_nbs, c_m, c_u, c_counts):
+                    return False
+            elif u_counts and not c_counts:
+                if not self._propagate_one_side(state, u_nbs, u_m, u_u, u_counts):
+                    return False
+        return True
+
+    def check_complete(self, state: SolverState) -> bool:
+        vals = state.vals
+        use_modulo = self.use_modulo
+        for c_nbs, u_nbs, target in self.clues:
+            cm = sum(1 for nb in c_nbs if vals[nb] == MINE)
+            um = sum(1 for nb in u_nbs if vals[nb] == MINE)
+            if use_modulo:
+                cm %= 3
+                um %= 3
+            if cm != target and um != target:
+                return False
+        return True
+
+    def priority_branch_candidates(self, state: SolverState) -> list[int]:
+        vals = state.vals
+        use_modulo = self.use_modulo
+        best_key = (1000, 1000)
+        best_unks: list[int] = []
+        for c_nbs, u_nbs, target in self.clues:
+            c_m = 0
+            c_unks: list[int] = []
+            for nb in c_nbs:
+                v = vals[nb]
+                if v == MINE:
+                    c_m += 1
+                elif v == UNKNOWN:
+                    c_unks.append(nb)
+            u_m = 0
+            u_unks: list[int] = []
+            for nb in u_nbs:
+                v = vals[nb]
+                if v == MINE:
+                    u_m += 1
+                elif v == UNKNOWN:
+                    u_unks.append(nb)
+
+            c_counts = _matching_counts(c_m, len(c_unks), target, use_modulo)
+            u_counts = _matching_counts(u_m, len(u_unks), target, use_modulo)
+            # Skip clues already satisfied by a completed side
+            if (not c_unks and c_counts) or (not u_unks and u_counts):
+                continue
+            if c_counts and not u_counts:
+                key = (0, len(c_unks))
+                cands = c_unks
+            elif u_counts and not c_counts:
+                key = (0, len(u_unks))
+                cands = u_unks
+            else:
+                cands = c_unks + u_unks
+                key = (1, len(cands))
+            if cands and key < best_key:
+                best_key = key
+                best_unks = cands
         return best_unks

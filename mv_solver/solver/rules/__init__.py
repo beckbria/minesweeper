@@ -16,18 +16,29 @@ from mv_solver.solver.rules.area_2a import (
     EncryptedArea2E2AConstraint,
     LiarArea2L2AConstraint,
 )
-from mv_solver.solver.rules.bridge_2b import Bridge2BConstraint
+from mv_solver.solver.rules.bridge_2b import Bridge2BConstraint, BridgePrime2BConstraint
 from mv_solver.solver.rules.connected_2c import Connected2CConstraint
 from mv_solver.solver.rules.cross_2x import (
     Cross2XConstraint,
+    CrossPrime2XConstraint,
     EncryptedCross2E2XConstraint,
     LiarCross2L2XConstraint,
 )
-from mv_solver.solver.rules.deviation_2d import Deviation2DConstraint
+from mv_solver.solver.rules.deviation_2d import (
+    Deviation2DConstraint,
+    DeviationPrime2DConstraint,
+)
 from mv_solver.solver.rules.encrypted_2e import Encrypted2EConstraint
 from mv_solver.solver.rules.flowers_2f import Flowers2FConstraint
-from mv_solver.solver.rules.group_2g import GROUP_SIZE, DualDConstraint, Group2GConstraint
+from mv_solver.solver.rules.group_2g import (
+    GROUP_PRIME_SIZE,
+    GROUP_SIZE,
+    DualDConstraint,
+    Group2GConstraint,
+    GroupPrime2GConstraint,
+)
 from mv_solver.solver.rules.horizontal_2h import Horizontal2HConstraint
+from mv_solver.solver.rules.incompleteness_2i import Incompleteness2IConstraint
 from mv_solver.solver.rules.liar_2l import Liar2LConstraint
 from mv_solver.solver.rules.modulo_2m import Modulo2MConstraint
 from mv_solver.solver.rules.mv1_connectivity import ConnectedCConstraint, OutsideOConstraint
@@ -57,9 +68,11 @@ from mv_solver.solver.rules.mv1_ring_clues import (
 )
 from mv_solver.solver.rules.mv1_snake import SnakeSConstraint
 from mv_solver.solver.rules.product_2p import Product2PConstraint
-from mv_solver.solver.rules.segment_2s import Segment2SConstraint
+from mv_solver.solver.rules.segment_2s import Segment2SConstraint, SegmentPrime2SConstraint
+from mv_solver.solver.rules.selfref_2eprime import SelfReferential2EPrimeConstraint
 from mv_solver.solver.rules.triplet_2t import Triplet2TConstraint
 from mv_solver.solver.rules.vanilla import GlobalMineCountConstraint, VanillaClueConstraint
+from mv_solver.solver.rules.zerosum_2z import ZeroSum2ZConstraint
 
 IMPLEMENTED_RULES: frozenset[RuleId] = frozenset(
     {
@@ -94,18 +107,26 @@ IMPLEMENTED_RULES: frozenset[RuleId] = frozenset(
         # MV2
         RuleId.R2A,
         RuleId.R2B,
+        RuleId.R2B_PRIME,
         RuleId.R2C,
         RuleId.R2D,
+        RuleId.R2D_PRIME,
         RuleId.R2E,
+        RuleId.R2E_PRIME,
         RuleId.R2F,
         RuleId.R2G,
+        RuleId.R2G_PRIME,
         RuleId.R2H,
+        RuleId.R2I,
         RuleId.R2L,
         RuleId.R2M,
         RuleId.R2P,
         RuleId.R2S,
+        RuleId.R2S_PRIME,
         RuleId.R2T,
         RuleId.R2X,
+        RuleId.R2X_PRIME,
+        RuleId.R2Z,
     }
 )
 
@@ -127,11 +148,15 @@ ALTERNATE_CLUE_RULES: frozenset[RuleId] = frozenset(
         # MV2
         RuleId.R2A,
         RuleId.R2D,
+        RuleId.R2D_PRIME,
         RuleId.R2E,
+        RuleId.R2E_PRIME,
+        RuleId.R2I,
         RuleId.R2L,
         RuleId.R2M,
         RuleId.R2P,
         RuleId.R2X,
+        RuleId.R2X_PRIME,
     }
 )
 
@@ -332,11 +357,15 @@ MV2_CLUE_RULES: frozenset[RuleId] = frozenset(
     {
         RuleId.R2A,
         RuleId.R2D,
+        RuleId.R2D_PRIME,
         RuleId.R2E,
+        RuleId.R2E_PRIME,
+        RuleId.R2I,
         RuleId.R2L,
         RuleId.R2M,
         RuleId.R2P,
         RuleId.R2X,
+        RuleId.R2X_PRIME,
     }
 )
 
@@ -356,15 +385,24 @@ def _build_mv2_combined_clue_constraint(
         )
 
     has_2e = RuleId.R2E in clue_set
+    has_2e_prime = RuleId.R2E_PRIME in clue_set
     has_2l = RuleId.R2L in clue_set
+    has_2i = RuleId.R2I in clue_set
     has_2p = RuleId.R2P in clue_set
     has_2a = RuleId.R2A in clue_set
     has_2x = RuleId.R2X in clue_set
+    has_2x_prime = RuleId.R2X_PRIME in clue_set
     has_2d = RuleId.R2D in clue_set
+    has_2d_prime = RuleId.R2D_PRIME in clue_set
     has_2m = RuleId.R2M in clue_set
 
-    # Dual secondary-board conflict ([2E] cipher table vs [2L] liar matrix)
-    if has_2e and has_2l:
+    # Dual secondary-board conflict ([2E] cipher table vs [2L] liar matrix vs [2I] 3x3 mask)
+    if sum([has_2e, has_2l, has_2i]) > 1:
+        raise UnsupportedRuleError(
+            f"Combining multiple clue-interpretation rules ({names}) is not supported."
+        )
+    # Conflicting variants within the same clue family
+    if (has_2d and has_2d_prime) or (has_2x and has_2x_prime) or (has_2e and has_2e_prime):
         raise UnsupportedRuleError(
             f"Combining multiple clue-interpretation rules ({names}) is not supported."
         )
@@ -373,11 +411,18 @@ def _build_mv2_combined_clue_constraint(
         raise UnsupportedRuleError(
             f"Combining multiple clue-interpretation rules ({names}) is not supported."
         )
-    # Area [2A] does not compose with Cross [2X] or Deviation [2D]
-    if has_2a and (has_2x or has_2d):
+    # Area [2A] does not compose with Cross, Deviation, Incompleteness, or Self-Referential
+    if has_2a and (has_2x or has_2x_prime or has_2d or has_2d_prime or has_2i or has_2e_prime):
         raise UnsupportedRuleError(
             f"Combining multiple clue-interpretation rules ({names}) is not supported."
         )
+    # Incompleteness [2I] composes cleanly with Modulo [2M]
+    if has_2i:
+        if has_2d or has_2d_prime or has_2x or has_2x_prime or has_2e_prime:
+            raise UnsupportedRuleError(
+                f"Combining multiple clue-interpretation rules ({names}) is not supported."
+            )
+        return Incompleteness2IConstraint(game_state, use_modulo=has_2m)
 
     board = game_state.board
     rows = board.rows if board is not None else 0
@@ -390,26 +435,75 @@ def _build_mv2_combined_clue_constraint(
             return LiarArea2L2AConstraint(game_state, use_modulo=has_2m)
         return Area2AConstraint(build_clue_list(game_state), use_modulo=has_2m)
 
+    if has_2x_prime:
+        if has_2e or has_2e_prime or has_2l:
+            raise UnsupportedRuleError(
+                f"Combining multiple clue-interpretation rules ({names}) is not supported."
+            )
+        return CrossPrime2XConstraint(
+            game_state,
+            use_deviation=has_2d,
+            use_deviation_prime=has_2d_prime,
+            use_modulo=has_2m,
+        )
+
     if has_2x:
+        if has_2e_prime:
+            raise UnsupportedRuleError(
+                f"Combining multiple clue-interpretation rules ({names}) is not supported."
+            )
         if has_2e:
             return EncryptedCross2E2XConstraint(
-                game_state, use_deviation=has_2d, use_modulo=has_2m
+                game_state,
+                use_deviation=has_2d,
+                use_deviation_prime=has_2d_prime,
+                use_modulo=has_2m,
             )
         if has_2l:
             return LiarCross2L2XConstraint(
-                game_state, use_deviation=has_2d, use_modulo=has_2m
+                game_state,
+                use_deviation=has_2d,
+                use_deviation_prime=has_2d_prime,
+                use_modulo=has_2m,
             )
-        return Cross2XConstraint(game_state, use_deviation=has_2d, use_modulo=has_2m)
+        return Cross2XConstraint(
+            game_state,
+            use_deviation=has_2d,
+            use_deviation_prime=has_2d_prime,
+            use_modulo=has_2m,
+        )
 
-    # Single-count neighborhood family: [2D], [2M], [2E], [2L] combinations
+    # Single-count neighborhood family: [2D]/[2D'], [2M], [2E]/[2E'], [2L] combinations
+    if has_2e_prime:
+        if has_2l:
+            raise UnsupportedRuleError(
+                f"Combining multiple clue-interpretation rules ({names}) is not supported."
+            )
+        return SelfReferential2EPrimeConstraint(
+            game_state,
+            use_deviation=has_2d,
+            use_deviation_prime=has_2d_prime,
+            use_modulo=has_2m,
+        )
     if has_2e:
-        return Encrypted2EConstraint(game_state, use_deviation=has_2d, use_modulo=has_2m)
+        return Encrypted2EConstraint(
+            game_state,
+            use_deviation=has_2d,
+            use_deviation_prime=has_2d_prime,
+            use_modulo=has_2m,
+        )
     if has_2l:
-        return Liar2LConstraint(game_state, use_deviation=has_2d, use_modulo=has_2m)
+        return Liar2LConstraint(
+            game_state,
+            use_deviation=has_2d,
+            use_deviation_prime=has_2d_prime,
+            use_modulo=has_2m,
+        )
     if has_2m:
         return Modulo2MConstraint(
             build_clue_list(game_state),
             use_deviation=has_2d,
+            use_deviation_prime=has_2d_prime,
             rows=rows,
             cols=cols,
         )
@@ -440,6 +534,7 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
     cols = board.cols if board is not None else 0
     constraints: list[RuleConstraint] = []
     has_2g = RuleId.R2G in active_rules
+    has_2g_prime = RuleId.R2G_PRIME in active_rules
 
     total_mines = game_state.hud.total_mines
     if (
@@ -450,10 +545,11 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
         total_mines = game_state.hud.remaining_mines + board.count_state(CellState.FLAG)
 
     if total_mines is not None:
+        g_size = GROUP_SIZE if has_2g else (GROUP_PRIME_SIZE if has_2g_prime else None)
         constraints.append(
             GlobalMineCountConstraint(
                 total_mines=total_mines,
-                group_size=GROUP_SIZE if has_2g else None,
+                group_size=g_size,
             )
         )
 
@@ -498,8 +594,16 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             constraints.append(
                 Deviation2DConstraint(rows, cols, build_clue_list(game_state))
             )
+        elif clue_rule == RuleId.R2D_PRIME:
+            constraints.append(
+                DeviationPrime2DConstraint(rows, cols, build_clue_list(game_state))
+            )
         elif clue_rule == RuleId.R2E:
             constraints.append(Encrypted2EConstraint(game_state))
+        elif clue_rule == RuleId.R2E_PRIME:
+            constraints.append(SelfReferential2EPrimeConstraint(game_state))
+        elif clue_rule == RuleId.R2I:
+            constraints.append(Incompleteness2IConstraint(game_state))
         elif clue_rule == RuleId.R2L:
             constraints.append(Liar2LConstraint(game_state))
         elif clue_rule == RuleId.R2M:
@@ -508,6 +612,8 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             constraints.append(Product2PConstraint(game_state))
         elif clue_rule == RuleId.R2X:
             constraints.append(Cross2XConstraint(game_state))
+        elif clue_rule == RuleId.R2X_PRIME:
+            constraints.append(CrossPrime2XConstraint(game_state))
 
     # Global mine-structure rules (all active structural rules stack freely)
     if board is not None:
@@ -539,8 +645,12 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
         # MV2 global rules
         if has_2g:
             constraints.append(Group2GConstraint(group_size=GROUP_SIZE))
+        if has_2g_prime:
+            constraints.append(GroupPrime2GConstraint())
         if RuleId.R2B in active_rules:
             constraints.append(Bridge2BConstraint(rows, cols, total_mines=total_mines))
+        if RuleId.R2B_PRIME in active_rules:
+            constraints.append(BridgePrime2BConstraint(rows, cols, total_mines=total_mines))
         if RuleId.R2C in active_rules:
             constraints.append(Connected2CConstraint(rows, cols))
         if RuleId.R2H in active_rules:
@@ -549,6 +659,8 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             constraints.append(Triplet2TConstraint(rows, cols))
         if RuleId.R2S in active_rules:
             constraints.append(Segment2SConstraint(rows, cols))
+        if RuleId.R2S_PRIME in active_rules:
+            constraints.append(SegmentPrime2SConstraint(rows, cols))
         if RuleId.R2F in active_rules:
             colored_indices = [
                 r * cols + c
@@ -557,5 +669,7 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
                 if board.cell(r, c).colored
             ]
             constraints.append(Flowers2FConstraint(colored_indices))
+        if RuleId.R2Z in active_rules:
+            constraints.append(ZeroSum2ZConstraint(rows, cols, _colored_mask(game_state)))
 
     return constraints

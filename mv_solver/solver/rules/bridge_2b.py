@@ -21,6 +21,25 @@ def bridge_chain_count(rows: int, cols: int) -> int:
     return 3 if (rows >= 7 or cols >= 7) else 2
 
 
+def _has_diag_bijection(si: tuple[int, ...], sj: tuple[int, ...]) -> bool:
+    """Return True iff sorted row tuples `si` and `sj` admit a bijection with |a - b| == 1."""
+    k = len(si)
+    if len(sj) != k:
+        return False
+
+    def rec(idx: int, used_mask: int) -> bool:
+        if idx == k:
+            return True
+        a = si[idx]
+        for j, b in enumerate(sj):
+            if not ((used_mask >> j) & 1) and abs(a - b) == 1:
+                if rec(idx + 1, used_mask | (1 << j)):
+                    return True
+        return False
+
+    return rec(0, 0)
+
+
 class Bridge2BConstraint(RuleConstraint):
     """Exact forward-backward arc consistency for K disjoint left-to-right mine chains."""
 
@@ -164,3 +183,59 @@ class Bridge2BConstraint(RuleConstraint):
             for r in range(self.rows)
             if state.vals[r * self.cols + best_c] == UNKNOWN
         ]
+
+
+class BridgePrime2BConstraint(Bridge2BConstraint):
+    """Rule [2B'] Bridge': mines form K disjoint left-to-right chains connected only diagonally."""
+
+    rule_id = RuleId.R2B_PRIME
+    is_clue_rule = False
+
+    def __init__(self, rows: int, cols: int, total_mines: int | None = None) -> None:
+        self.rows = rows
+        self.cols = cols
+        if total_mines is not None:
+            if total_mines <= 0 or total_mines % cols != 0:
+                raise UnsatisfiableBoardError(
+                    f"Bridge' [2B'] requires total_mines to be a positive multiple of {cols}, got {total_mines}"
+                )
+            k = total_mines // cols
+            if k > rows:
+                raise UnsatisfiableBoardError(
+                    f"Bridge' [2B'] requires at most {rows} chains on {rows}x{cols}, got {k}"
+                )
+            self.k = k
+        else:
+            self.k = bridge_chain_count(rows, cols)
+
+        states = list(itertools.combinations(range(rows), self.k))
+        self.state_masks = []
+        for s in states:
+            mask = 0
+            for r in s:
+                mask |= 1 << r
+            self.state_masks.append(mask)
+
+        num_states = len(states)
+        self.adj = [[] for _ in range(num_states)]
+        for i in range(num_states):
+            si = states[i]
+            for j in range(i, num_states):
+                sj = states[j]
+                if _has_diag_bijection(si, sj):
+                    self.adj[i].append(j)
+                    if i != j:
+                        self.adj[j].append(i)
+
+    def check_complete(self, state: SolverState) -> bool:
+        vals = state.vals
+        rows, cols = self.rows, self.cols
+        prev_tuple: tuple[int, ...] | None = None
+        for c in range(cols):
+            cur = tuple(r for r in range(rows) if vals[r * cols + c] == MINE)
+            if len(cur) != self.k:
+                return False
+            if prev_tuple is not None and not _has_diag_bijection(prev_tuple, cur):
+                return False
+            prev_tuple = cur
+        return True

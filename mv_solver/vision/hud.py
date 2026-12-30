@@ -212,7 +212,26 @@ def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
         rid = VALID_RULE_CODES[tok]
         if rid != RuleId.R and rid not in out_rules:
             out_rules.append(rid)
+    elif tok in _MV1_COMBINED_BRACKET_CODES:
+        for rid in _MV1_COMBINED_BRACKET_CODES[tok]:
+            if rid not in out_rules:
+                out_rules.append(rid)
     return False
+
+
+_MV1_COMBINED_BRACKET_CODES: dict[str, tuple[RuleId, RuleId]] = {
+    "CD": (RuleId.C, RuleId.D),
+    "CQ": (RuleId.C, RuleId.Q),
+    "CT": (RuleId.C, RuleId.T),
+    "OQ": (RuleId.O, RuleId.Q),
+    "OT": (RuleId.O, RuleId.T),
+    "QT": (RuleId.Q, RuleId.T),
+    "LM": (RuleId.L, RuleId.M),
+    "MX": (RuleId.M, RuleId.X),
+    "MN": (RuleId.M, RuleId.N),
+    "NX": (RuleId.N, RuleId.X),
+    "UW": (RuleId.U, RuleId.W),
+}
 
 
 def _extract_rules(text: str, out_rules: list[RuleId]) -> bool:
@@ -226,6 +245,10 @@ def _extract_rules(text: str, out_rules: list[RuleId]) -> bool:
             rid = VALID_RULE_CODES[tok]
             if rid != RuleId.R and rid not in out_rules:
                 out_rules.append(rid)
+        elif tok in _MV1_COMBINED_BRACKET_CODES:
+            for rid in _MV1_COMBINED_BRACKET_CODES[tok]:
+                if rid not in out_rules:
+                    out_rules.append(rid)
     return has_coloring
 
 
@@ -328,18 +351,25 @@ def parse_hud(im: Image.Image) -> HudInfo:
         else:
             # Merge any 2-prefixed MV2 rules from the bottom-left tag so 3+ rule
             # HUDs (e.g. +&) that wrap below y=0.21h never drop a rule.
-            # Avoid duplicating a base/prime pair if the upper-left HUD already
-            # resolved the prime/base variant (e.g. `[2G']` vs `[2G]` at low res).
-            existing_bases = {r.value.rstrip("'") for r in rules if r.value.startswith("2")}
+            # Also recover wrapped MV1 rules when the bottom-left tag clearly lists
+            # more distinct rules than were visible above y=0.21h.
+            existing_bases = {r.value.rstrip("'") for r in rules}
+            has_mv2_rule = any(r.value.startswith("2") for r in rules)
             for tr in tag_rules:
-                if not tr.value.startswith("2") or tr in rules:
+                if tr in rules:
                     continue
-                if tr.value.rstrip("'") in existing_bases:
-                    continue
-                if tr == RuleId.R2T and RuleId.R2I in rules:
-                    continue
-                rules.append(tr)
-                existing_bases.add(tr.value.rstrip("'"))
+                if tr.value.startswith("2"):
+                    if tr.value.rstrip("'") in existing_bases:
+                        continue
+                    if tr == RuleId.R2T and RuleId.R2I in rules:
+                        continue
+                    rules.append(tr)
+                    existing_bases.add(tr.value.rstrip("'"))
+                elif not has_mv2_rule and len(tag_rules) > len(rules):
+                    if tr.value.rstrip("'") in existing_bases:
+                        continue
+                    rules.append(tr)
+                    existing_bases.add(tr.value.rstrip("'"))
         puzzle_id = tag.split(" ")[0]
         sm = _TAG_SPEC_RE.search(tag)
         if sm:

@@ -1192,7 +1192,7 @@ def _classify_cell(
                 colored=colored,
                 dimmed=dimmed,
             )
-        max_v = 64 if RuleId.R2A in rules else (grid.rows + grid.cols - 1 if RuleId.E in rules else 12)
+        max_v = 64 if RuleId.R2A in rules else (grid.rows + grid.cols - 1 if RuleId.E in rules else 16)
         val = _parse_multi_digit_clue(fg_tight, max_val=max_v)
         if val is not None:
             return Cell(

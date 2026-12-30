@@ -435,8 +435,40 @@ def _negation_target_bounds(
     return c2_lo, c2_hi, u2_lo, u2_hi
 
 
+def _multiple_negation_target_bounds(
+    cm: int, cu: int, um: int, uu: int, d: int
+) -> tuple[int, int, int, int] | None:
+    """Exact (c_lo, c_hi, u_lo, u_hi) bounds for `|2*C - U| == d`."""
+    if d < 0:
+        return None
+    c_lo0, c_hi0 = cm, cm + cu
+    u_lo0, u_hi0 = um, um + uu
+
+    # Branch 1: 2*C - U == d  <=>  U = 2*C - d in [u_lo0, u_hi0]
+    c1_lo = max(c_lo0, (u_lo0 + d + 1) // 2)
+    c1_hi = min(c_hi0, (u_hi0 + d) // 2)
+    b1 = c1_lo <= c1_hi
+    u1_lo = 2 * c1_lo - d
+    u1_hi = 2 * c1_hi - d
+
+    # Branch 2: U - 2*C == d  <=>  U = 2*C + d in [u_lo0, u_hi0]
+    c2_lo = max(c_lo0, (u_lo0 - d + 1) // 2)
+    c2_hi = min(c_hi0, (u_hi0 - d) // 2)
+    b2 = c2_lo <= c2_hi
+    u2_lo = 2 * c2_lo + d
+    u2_hi = 2 * c2_hi + d
+
+    if not b1 and not b2:
+        return None
+    if b1 and b2:
+        return min(c1_lo, c2_lo), max(c1_hi, c2_hi), min(u1_lo, u2_lo), max(u1_hi, u2_hi)
+    if b1:
+        return c1_lo, c1_hi, u1_lo, u1_hi
+    return c2_lo, c2_hi, u2_lo, u2_hi
+
+
 class NegationNConstraint(RuleConstraint):
-    """MV1 `[N]` Negation: clue equals `|colored_mines - uncolored_mines|` (composable with X, X', K, and L)."""
+    """MV1 `[N]` Negation: clue equals `|w*colored_mines - uncolored_mines|` (composable with M, X, X', K, L)."""
 
     rule_id = RuleId.N
     is_clue_rule = True
@@ -450,9 +482,11 @@ class NegationNConstraint(RuleConstraint):
         *,
         shape_rule: RuleId | None = None,
         liar: bool = False,
+        multiple: bool = False,
     ) -> None:
         self.shape_rule = shape_rule
         self.liar = liar
+        self.multiple = multiple
         self.entries: list[tuple[list[int], list[int], int]] = []
         for idx, target in clues:
             c_nbs: list[int] = []
@@ -467,6 +501,8 @@ class NegationNConstraint(RuleConstraint):
     def propagate(self, state: SolverState) -> bool:
         vals = state.vals
         liar = self.liar
+        multiple = self.multiple
+        bounds_fn = _multiple_negation_target_bounds if multiple else _negation_target_bounds
         for c_nbs, u_nbs, d in self.entries:
             cm = cu = um = uu = 0
             for nb in c_nbs:
@@ -487,7 +523,7 @@ class NegationNConstraint(RuleConstraint):
             u_lo, u_hi = 100, -1
             any_ok = False
             for t in targets:
-                res = _negation_target_bounds(cm, cu, um, uu, t)
+                res = bounds_fn(cm, cu, um, uu, t)
                 if res is not None:
                     any_ok = True
                     if res[0] < c_lo:
@@ -501,8 +537,8 @@ class NegationNConstraint(RuleConstraint):
             if not any_ok:
                 return False
 
-            # Exact parity forcing when exactly 1 total unknown remains (same parity across d-1 and d+1!)
-            if cu + uu == 1:
+            # Exact parity forcing when exactly 1 total unknown remains (|C - U| == C + U mod 2)
+            if not multiple and cu + uu == 1:
                 parity_target = (d + 1) if liar else d
                 need = MINE if (cm + um + 1 - parity_target) % 2 == 0 else SAFE
                 for nb in c_nbs:
@@ -536,10 +572,11 @@ class NegationNConstraint(RuleConstraint):
     def check_complete(self, state: SolverState) -> bool:
         vals = state.vals
         liar = self.liar
+        weight_c = 2 if self.multiple else 1
         for c_nbs, u_nbs, d in self.entries:
             cm = sum(1 for nb in c_nbs if vals[nb] == MINE)
             um = sum(1 for nb in u_nbs if vals[nb] == MINE)
-            actual = abs(cm - um)
+            actual = abs(weight_c * cm - um)
             if liar:
                 if abs(actual - d) != 1:
                     return False

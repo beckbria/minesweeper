@@ -687,6 +687,9 @@ class TestMV1MultiRulePlaythrough(unittest.TestCase):
             ((3, 2), (RuleId.L, RuleId.P)),
             ((3, 4), (RuleId.L, RuleId.W_PRIME)),
             ((4, 0), (RuleId.L, RuleId.E)),
+            ((4, 1), (RuleId.M, RuleId.N)),
+            ((4, 3), (RuleId.L, RuleId.M, RuleId.N)),
+            ((4, 4), (RuleId.M, RuleId.N, RuleId.X)),
         ]
         mcells = [
             [Cell(r, c, CellState.UNREVEALED, colored=((r + c) % 2 == 1)) for c in range(cols)]
@@ -719,7 +722,9 @@ class TestMV1MultiRulePlaythrough(unittest.TestCase):
                 scope = _mv1_scope(rows, cols, idx, shape)
                 cm = sum(1 for nb in scope if full.vals[nb] == MINE and cmask[nb])
                 um = sum(1 for nb in scope if full.vals[nb] == MINE and not cmask[nb])
-                if RuleId.M in rem:
+                if RuleId.M in rem and RuleId.N in rem:
+                    val = abs(2 * cm - um)
+                elif RuleId.M in rem:
                     val = 2 * cm + um
                 elif RuleId.N in rem:
                     val = abs(cm - um)
@@ -749,6 +754,182 @@ class TestMV1MultiRulePlaythrough(unittest.TestCase):
         # Every forced move deduced from gs_multi must match ground truth `mines`
         for mv in solver.find_forced_moves(gs_multi, find_all=True):
             self.assertEqual(mv.action == Action.FLAG, (mv.row, mv.col) in mines)
+
+    def test_hash_prime_mn_failure_report_regression(self) -> None:
+        """Exact `[#'][@c]5x5-10-10025` regression board containing `2_MN` and `1_LM`."""
+        clues = {
+            (0, 0): (3, (RuleId.E,)),
+            (1, 0): (1, (RuleId.N,)),
+            (2, 1): (0, (RuleId.L,)),
+            (2, 2): (0, (RuleId.L,)),
+            (3, 1): (1, (RuleId.L, RuleId.M)),
+            (4, 1): (2, (RuleId.M, RuleId.N)),
+        }
+        hidden = {(1, 1), (1, 2), (3, 2)}
+        cells: list[list[Cell]] = []
+        for r in range(5):
+            row: list[Cell] = []
+            for c in range(5):
+                col = (r + c) % 2 == 1
+                if (r, c) in clues:
+                    v, rs = clues[(r, c)]
+                    row.append(
+                        Cell(
+                            r,
+                            c,
+                            CellState.CLUE,
+                            clue_value=v,
+                            cell_rule=rs[0] if len(rs) == 1 else None,
+                            cell_rules=rs,
+                            raw_text=f"{v}_{''.join(x.value for x in rs)}",
+                            colored=col,
+                        )
+                    )
+                elif (r, c) in hidden:
+                    row.append(Cell(r, c, CellState.HIDDEN_CLUE, raw_text="?", colored=col))
+                else:
+                    row.append(Cell(r, c, CellState.UNREVEALED, colored=col))
+            cells.append(row)
+
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.HASH],
+                has_coloring=True,
+                total_mines=10,
+                remaining_mines=10,
+                remaining_cells=16,
+            ),
+            board=Board(5, 5, cells, is_checkerboard=True),
+        )
+        self.assertIn("2_MN", gs.board.to_ascii())
+        moves = SolverEngine().find_forced_moves(gs, find_all=True)
+        got = {(m.row, m.col, m.action) for m in moves}
+        self.assertEqual(
+            got,
+            {
+                (2, 0, Action.REVEAL),
+                (4, 0, Action.REVEAL),
+                (4, 2, Action.REVEAL),
+                (0, 1, Action.FLAG),
+                (3, 0, Action.FLAG),
+            },
+        )
+
+    def test_all_eleven_mv1_combinations(self) -> None:
+        """Verify board-level solving for all 11 MV1 combinations:
+        CD, CQ, CT, OQ, OT, QT, LM, MX, MN, NX, UW.
+        """
+        from mv_solver.solver.rules import build_constraints
+        from mv_solver.solver.rules.mv1_neighborhood_clues import _mv1_scope
+
+        solver = SolverEngine()
+
+        # 1. Global + Global combinations: CD, CQ, CT, OQ, OT, QT
+        # CD (Connected + Dual): two 1x2 blocks touching diagonally
+        mines_cd = {(0, 0), (0, 1), (1, 2), (2, 2), (3, 0), (3, 1)}
+        # CQ (Connected + Quad): every 2x2 has >=1 mine, all 8-connected
+        mines_cq = {(1, 1), (1, 2), (2, 1), (2, 2), (0, 3), (3, 0)}
+        # CT (Connected + Triplet): all 8-connected, no 3-in-a-row
+        mines_ct = {(0, 0), (0, 1), (1, 2), (1, 3), (2, 1), (3, 1)}
+        # OQ (Outside + Quad): safe 4-connected, mines 4-connected to border, every 2x2 has >=1 mine
+        mines_oq = {(0, 0), (1, 0), (0, 3), (1, 2), (1, 3), (2, 3), (3, 0), (3, 1)}
+        # OT (Outside + Triplet): safe 4-connected, mines 4-connected to border, no 3-in-a-row
+        mines_ot = {(0, 0), (0, 1), (0, 3), (1, 3), (3, 0), (3, 1), (3, 3)}
+        # QT (Quad + Triplet): every 2x2 has >=1 mine, no 3-in-a-row (orth or diag)
+        mines_qt = {(0, 0), (0, 2), (1, 3), (2, 0), (2, 2), (3, 2)}
+
+        global_combos = [
+            ("CD", [RuleId.C, RuleId.D], mines_cd),
+            ("CQ", [RuleId.C, RuleId.Q], mines_cq),
+            ("CT", [RuleId.C, RuleId.T], mines_ct),
+            ("OQ", [RuleId.O, RuleId.Q], mines_oq),
+            ("OT", [RuleId.O, RuleId.T], mines_ot),
+            ("QT", [RuleId.Q, RuleId.T], mines_qt),
+        ]
+        for label, rules, mines in global_combos:
+            with self.subTest(combo=label):
+                safe = sorted((r, c) for r in range(4) for c in range(4) if (r, c) not in mines)
+                gs_full = _game_state_from_mines(4, 4, mines, rules, revealed=set(safe), flagged=mines)
+                cons = build_constraints(gs_full)
+                st = SolverState(4, 4, total_mines=len(mines))
+                for r in range(4):
+                    for c in range(4):
+                        st.assign(r * 4 + c, MINE if (r, c) in mines else SAFE)
+                self.assertTrue(all(co.check_complete(st) for co in cons), f"{label} ground truth failed")
+
+                gs_part = _game_state_from_mines(
+                    4, 4, mines, rules, revealed=set(safe[:4]), flagged={next(iter(mines))}
+                )
+                moves = solver.find_forced_moves(gs_part, find_all=True)
+                for mv in moves:
+                    self.assertEqual(mv.action == Action.FLAG, (mv.row, mv.col) in mines, f"{label}: {mv}")
+
+        # 2. Global + Clue combination: UW (Unary + Wall)
+        with self.subTest(combo="UW"):
+            mines_uw = {(0, 0), (1, 1), (0, 3), (2, 2), (3, 0), (3, 3)}
+            safe_uw = sorted((r, c) for r in range(4) for c in range(4) if (r, c) not in mines_uw)
+            gs_uw = _game_state_from_mines(
+                4, 4, mines_uw, [RuleId.U, RuleId.W], revealed=set(safe_uw[:5]), flagged={(0, 0)}
+            )
+            moves_uw = solver.find_forced_moves(gs_uw, find_all=True)
+            self.assertGreater(len(moves_uw), 0)
+            for mv in moves_uw:
+                self.assertEqual(mv.action == Action.FLAG, (mv.row, mv.col) in mines_uw)
+
+        # 3. Clue + Clue combinations at board level: LM, MX, MN, NX
+        rng = random.Random(10025)
+        rows, cols = 5, 5
+        cmask = [(r + c) % 2 == 1 for r in range(rows) for c in range(cols)]
+        clue_combos = [
+            ("LM", [RuleId.L, RuleId.M]),
+            ("MX", [RuleId.M, RuleId.X]),
+            ("MN", [RuleId.M, RuleId.N]),
+            ("NX", [RuleId.N, RuleId.X]),
+        ]
+        all_cells = [(r, c) for r in range(rows) for c in range(cols)]
+        for label, rules in clue_combos:
+            rset = set(rules)
+            shape = RuleId.X if RuleId.X in rset else None
+            has_l = RuleId.L in rset
+            for trial in range(4):
+                with self.subTest(combo=label, trial=trial):
+                    mines = set(rng.sample(all_cells, 9))
+                    safe = [p for p in all_cells if p not in mines]
+                    revealed = set(rng.sample(safe, 9))
+                    cells: list[list[Cell]] = []
+                    for r in range(rows):
+                        row: list[Cell] = []
+                        for c in range(cols):
+                            colored = (r + c) % 2 == 1
+                            if (r, c) in revealed:
+                                scope = _mv1_scope(rows, cols, r * cols + c, shape)
+                                cm = sum(1 for nb in scope if divmod(nb, cols) in mines and cmask[nb])
+                                um = sum(1 for nb in scope if divmod(nb, cols) in mines and not cmask[nb])
+                                if RuleId.M in rset and RuleId.N in rset:
+                                    val = abs(2 * cm - um)
+                                elif RuleId.M in rset:
+                                    val = 2 * cm + um
+                                else:
+                                    val = abs(cm - um)
+                                if has_l:
+                                    val = val + 1 if (val == 0 or rng.random() < 0.5) else val - 1
+                                row.append(
+                                    Cell(r, c, CellState.CLUE, clue_value=val, raw_text=str(val), colored=colored)
+                                )
+                            else:
+                                row.append(Cell(r, c, CellState.UNREVEALED, colored=colored))
+                        cells.append(row)
+                    gs_c = GameState(
+                        status=GameStatus.PLAYING,
+                        dialog=DialogInfo(),
+                        hud=HudInfo(rules=rules, has_coloring=True, total_mines=len(mines)),
+                        board=Board(rows, cols, cells, is_checkerboard=True),
+                    )
+                    moves = solver.find_forced_moves(gs_c, find_all=True)
+                    for mv in moves:
+                        self.assertEqual(mv.action == Action.FLAG, (mv.row, mv.col) in mines, f"{label}: {mv}")
 
 
 if __name__ == "__main__":

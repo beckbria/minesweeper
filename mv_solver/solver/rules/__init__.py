@@ -302,47 +302,11 @@ def _build_hash_constraints(game_state: GameState) -> list[RuleConstraint]:
         elif rid == RuleId.L:
             out.append(LiarLConstraint(clues))
 
-    # Multi-rule per-cell combinations from MV1 `[#']` (e.g. MX, MK, NX, LX, LM, LN, LP, LW', LE, LMX)
-    shape_rules_set = frozenset({RuleId.X, RuleId.X_PRIME, RuleId.K})
+    # Multi-rule per-cell combinations from MV1 `[#']` (e.g. MX, MK, MN, NX, LX, LM, LN, LP, LW', LE, LMX, LMN, MNX)
     for rset, clues in list(by_rset.items()):
-        has_l = RuleId.L in rset
-        rem = rset - {RuleId.L}
-        if rem == frozenset({RuleId.P}) and has_l:
-            out.append(PartitionPConstraint(rows, cols, clues, liar=True))
-            del by_rset[rset]
-            continue
-        if rem == frozenset({RuleId.W_PRIME}) and has_l:
-            out.append(LongestWallWPrimeConstraint(rows, cols, clues, liar=True))
-            del by_rset[rset]
-            continue
-        if rem == frozenset({RuleId.E}) and has_l:
-            out.append(EyesightEConstraint(rows, cols, clues, liar=True))
-            del by_rset[rset]
-            continue
-
-        shapes = rem & shape_rules_set
-        non_shapes = rem - shape_rules_set
-        if len(shapes) > 1:
-            continue
-        shape_rule = next(iter(shapes)) if shapes else None
-        if non_shapes == frozenset({RuleId.M}):
-            out.append(
-                MultipleMConstraint(
-                    rows, cols, cmask, clues, shape_rule=shape_rule, liar=has_l
-                )
-            )
-            del by_rset[rset]
-        elif non_shapes == frozenset({RuleId.N}):
-            out.append(
-                NegationNConstraint(
-                    rows, cols, cmask, clues, shape_rule=shape_rule, liar=has_l
-                )
-            )
-            del by_rset[rset]
-        elif not non_shapes and shape_rule is not None and has_l:
-            out.append(
-                LiarLConstraint(clues, rows=rows, cols=cols, shape_rule=shape_rule)
-            )
+        cons = _build_mv1_combined_clue_constraint(rows, cols, cmask, rset, clues)
+        if cons is not None:
+            out.append(cons)
             del by_rset[rset]
 
     if by_rset:
@@ -351,6 +315,63 @@ def _build_hash_constraints(game_state: GameState) -> list[RuleConstraint]:
         )
         raise UnsupportedRuleError(f"Unsupported per-cell Hashtag [#] rule(s): {bad}")
     return out
+
+
+MV1_CLUE_RULES: frozenset[RuleId] = frozenset(
+    {
+        RuleId.E,
+        RuleId.E_PRIME,
+        RuleId.K,
+        RuleId.L,
+        RuleId.M,
+        RuleId.N,
+        RuleId.P,
+        RuleId.W,
+        RuleId.W_PRIME,
+        RuleId.X,
+        RuleId.X_PRIME,
+    }
+)
+
+
+def _build_mv1_combined_clue_constraint(
+    rows: int,
+    cols: int,
+    cmask: list[bool],
+    rset: frozenset[RuleId],
+    clues: list[tuple[int, int]],
+) -> RuleConstraint | None:
+    """Build a unified constraint for an MV1 multi-clue rule set (board-level or per-cell `[#']`)."""
+    shape_rules_set = frozenset({RuleId.X, RuleId.X_PRIME, RuleId.K})
+    has_l = RuleId.L in rset
+    rem = rset - {RuleId.L}
+    if rem == frozenset({RuleId.P}) and has_l:
+        return PartitionPConstraint(rows, cols, clues, liar=True)
+    if rem == frozenset({RuleId.W_PRIME}) and has_l:
+        return LongestWallWPrimeConstraint(rows, cols, clues, liar=True)
+    if rem == frozenset({RuleId.E}) and has_l:
+        return EyesightEConstraint(rows, cols, clues, liar=True)
+
+    shapes = rem & shape_rules_set
+    non_shapes = rem - shape_rules_set
+    if len(shapes) > 1:
+        return None
+    shape_rule = next(iter(shapes)) if shapes else None
+    if non_shapes == frozenset({RuleId.M, RuleId.N}):
+        return NegationNConstraint(
+            rows, cols, cmask, clues, shape_rule=shape_rule, liar=has_l, multiple=True
+        )
+    if non_shapes == frozenset({RuleId.M}):
+        return MultipleMConstraint(
+            rows, cols, cmask, clues, shape_rule=shape_rule, liar=has_l
+        )
+    if non_shapes == frozenset({RuleId.N}):
+        return NegationNConstraint(
+            rows, cols, cmask, clues, shape_rule=shape_rule, liar=has_l
+        )
+    if not non_shapes and shape_rule is not None and has_l:
+        return LiarLConstraint(clues, rows=rows, cols=cols, shape_rule=shape_rule)
+    return None
 
 
 MV2_CLUE_RULES: frozenset[RuleId] = frozenset(
@@ -557,7 +578,19 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
     if not active_clue_rules:
         constraints.append(VanillaClueConstraint(build_clue_list(game_state)))
     elif len(active_clue_rules) > 1:
-        constraints.append(_build_mv2_combined_clue_constraint(game_state, active_clue_rules))
+        clue_set = frozenset(active_clue_rules)
+        if clue_set.issubset(MV1_CLUE_RULES):
+            cons = _build_mv1_combined_clue_constraint(
+                rows, cols, _colored_mask(game_state), clue_set, build_clue_list(game_state)
+            )
+            if cons is None:
+                names = ", ".join(f"[{r.value}]" for r in active_clue_rules)
+                raise UnsupportedRuleError(
+                    f"Combining multiple clue-interpretation rules ({names}) is not supported."
+                )
+            constraints.append(cons)
+        else:
+            constraints.append(_build_mv2_combined_clue_constraint(game_state, active_clue_rules))
     else:
         clue_rule = active_clue_rules[0]
         if clue_rule == RuleId.HASH:

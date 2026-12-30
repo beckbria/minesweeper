@@ -402,7 +402,7 @@ class TestCombinedMV2RegressionAndGuards(unittest.TestCase):
             [RuleId.R2M, RuleId.R2P],
             [RuleId.R2A, RuleId.R2X],
             [RuleId.R2A, RuleId.R2D],
-            [RuleId.M, RuleId.N],
+            [RuleId.K, RuleId.X],
             [RuleId.E, RuleId.R2X],
         ]
         for combo in bad_combos:

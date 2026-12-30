@@ -176,7 +176,7 @@ class TestVisionMV1(unittest.TestCase):
                         dst.putpixel((gx + px, gy + py), (v, v, v))
 
         cell_sz = 100
-        rows, cols = 2, 4
+        rows, cols = 3, 4
         im = Image.new("RGB", (cols * cell_sz + 40, rows * cell_sz + 40), (0, 0, 0))
         draw = ImageDraw.Draw(im)
         ox, oy = 20, 20
@@ -227,6 +227,10 @@ class TestVisionMV1(unittest.TestCase):
             (1, 1, "2", ["N", "X"], (RuleId.N, RuleId.X), "2_NX"),
             (1, 2, "3", ["L", "W", "'"], (RuleId.L, RuleId.W_PRIME), "3_LW'"),
             (1, 3, "1", ["L", "M", "X"], (RuleId.L, RuleId.M, RuleId.X), "1_LMX"),
+            (2, 0, "2", ["M", "N"], (RuleId.M, RuleId.N), "2_MN"),
+            (2, 1, "1", ["L", "M"], (RuleId.L, RuleId.M), "1_LM"),
+            (2, 2, "3", ["M", "N", "X"], (RuleId.M, RuleId.N, RuleId.X), "3_MNX"),
+            (2, 3, "4", ["L", "M", "N"], (RuleId.L, RuleId.M, RuleId.N), "4_LMN"),
         ]
         for r, c, d, toks, _exp_rules, _exp_txt in cases:
             draw_hash_cell(r, c, d, toks)
@@ -239,6 +243,34 @@ class TestVisionMV1(unittest.TestCase):
             self.assertEqual(cell.clue_value, int(d), f"Cell ({r},{c}) value mismatch")
             self.assertEqual(cell.effective_cell_rules, exp_rules, f"Cell ({r},{c}) rules mismatch")
             self.assertEqual(cell.raw_text, exp_txt)
+
+    def test_mv1_combination_tag_parsing(self) -> None:
+        from mv_solver.vision.hud import _extract_hud_line_rule, _extract_rules
+
+        combos = [
+            ("CD", [RuleId.C, RuleId.D]),
+            ("CQ", [RuleId.C, RuleId.Q]),
+            ("CT", [RuleId.C, RuleId.T]),
+            ("OQ", [RuleId.O, RuleId.Q]),
+            ("OT", [RuleId.O, RuleId.T]),
+            ("QT", [RuleId.Q, RuleId.T]),
+            ("LM", [RuleId.L, RuleId.M]),
+            ("MX", [RuleId.M, RuleId.X]),
+            ("MN", [RuleId.M, RuleId.N]),
+            ("NX", [RuleId.N, RuleId.X]),
+            ("UW", [RuleId.U, RuleId.W]),
+        ]
+        for code, expected in combos:
+            with self.subTest(combo=code):
+                r1: list[RuleId] = []
+                _extract_rules(f"[{code[0]}][{code[1]}]5x5-10-123", r1)
+                self.assertEqual(r1, expected)
+                r2: list[RuleId] = []
+                _extract_rules(f"[{code}]5x5-10-123", r2)
+                self.assertEqual(r2, expected)
+                r3: list[RuleId] = []
+                _extract_hud_line_rule(f"[{code}] Combined", r3)
+                self.assertEqual(r3, expected)
 
 
 if __name__ == "__main__":

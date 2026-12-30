@@ -165,40 +165,64 @@ def _parse_eyesight_prime_clue(
 def _extract_hash_subscript_and_main(
     fg_full: Image.Image,
 ) -> tuple[Image.Image | None, Image.Image | None]:
-    """Split a normalized `[#]` cell foreground image into `(subscript_crop, main_crop)`."""
+    """Split a normalized `[#]` / `[#']` cell foreground image into `(subscript_crop, main_crop)`.
+
+    Supports both single-rule subscripts (`N`, `W`, `X'`) and multi-rule
+    subscripts (`MX`, `LX'`, `LMK`, etc.) positioned in the bottom-right band.
+    """
     iw, ih = fg_full.size
     raw = fg_full.tobytes()
-    sx0, sy0 = int(iw * 0.66), int(ih * 0.755)
+    sx0 = int(iw * 0.20)
+    sy0 = int(ih * 0.755)
     sw, sh = iw - sx0, ih - sy0
     if sw <= 2 or sh <= 2:
         return None, None
-    # Build subscript mask while stripping any horizontal main-digit bar that
-    # leaks across x=sx0 in the upper band (y < 0.795 * ih, e.g. bottom of '2'/'3').
-    leak_y_end = int(ih * 0.795)
+
+    # Build subscript-band mask and surgically sever any main-digit strokes
+    # descending from above `sy0` into the upper interface rows (`y < 0.795 * ih`).
+    leak_rows = min(sh, max(1, int(ih * 0.795) - sy0))
     sub_mask = [
         1 if raw[(sy0 + y) * iw + (sx0 + x)] > 30 else 0
         for y in range(sh)
         for x in range(sw)
     ]
-    for y in range(min(sh, max(0, leak_y_end - sy0))):
-        gy = sy0 + y
-        if raw[gy * iw + sx0 - 1] > 30 or raw[gy * iw + sx0] > 30:
-            row_off = y * sw
-            x = 0
-            while x < sw and sub_mask[row_off + x]:
-                sub_mask[row_off + x] = 0
-                x += 1
+    if sy0 >= 2:
+        leak_stack: list[int] = []
+        for x in range(sw):
+            gx = sx0 + x
+            if sub_mask[x] and raw[(sy0 - 1) * iw + gx] > 30 and raw[(sy0 - 2) * iw + gx] > 30:
+                sub_mask[x] = 0
+                leak_stack.append(x)
+        while leak_stack:
+            cur = leak_stack.pop()
+            cy, cx = divmod(cur, sw)
+            for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < sw and 0 <= ny < leak_rows:
+                    ni = ny * sw + nx
+                    if sub_mask[ni]:
+                        # Don't bleed horizontally into a subscript letter that extends
+                        # all the way to the bottom baseline in this column.
+                        col_deep = any(
+                            sub_mask[ry * sw + nx]
+                            for ry in range(leak_rows, sh)
+                        )
+                        if not col_deep:
+                            sub_mask[ni] = 0
+                            leak_stack.append(ni)
+
+    # Extract 8-connected components inside the bottom band
     vis = [0] * (sw * sh)
-    keep_boxes: list[tuple[int, int, int, int]] = []
-    all_comps: list[tuple[int, int, int, int, int]] = []
+    comps: list[tuple[int, int, int, int, int, list[int]]] = []
     for idx in range(sw * sh):
         if sub_mask[idx] and not vis[idx]:
             st = [idx]
             vis[idx] = 1
-            mnx, mny, mxx, mxy, area = sw, sh, -1, -1, 0
+            mnx, mny, mxx, mxy = sw, sh, -1, -1
+            pixels: list[int] = []
             while st:
                 cur = st.pop()
-                area += 1
+                pixels.append(cur)
                 py, px = divmod(cur, sw)
                 if px < mnx:
                     mnx = px
@@ -216,47 +240,201 @@ def _extract_hash_subscript_and_main(
                             if sub_mask[ni] and not vis[ni]:
                                 vis[ni] = 1
                                 st.append(ni)
-            if area >= 6:
-                all_comps.append((mnx, mny, mxx + 1, mxy + 1, area))
-                if sy0 + mxy + 1 >= ih * 0.88:
-                    keep_boxes.append((mnx, mny, mxx + 1, mxy + 1))
-    if not keep_boxes and all_comps:
-        best = max(all_comps, key=lambda t: t[4])
-        keep_boxes.append(best[:4])
-    if not keep_boxes:
+            comps.append((mnx, mny, mxx + 1, mxy + 1, len(pixels), pixels))
+
+    min_letter_area = max(5, int(iw * ih * 0.0012))
+    min_letter_h = max(5, int(sh * 0.50))
+
+    # Subscript letters sit flush with the bottom baseline (gy1 >= 0.94*ih),
+    # cleanly separating them from main digits (including 2-row Wall clues at <=0.92*ih).
+    letter_cands = [
+        comp
+        for comp in comps
+        if comp[4] >= min_letter_area
+        and (comp[3] - comp[1]) >= min_letter_h
+        and (sy0 + comp[3]) >= ih * 0.94
+    ]
+
+    kept: list[tuple[int, int, int, int, int, list[int]]] = []
+    if letter_cands:
+        # Walk right-to-left from the rightmost letter anchored near the right cell edge
+        letter_cands.sort(key=lambda c: c[2], reverse=True)
+        if sx0 + letter_cands[0][2] >= iw * 0.80:
+            kept.append(letter_cands[0])
+            leftmost = letter_cands[0][0]
+            max_hgap = max(6, int(sh * 0.85))
+            for cand in letter_cands[1:]:
+                if leftmost - cand[2] <= max_hgap:
+                    kept.append(cand)
+                    if cand[0] < leftmost:
+                        leftmost = cand[0]
+
+        # Attach any prime mark (') sitting in the upper-right of a kept subscript letter
+        if kept:
+            kept_ids = {id(c) for c in kept}
+            for comp in comps:
+                if id(comp) in kept_ids:
+                    continue
+                mnx, mny, mxx, mxy, area, _px = comp
+                bw, bh = mxx - mnx, mxy - mny
+                if (
+                    area >= 3
+                    and bh <= sh * 0.65
+                    and mxy <= sh * 0.78
+                    and bw <= sh * 0.62
+                ):
+                    for lc in kept:
+                        if lc[2] - 1 <= mnx <= lc[2] + max(4, int(sh * 0.55)):
+                            kept.append(comp)
+                            kept_ids.add(id(comp))
+                            break
+
+    if not kept:
+        # Fallback to traditional bottom-right corner component selection
+        fallback = [
+            comp
+            for comp in comps
+            if comp[4] >= 6 and (sx0 + comp[0]) >= iw * 0.64 and (sy0 + comp[3]) >= ih * 0.88
+        ]
+        if fallback:
+            kept = fallback
+        else:
+            corner_comps = [comp for comp in comps if comp[4] >= 6 and (sx0 + comp[0]) >= iw * 0.64]
+            if corner_comps:
+                kept = [max(corner_comps, key=lambda t: t[4])]
+
+    if not kept:
         return None, None
-    bx0 = sx0 + min(b[0] for b in keep_boxes)
-    by0 = sy0 + min(b[1] for b in keep_boxes)
-    bx1 = sx0 + max(b[2] for b in keep_boxes)
-    by1 = sy0 + max(b[3] for b in keep_boxes)
-    sub_buf = bytearray((bx1 - bx0) * (by1 - by0))
+
+    kept_mask = bytearray(sw * sh)
+    for comp in kept:
+        for p in comp[5]:
+            kept_mask[p] = 1
+
+    bx0 = sx0 + min(b[0] for b in kept)
+    by0 = sy0 + min(b[1] for b in kept)
+    bx1 = sx0 + max(b[2] for b in kept)
+    by1 = sy0 + max(b[3] for b in kept)
+    sub_w = bx1 - bx0
+    sub_h = by1 - by0
+    sub_buf = bytearray(sub_w * sub_h)
     for gy in range(by0, by1):
         my = gy - sy0
-        dst = (gy - by0) * (bx1 - bx0)
+        dst = (gy - by0) * sub_w
         for gx in range(bx0, bx1):
             mx = gx - sx0
-            if sub_mask[my * sw + mx]:
+            if kept_mask[my * sw + mx]:
                 sub_buf[dst + (gx - bx0)] = raw[gy * iw + gx]
-    sub_crop = Image.frombytes("L", (bx1 - bx0, by1 - by0), bytes(sub_buf))
+    sub_crop = Image.frombytes("L", (sub_w, sub_h), bytes(sub_buf))
 
-    # Zero out subscript pixels plus the anti-aliased halo box around the subscript
-    # so faint halo pixels (e.g. around 'V' at 1920x1080) never stretch main_tight.
+    # Zero out kept subscript pixels plus their halo (including 2px above `by0`
+    # when not connected to main-digit strokes, so faint halo pixels around 'V'
+    # at 1920x1080 never stretch `main_tight` while preserving stems like '4' above 'MX').
     main_buf = bytearray(raw)
     for my in range(sh):
         gy = sy0 + my
         row_off = gy * iw
         for mx in range(sw):
-            if sub_mask[my * sw + mx]:
+            if kept_mask[my * sw + mx]:
                 main_buf[row_off + sx0 + mx] = 0
     hx0 = bx0
     hy0 = max(0, by0 - 2)
     for gy in range(hy0, ih):
         row_off = gy * iw
+        above_check = gy < sy0
         for gx in range(hx0, iw):
+            if above_check and gy >= 2 and raw[(gy - 2) * iw + gx] > 30:
+                continue
             main_buf[row_off + gx] = 0
     main_im = Image.frombytes("L", (iw, ih), bytes(main_buf))
     main_tight = _crop_tight_fg(main_im, thresh=35)
     return sub_crop, main_tight
+
+
+_PRIME_UPGRADE: dict[RuleId, RuleId] = {
+    RuleId.E: RuleId.E_PRIME,
+    RuleId.W: RuleId.W_PRIME,
+    RuleId.X: RuleId.X_PRIME,
+}
+
+
+def _parse_hash_subscript_rules(sub_crop: Image.Image) -> tuple[tuple[RuleId, ...], str]:
+    """Recognize one or more `[#]` / `[#']` subscript rules (e.g. `N`, `X'`, `MX`, `LX'`).
+
+    Returns `(rules_tuple, debug_label)`. `rules_tuple` is empty on recognition failure.
+    """
+    sub_w, sub_h = sub_crop.size
+    if sub_w <= 1 or sub_h <= 1:
+        return (), ""
+
+    best_rules: tuple[RuleId, ...] = ()
+    best_score = -1.0
+    last_label = ""
+
+    # Candidate 0: whole-crop single-letter match (prevents thin 720p strokes like
+    # 'M'/'W' from over-splitting when the subscript is a single letter).
+    if sub_w / max(1, sub_h) <= 1.65:
+        w_ch, w_sc = recognize_hash_subscript(sub_crop)
+        last_label = w_ch
+        if w_ch and w_sc > 0.35 and w_ch in VALID_RULE_CODES:
+            best_rules = (VALID_RULE_CODES[w_ch],)
+            best_score = w_sc
+
+    for split_th in (45, 65, 85, 105, 130):
+        raw_boxes = segment_text_line(sub_crop, thresh=30, do_strip=False, split_thresh=split_th)
+        min_box_h = max(2, int(sub_h * 0.20))
+        boxes = [b for b in raw_boxes if (b[3] - b[1]) >= min_box_h]
+        if not boxes or len(boxes) > 5:
+            continue
+        # If any box is much wider than the widest single subscript letter ('W' ~1.43),
+        # adjacent letters are likely merged; prefer a higher split threshold if possible.
+        has_wide = any((b[2] - b[0]) / max(1, sub_h) > 1.75 for b in boxes)
+
+        parsed: list[RuleId] = []
+        scores: list[float] = []
+        ok = True
+        label_parts: list[str] = []
+        has_prime = False
+        for x0, y0, x1, y1 in boxes:
+            bw, bh = x1 - x0, y1 - y0
+            # Check prime mark (`'`) in upper-right after E, W, or X
+            if (
+                parsed
+                and parsed[-1] in _PRIME_UPGRADE
+                and bh <= sub_h * 0.65
+                and y1 <= sub_h * 0.78
+                and bw <= sub_h * 0.65
+            ):
+                parsed[-1] = _PRIME_UPGRADE[parsed[-1]]
+                label_parts.append("'")
+                has_prime = True
+                continue
+            ch, sc = recognize_hash_subscript(sub_crop.crop((x0, y0, x1, y1)))
+            label_parts.append(ch or "?")
+            if not ch or sc <= 0.35 or ch not in VALID_RULE_CODES:
+                ok = False
+                break
+            rid = VALID_RULE_CODES[ch]
+            if rid not in parsed:
+                parsed.append(rid)
+            scores.append(sc)
+
+        if not last_label:
+            last_label = "".join(label_parts)
+        if ok and parsed and scores:
+            avg_sc = sum(scores) / len(scores)
+            # Strongly prefer clean non-merged splits and explicit prime/multi-rule matches
+            rank_sc = avg_sc - (0.25 if has_wide else 0.0) + (0.05 if (has_prime or len(parsed) > 1) else 0.0)
+            if rank_sc > best_score:
+                best_score = rank_sc
+                best_rules = tuple(parsed)
+                last_label = "".join(r.value for r in best_rules)
+            if not has_wide and (len(parsed) > 1 or has_prime) and avg_sc > 0.65:
+                break
+
+    if best_rules:
+        return best_rules, "".join(r.value for r in best_rules)
+    return (), last_label
 
 
 def _classify_2l_superscript(sup_img: Image.Image) -> str:
@@ -755,7 +933,7 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
-    # MV1 Rule [#] Hashtag: per-cell rule tag in bottom-right corner
+    # MV1 Rule [#] / [#'] Hashtag: per-cell rule tag(s) in bottom-right corner
     if is_hash:
         corner_x0, corner_y0 = int(cw * 0.65), int(ch * 0.75)
         corner_px = sum(
@@ -793,18 +971,19 @@ def _classify_cell(
                 colored=colored,
                 dimmed=dimmed,
             )
-        sub_ch, sub_sc = recognize_hash_subscript(sub_crop)
-        if not sub_ch or sub_sc <= 0.35 or sub_ch not in VALID_RULE_CODES:
+        cell_rules, sub_label = _parse_hash_subscript_rules(sub_crop)
+        if not cell_rules:
             return Cell(
                 row=r,
                 col=c,
                 state=CellState.UNKNOWN,
-                raw_text=f"sub:{sub_ch}",
+                raw_text=f"sub:{sub_label}",
                 colored=colored,
                 dimmed=dimmed,
             )
-        cell_rule = VALID_RULE_CODES[sub_ch]
-        if cell_rule == RuleId.W:
+        single_rule = cell_rules[0] if len(cell_rules) == 1 else None
+        rule_set = set(cell_rules)
+        if RuleId.W in rule_set:
             wt = _parse_wall_clue(main_tight)
             if wt is not None:
                 return Cell(
@@ -812,34 +991,56 @@ def _classify_cell(
                     col=c,
                     state=CellState.CLUE,
                     wall_lengths=wt,
-                    cell_rule=RuleId.W,
-                    raw_text=f"{' '.join(str(d) for d in wt)}_W",
+                    cell_rule=single_rule,
+                    cell_rules=cell_rules,
+                    raw_text=f"{' '.join(str(d) for d in wt)}_{sub_label}",
                     colored=colored,
                     dimmed=dimmed,
                 )
-        elif cell_rule == RuleId.E:
-            val = _parse_multi_digit_clue(main_tight, max_val=grid.rows + grid.cols - 1)
+        elif RuleId.E_PRIME in rule_set:
+            res = _parse_eyesight_prime_clue(
+                main_tight, max_diff=max(grid.rows, grid.cols) * 2
+            )
+            if res is not None:
+                val, cdir = res
+                prefix = "↕" if cdir == "V" else ("↔" if cdir == "H" else "")
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=val,
+                    clue_dir=cdir,
+                    cell_rule=single_rule,
+                    cell_rules=cell_rules,
+                    raw_text=f"{prefix}{val}_{sub_label}",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+        elif RuleId.E in rule_set:
+            val = _parse_multi_digit_clue(main_tight, max_val=grid.rows + grid.cols)
             if val is not None:
                 return Cell(
                     row=r,
                     col=c,
                     state=CellState.CLUE,
                     clue_value=val,
-                    cell_rule=RuleId.E,
-                    raw_text=f"{val}_E",
+                    cell_rule=single_rule,
+                    cell_rules=cell_rules,
+                    raw_text=f"{val}_{sub_label}",
                     colored=colored,
                     dimmed=dimmed,
                 )
-        elif cell_rule == RuleId.M:
-            val = _parse_multi_digit_clue(main_tight, max_val=12)
+        elif RuleId.M in rule_set:
+            val = _parse_multi_digit_clue(main_tight, max_val=20)
             if val is not None:
                 return Cell(
                     row=r,
                     col=c,
                     state=CellState.CLUE,
                     clue_value=val,
-                    cell_rule=RuleId.M,
-                    raw_text=f"{val}_M",
+                    cell_rule=single_rule,
+                    cell_rules=cell_rules,
+                    raw_text=f"{val}_{sub_label}",
                     colored=colored,
                     dimmed=dimmed,
                 )
@@ -851,8 +1052,9 @@ def _classify_cell(
                     col=c,
                     state=CellState.CLUE,
                     clue_value=val,
-                    cell_rule=cell_rule,
-                    raw_text=f"{val}_{sub_ch}",
+                    cell_rule=single_rule,
+                    cell_rules=cell_rules,
+                    raw_text=f"{val}_{sub_label}",
                     colored=colored,
                     dimmed=dimmed,
                 )
@@ -860,7 +1062,7 @@ def _classify_cell(
             row=r,
             col=c,
             state=CellState.UNKNOWN,
-            raw_text=f"main_{sub_ch}",
+            raw_text=f"main_{sub_label}",
             colored=colored,
             dimmed=dimmed,
         )

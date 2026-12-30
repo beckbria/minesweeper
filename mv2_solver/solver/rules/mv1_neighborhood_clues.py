@@ -139,20 +139,67 @@ class MiniCrossXPrimeConstraint(_NeighborhoodCountConstraint):
         super().__init__(groups)
 
 
+_KNIGHT_OFFSETS = (
+    (-2, -1), (-2, 1), (-1, -2), (-1, 2),
+    (1, -2), (1, 2), (2, -1), (2, 1),
+)
+_CROSS_OFFSETS = (
+    (-2, 0), (-1, 0), (1, 0), (2, 0),
+    (0, -2), (0, -1), (0, 1), (0, 2),
+)
+_MINI_CROSS_OFFSETS = ((-1, 0), (1, 0), (0, -1), (0, 1))
+_NEIGH8_OFFSETS = (
+    (-1, -1), (-1, 0), (-1, 1),
+    (0, -1), (0, 1),
+    (1, -1), (1, 0), (1, 1),
+)
+
+
+def _mv1_scope(rows: int, cols: int, idx: int, shape_rule: RuleId | None) -> list[int]:
+    if shape_rule == RuleId.K:
+        offsets = _KNIGHT_OFFSETS
+    elif shape_rule == RuleId.X:
+        offsets = _CROSS_OFFSETS
+    elif shape_rule == RuleId.X_PRIME:
+        offsets = _MINI_CROSS_OFFSETS
+    else:
+        offsets = _NEIGH8_OFFSETS
+    r, c = divmod(idx, cols)
+    return [
+        (r + dr) * cols + (c + dc)
+        for dr, dc in offsets
+        if 0 <= r + dr < rows and 0 <= c + dc < cols
+    ]
+
+
 class LiarLConstraint(RuleConstraint):
-    """MV1 `[L]` Liar: every clue is either `actual + 1` or `actual - 1` (never equal)."""
+    """MV1 `[L]` Liar: every clue is either `actual + 1` or `actual - 1` (composable with X, X', K)."""
 
     rule_id = RuleId.L
     is_clue_rule = True
 
-    def __init__(self, clues: list[tuple[int, int]]) -> None:
+    def __init__(
+        self,
+        clues: list[tuple[int, int]],
+        *,
+        rows: int = 0,
+        cols: int = 0,
+        shape_rule: RuleId | None = None,
+    ) -> None:
         self.clues = clues
+        self.shape_rule = shape_rule
+        self.scopes: list[list[int]] | None = (
+            [_mv1_scope(rows, cols, idx, shape_rule) for idx, _v in clues]
+            if shape_rule is not None
+            else None
+        )
 
     def propagate(self, state: SolverState) -> bool:
         vals = state.vals
         neigh8 = state.neigh8
-        for idx, clue_val in self.clues:
-            nbs = neigh8[idx]
+        scopes = self.scopes
+        for ci, (idx, clue_val) in enumerate(self.clues):
+            nbs = scopes[ci] if scopes is not None else neigh8[idx]
             m = 0
             u = 0
             for nb in nbs:
@@ -180,7 +227,6 @@ class LiarLConstraint(RuleConstraint):
                         if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
                             return False
             else:
-                # Both t_lo and t_hi are still feasible
                 if m == t_hi:
                     for nb in nbs:
                         if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
@@ -190,16 +236,16 @@ class LiarLConstraint(RuleConstraint):
                         if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
                             return False
                 elif u == 1:
-                    # Wait: m can be t_lo (and m+1 = t_lo+1 = clue_val) — not feasible for ok_hi!
-                    # Actually m <= t_lo <= m+1 and m <= t_hi <= m+1 is impossible since t_hi - t_lo = 2 > 1.
                     return False
         return True
 
     def check_complete(self, state: SolverState) -> bool:
         vals = state.vals
         neigh8 = state.neigh8
-        for idx, clue_val in self.clues:
-            m = sum(1 for nb in neigh8[idx] if vals[nb] == MINE)
+        scopes = self.scopes
+        for ci, (idx, clue_val) in enumerate(self.clues):
+            nbs = scopes[ci] if scopes is not None else neigh8[idx]
+            m = sum(1 for nb in nbs if vals[nb] == MINE)
             if abs(m - clue_val) != 1:
                 return False
         return True
@@ -207,18 +253,45 @@ class LiarLConstraint(RuleConstraint):
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         vals = state.vals
         neigh8 = state.neigh8
+        scopes = self.scopes
         best_len = 100
         best_unks: list[int] = []
-        for idx, _val in self.clues:
-            unks = [nb for nb in neigh8[idx] if vals[nb] == UNKNOWN]
+        for ci, (idx, _val) in enumerate(self.clues):
+            nbs = scopes[ci] if scopes is not None else neigh8[idx]
+            unks = [nb for nb in nbs if vals[nb] == UNKNOWN]
             if unks and len(unks) < best_len:
                 best_len = len(unks)
                 best_unks = unks
         return best_unks
 
 
+def _multiple_target_bounds(
+    cm: int, cu: int, um: int, uu: int, target: int
+) -> tuple[int, int, int, int] | None:
+    if target < 0:
+        return None
+    c_min_w, c_max_w = cm, cm + cu
+    u_min_w, u_max_w = um, um + uu
+    c_lo = max(c_min_w, (target - u_max_w + 1) // 2)
+    c_hi = min(c_max_w, (target - u_min_w) // 2)
+    if c_lo > c_hi:
+        return None
+    u_lo = max(u_min_w, target - 2 * c_hi)
+    u_hi = min(u_max_w, target - 2 * c_lo)
+    if u_lo > u_hi:
+        return None
+    if uu == 1:
+        if (u_lo % 2) != (target % 2):
+            u_lo += 1
+        if (u_hi % 2) != (target % 2):
+            u_hi -= 1
+        if u_lo > u_hi:
+            return None
+    return c_lo, c_hi, u_lo, u_hi
+
+
 class MultipleMConstraint(RuleConstraint):
-    """MV1 `[M]` Multiple: each mine in a colored cell counts as 2 in `neigh8`."""
+    """MV1 `[M]` Multiple: colored mines count as 2 (composable with X, X', K, and L)."""
 
     rule_id = RuleId.M
     is_clue_rule = True
@@ -229,27 +302,26 @@ class MultipleMConstraint(RuleConstraint):
         cols: int,
         colored_mask: list[bool],
         clues: list[tuple[int, int]],
+        *,
+        shape_rule: RuleId | None = None,
+        liar: bool = False,
     ) -> None:
+        self.shape_rule = shape_rule
+        self.liar = liar
         self.entries: list[tuple[list[int], list[int], int]] = []
         for idx, target in clues:
-            r, c = divmod(idx, cols)
             c_nbs: list[int] = []
             u_nbs: list[int] = []
-            for dr in (-1, 0, 1):
-                for dc in (-1, 0, 1):
-                    if dr == 0 and dc == 0:
-                        continue
-                    nr, nc = r + dr, c + dc
-                    if 0 <= nr < rows and 0 <= nc < cols:
-                        nidx = nr * cols + nc
-                        if colored_mask[nidx]:
-                            c_nbs.append(nidx)
-                        else:
-                            u_nbs.append(nidx)
+            for nidx in _mv1_scope(rows, cols, idx, shape_rule):
+                if colored_mask[nidx]:
+                    c_nbs.append(nidx)
+                else:
+                    u_nbs.append(nidx)
             self.entries.append((c_nbs, u_nbs, target))
 
     def propagate(self, state: SolverState) -> bool:
         vals = state.vals
+        liar = self.liar
         for c_nbs, u_nbs, target in self.entries:
             cm = cu = um = uu = 0
             for nb in c_nbs:
@@ -265,31 +337,24 @@ class MultipleMConstraint(RuleConstraint):
                 elif v == UNKNOWN:
                     uu += 1
 
-            # Weighted sum: 2*C + U == target
-            c_min_w, c_max_w = cm, cm + cu
-            u_min_w, u_max_w = um, um + uu
-
-            # Feasible values of C (integer) with target - 2*C in [u_min_w, u_max_w]
-            # and same parity as target? Actually U = target - 2*C always has target's parity!
-            c_lo = max(c_min_w, (target - u_max_w + 1) // 2)
-            c_hi = min(c_max_w, (target - u_min_w) // 2)
-            if c_lo > c_hi:
+            targets = (target - 1, target + 1) if liar else (target,)
+            c_lo, c_hi = 100, -1
+            u_lo, u_hi = 100, -1
+            any_ok = False
+            for t in targets:
+                res = _multiple_target_bounds(cm, cu, um, uu, t)
+                if res is not None:
+                    any_ok = True
+                    if res[0] < c_lo:
+                        c_lo = res[0]
+                    if res[1] > c_hi:
+                        c_hi = res[1]
+                    if res[2] < u_lo:
+                        u_lo = res[2]
+                    if res[3] > u_hi:
+                        u_hi = res[3]
+            if not any_ok:
                 return False
-
-            # Tight bounds on U from C in [c_lo, c_hi]
-            u_lo = max(u_min_w, target - 2 * c_hi)
-            u_hi = min(u_max_w, target - 2 * c_lo)
-            if u_lo > u_hi:
-                return False
-
-            # Parity forcing for a single remaining uncolored unknown
-            if uu == 1:
-                if (u_lo % 2) != (target % 2):
-                    u_lo += 1
-                if (u_hi % 2) != (target % 2):
-                    u_hi -= 1
-                if u_lo > u_hi:
-                    return False
 
             if cu > 0:
                 if cm == c_hi:
@@ -313,10 +378,15 @@ class MultipleMConstraint(RuleConstraint):
 
     def check_complete(self, state: SolverState) -> bool:
         vals = state.vals
+        liar = self.liar
         for c_nbs, u_nbs, target in self.entries:
             cm = sum(1 for nb in c_nbs if vals[nb] == MINE)
             um = sum(1 for nb in u_nbs if vals[nb] == MINE)
-            if 2 * cm + um != target:
+            actual = 2 * cm + um
+            if liar:
+                if abs(actual - target) != 1:
+                    return False
+            elif actual != target:
                 return False
         return True
 
@@ -334,8 +404,39 @@ class MultipleMConstraint(RuleConstraint):
         return best_unks
 
 
+def _negation_target_bounds(
+    cm: int, cu: int, um: int, uu: int, d: int
+) -> tuple[int, int, int, int] | None:
+    if d < 0:
+        return None
+    c_lo0, c_hi0 = cm, cm + cu
+    u_lo0, u_hi0 = um, um + uu
+
+    # Branch 1: C - U == d
+    c1_lo = max(c_lo0, u_lo0 + d)
+    c1_hi = min(c_hi0, u_hi0 + d)
+    b1 = c1_lo <= c1_hi
+    u1_lo = c1_lo - d
+    u1_hi = c1_hi - d
+
+    # Branch 2: U - C == d
+    u2_lo = max(u_lo0, c_lo0 + d)
+    u2_hi = min(u_hi0, c_hi0 + d)
+    b2 = u2_lo <= u2_hi
+    c2_lo = u2_lo - d
+    c2_hi = u2_hi - d
+
+    if not b1 and not b2:
+        return None
+    if b1 and b2:
+        return min(c1_lo, c2_lo), max(c1_hi, c2_hi), min(u1_lo, u2_lo), max(u1_hi, u2_hi)
+    if b1:
+        return c1_lo, c1_hi, u1_lo, u1_hi
+    return c2_lo, c2_hi, u2_lo, u2_hi
+
+
 class NegationNConstraint(RuleConstraint):
-    """MV1 `[N]` Negation: clue equals `|colored_mines - uncolored_mines|` in `neigh8`."""
+    """MV1 `[N]` Negation: clue equals `|colored_mines - uncolored_mines|` (composable with X, X', K, and L)."""
 
     rule_id = RuleId.N
     is_clue_rule = True
@@ -346,27 +447,26 @@ class NegationNConstraint(RuleConstraint):
         cols: int,
         colored_mask: list[bool],
         clues: list[tuple[int, int]],
+        *,
+        shape_rule: RuleId | None = None,
+        liar: bool = False,
     ) -> None:
+        self.shape_rule = shape_rule
+        self.liar = liar
         self.entries: list[tuple[list[int], list[int], int]] = []
         for idx, target in clues:
-            r, c = divmod(idx, cols)
             c_nbs: list[int] = []
             u_nbs: list[int] = []
-            for dr in (-1, 0, 1):
-                for dc in (-1, 0, 1):
-                    if dr == 0 and dc == 0:
-                        continue
-                    nr, nc = r + dr, c + dc
-                    if 0 <= nr < rows and 0 <= nc < cols:
-                        nidx = nr * cols + nc
-                        if colored_mask[nidx]:
-                            c_nbs.append(nidx)
-                        else:
-                            u_nbs.append(nidx)
+            for nidx in _mv1_scope(rows, cols, idx, shape_rule):
+                if colored_mask[nidx]:
+                    c_nbs.append(nidx)
+                else:
+                    u_nbs.append(nidx)
             self.entries.append((c_nbs, u_nbs, target))
 
     def propagate(self, state: SolverState) -> bool:
         vals = state.vals
+        liar = self.liar
         for c_nbs, u_nbs, d in self.entries:
             cm = cu = um = uu = 0
             for nb in c_nbs:
@@ -382,50 +482,35 @@ class NegationNConstraint(RuleConstraint):
                 elif v == UNKNOWN:
                     uu += 1
 
-            c_lo0, c_hi0 = cm, cm + cu
-            u_lo0, u_hi0 = um, um + uu
-
-            # Branch 1: C - U == d
-            c1_lo = max(c_lo0, u_lo0 + d)
-            c1_hi = min(c_hi0, u_hi0 + d)
-            b1 = c1_lo <= c1_hi
-            u1_lo = c1_lo - d
-            u1_hi = c1_hi - d
-
-            # Branch 2: U - C == d
-            u2_lo = max(u_lo0, c_lo0 + d)
-            u2_hi = min(u_hi0, c_hi0 + d)
-            b2 = u2_lo <= u2_hi
-            c2_lo = u2_lo - d
-            c2_hi = u2_hi - d
-
-            if not b1 and not b2:
+            targets = (d - 1, d + 1) if liar else (d,)
+            c_lo, c_hi = 100, -1
+            u_lo, u_hi = 100, -1
+            any_ok = False
+            for t in targets:
+                res = _negation_target_bounds(cm, cu, um, uu, t)
+                if res is not None:
+                    any_ok = True
+                    if res[0] < c_lo:
+                        c_lo = res[0]
+                    if res[1] > c_hi:
+                        c_hi = res[1]
+                    if res[2] < u_lo:
+                        u_lo = res[2]
+                    if res[3] > u_hi:
+                        u_hi = res[3]
+            if not any_ok:
                 return False
 
-            if b1 and b2:
-                c_lo, c_hi = min(c1_lo, c2_lo), max(c1_hi, c2_hi)
-                u_lo, u_hi = min(u1_lo, u2_lo), max(u1_hi, u2_hi)
-            elif b1:
-                c_lo, c_hi = c1_lo, c1_hi
-                u_lo, u_hi = u1_lo, u1_hi
-            else:
-                c_lo, c_hi = c2_lo, c2_hi
-                u_lo, u_hi = u2_lo, u2_hi
-
-            # Exact parity forcing when exactly 1 total unknown remains
+            # Exact parity forcing when exactly 1 total unknown remains (same parity across d-1 and d+1!)
             if cu + uu == 1:
-                if (cm + um + 1 - d) % 2 == 0:
-                    need = MINE
-                else:
-                    need = SAFE
+                parity_target = (d + 1) if liar else d
+                need = MINE if (cm + um + 1 - parity_target) % 2 == 0 else SAFE
                 for nb in c_nbs:
-                    if vals[nb] == UNKNOWN:
-                        if not state.assign(nb, need):
-                            return False
+                    if vals[nb] == UNKNOWN and not state.assign(nb, need):
+                        return False
                 for nb in u_nbs:
-                    if vals[nb] == UNKNOWN:
-                        if not state.assign(nb, need):
-                            return False
+                    if vals[nb] == UNKNOWN and not state.assign(nb, need):
+                        return False
                 continue
 
             if cu > 0:
@@ -450,10 +535,15 @@ class NegationNConstraint(RuleConstraint):
 
     def check_complete(self, state: SolverState) -> bool:
         vals = state.vals
+        liar = self.liar
         for c_nbs, u_nbs, d in self.entries:
             cm = sum(1 for nb in c_nbs if vals[nb] == MINE)
             um = sum(1 for nb in u_nbs if vals[nb] == MINE)
-            if abs(cm - um) != d:
+            actual = abs(cm - um)
+            if liar:
+                if abs(actual - d) != 1:
+                    return False
+            elif actual != d:
                 return False
         return True
 

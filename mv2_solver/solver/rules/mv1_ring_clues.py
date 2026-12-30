@@ -176,10 +176,15 @@ class PartitionPConstraint(_RingMaskClueConstraint):
 
     rule_id = RuleId.P
 
-    def __init__(self, rows: int, cols: int, clues: list[tuple[int, int]]) -> None:
-        entries = _build_ring_entries(
-            rows, cols, clues, lambda m, t: RING_PARTITION[m] == t
+    def __init__(
+        self, rows: int, cols: int, clues: list[tuple[int, int]], *, liar: bool = False
+    ) -> None:
+        match_fn = (
+            (lambda m, t: abs(RING_PARTITION[m] - t) == 1)
+            if liar
+            else (lambda m, t: RING_PARTITION[m] == t)
         )
+        entries = _build_ring_entries(rows, cols, clues, match_fn)
         super().__init__(entries)
 
 
@@ -205,8 +210,13 @@ class LongestWallWPrimeConstraint(_RingMaskClueConstraint):
 
     rule_id = RuleId.W_PRIME
 
-    def __init__(self, rows: int, cols: int, clues: list[tuple[int, int]]) -> None:
-        entries = _build_ring_entries(
-            rows, cols, clues, lambda m, t: RING_LONGEST[m] == t
+    def __init__(
+        self, rows: int, cols: int, clues: list[tuple[int, int]], *, liar: bool = False
+    ) -> None:
+        match_fn = (
+            (lambda m, t: abs(RING_LONGEST[m] - t) == 1)
+            if liar
+            else (lambda m, t: RING_LONGEST[m] == t)
         )
+        entries = _build_ring_entries(rows, cols, clues, match_fn)
         super().__init__(entries)

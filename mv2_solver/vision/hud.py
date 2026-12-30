@@ -56,7 +56,7 @@ def _normalize_rule_token(tok: str) -> str:
     t = tok.strip()
     if t.lower() == "@c":
         return "@c"
-    if t in ("#",):
+    if t in ("#",) or (len(t) == 2 and t[0] == "#" and t[1] in ("'", "`", "’", ".", ",", "l", "1", "I", "f", "!")):
         return "#"
     t_up = t.upper()
     if t_up in VALID_RULE_CODES:

@@ -612,6 +612,144 @@ class TestMV1MultiRulePlaythrough(unittest.TestCase):
         for mv in moves_dh:
             self.assertEqual(mv.action == Action.FLAG, (mv.row, mv.col) in mines_dh)
 
+    def test_hash_prime_multi_rule_cells_and_regression(self) -> None:
+        """Verify `[#']` per-cell multi-rule constraints (`MX`, `MK`, `NX`, `LX`, `LM`, `LN`, `LP`, `LW'`, `LE`)."""
+        # 1. Exact `[#'][@c]6x6-14-8246` initial board regression:
+        #    (0,2)=0_N, (0,4)=1_W, (1,1)=4_MX, checkerboard with (0,0) uncolored
+        cells: list[list[Cell]] = []
+        for r in range(6):
+            row = [Cell(r, c, CellState.UNREVEALED, colored=((r + c) % 2 == 1)) for c in range(6)]
+            cells.append(row)
+        cells[0][2] = Cell(0, 2, CellState.CLUE, clue_value=0, cell_rule=RuleId.N, cell_rules=(RuleId.N,), raw_text="0_N", colored=False)
+        cells[0][4] = Cell(0, 4, CellState.CLUE, wall_lengths=(1,), cell_rule=RuleId.W, cell_rules=(RuleId.W,), raw_text="1_W", colored=False)
+        cells[1][1] = Cell(1, 1, CellState.CLUE, clue_value=4, cell_rule=None, cell_rules=(RuleId.M, RuleId.X), raw_text="4_MX", colored=False)
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.HASH],
+                has_coloring=True,
+                total_mines=14,
+                remaining_mines=14,
+                remaining_cells=33,
+            ),
+            board=Board(6, 6, cells, is_checkerboard=True),
+        )
+        self.assertIn("4_MX", gs.board.to_ascii())
+        solver = SolverEngine()
+        moves = solver.find_forced_moves(gs, find_all=True)
+        self.assertEqual(len(moves), 1)
+        self.assertEqual((moves[0].row, moves[0].col, moves[0].action), (0, 3, Action.REVEAL))
+        # Verify by refutation
+        sstate, cons = solver._init_state(gs)
+        w, to = solver.solve_feasibility(sstate, cons, assumptions=[(0 * 6 + 3, MINE)])
+        self.assertFalse(to)
+        self.assertIsNone(w)
+
+        # 2. Soundness check across all `[#']` multi-rule cell combinations on a known 5x5 mine layout
+        mines = {(0, 0), (0, 1), (1, 3), (2, 1), (2, 4), (3, 0), (3, 3), (4, 2)}
+        rows, cols = 5, 5
+        cmask = [(r + c) % 2 == 1 for r in range(rows) for c in range(cols)]
+        from mv2_solver.solver.rules import build_constraints
+        from mv2_solver.solver.rules.mv1_neighborhood_clues import (
+            LiarLConstraint,
+            MultipleMConstraint,
+            NegationNConstraint,
+            _mv1_scope,
+        )
+        from mv2_solver.solver.rules.mv1_ring_clues import (
+            LongestWallWPrimeConstraint,
+            PartitionPConstraint,
+            RING_LONGEST,
+            RING_PARTITION,
+            _RING_OFFSETS,
+        )
+        from mv2_solver.solver.rules.mv1_eyesight import EyesightEConstraint, _build_rays, _ray_sight
+
+        full = SolverState(rows, cols, total_mines=len(mines))
+        for r in range(rows):
+            for c in range(cols):
+                full.assign(r * cols + c, MINE if (r, c) in mines else SAFE)
+
+        # Build a `[#']` board where different revealed cells use different multi-rule combos
+        multi_specs = [
+            ((0, 2), (RuleId.M, RuleId.X)),
+            ((0, 3), (RuleId.M, RuleId.K)),
+            ((0, 4), (RuleId.M, RuleId.X_PRIME)),
+            ((1, 0), (RuleId.N, RuleId.X)),
+            ((1, 1), (RuleId.N, RuleId.K)),
+            ((1, 2), (RuleId.N, RuleId.X_PRIME)),
+            ((1, 4), (RuleId.L, RuleId.X)),
+            ((2, 0), (RuleId.L, RuleId.K)),
+            ((2, 2), (RuleId.L, RuleId.M)),
+            ((2, 3), (RuleId.L, RuleId.N)),
+            ((3, 1), (RuleId.L, RuleId.M, RuleId.X)),
+            ((3, 2), (RuleId.L, RuleId.P)),
+            ((3, 4), (RuleId.L, RuleId.W_PRIME)),
+            ((4, 0), (RuleId.L, RuleId.E)),
+        ]
+        mcells = [
+            [Cell(r, c, CellState.UNREVEALED, colored=((r + c) % 2 == 1)) for c in range(cols)]
+            for r in range(rows)
+        ]
+        for (r, c), rtuple in multi_specs:
+            idx = r * cols + c
+            rset = set(rtuple)
+            has_l = RuleId.L in rset
+            rem = rset - {RuleId.L}
+            if rem == {RuleId.P}:
+                mask = sum(
+                    1 << bit
+                    for bit, (dr, dc) in enumerate(_RING_OFFSETS)
+                    if (r + dr, c + dc) in mines
+                )
+                val = RING_PARTITION[mask]
+            elif rem == {RuleId.W_PRIME}:
+                mask = sum(
+                    1 << bit
+                    for bit, (dr, dc) in enumerate(_RING_OFFSETS)
+                    if (r + dr, c + dc) in mines
+                )
+                val = RING_LONGEST[mask]
+            elif rem == {RuleId.E}:
+                rays = _build_rays(rows, cols, idx)
+                val = 1 + sum(_ray_sight(full.vals, ray) for ray in rays)
+            else:
+                shape = next((x for x in (RuleId.X, RuleId.X_PRIME, RuleId.K) if x in rem), None)
+                scope = _mv1_scope(rows, cols, idx, shape)
+                cm = sum(1 for nb in scope if full.vals[nb] == MINE and cmask[nb])
+                um = sum(1 for nb in scope if full.vals[nb] == MINE and not cmask[nb])
+                if RuleId.M in rem:
+                    val = 2 * cm + um
+                elif RuleId.N in rem:
+                    val = abs(cm - um)
+                else:
+                    val = cm + um
+            if has_l:
+                val = val + 1
+            mcells[r][c] = Cell(
+                r,
+                c,
+                CellState.CLUE,
+                clue_value=val,
+                cell_rules=rtuple,
+                raw_text=f"{val}_{''.join(x.value for x in rtuple)}",
+                colored=((r + c) % 2 == 1),
+            )
+
+        gs_multi = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.HASH], has_coloring=True, total_mines=len(mines)),
+            board=Board(rows, cols, mcells, is_checkerboard=True),
+        )
+        mcons = build_constraints(gs_multi)
+        for co in mcons:
+            self.assertTrue(co.check_complete(full))
+        # Every forced move deduced from gs_multi must match ground truth `mines`
+        for mv in solver.find_forced_moves(gs_multi, find_all=True):
+            self.assertEqual(mv.action == Action.FLAG, (mv.row, mv.col) in mines)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -190,13 +190,13 @@ def _build_eprime_clues(
 
 
 def _build_hash_constraints(game_state: GameState) -> list[RuleConstraint]:
-    """Build per-cell clue constraints for MV1 `[#]` Hashtag boards."""
+    """Build per-cell clue constraints for MV1 `[#]` / `[#']` Hashtag boards."""
     board = game_state.board
     if board is None:
         return []
     rows, cols = board.rows, board.cols
     cmask = _colored_mask(game_state)
-    by_rule: dict[RuleId, list[tuple[int, int]]] = defaultdict(list)
+    by_rset: dict[frozenset[RuleId], list[tuple[int, int]]] = defaultdict(list)
     wall_by_rule: list[tuple[int, tuple[int, ...]]] = []
     ep_by_rule: list[tuple[int, int, str | None]] = []
 
@@ -205,19 +205,23 @@ def _build_hash_constraints(game_state: GameState) -> list[RuleConstraint]:
             cell = board.cell(r, c)
             if cell.state != CellState.CLUE:
                 continue
-            if cell.cell_rule is None:
+            eff = cell.effective_cell_rules
+            if not eff:
                 raise UnsatisfiableBoardError(
                     f"Hashtag [#] clue at ({r}, {c}) missing cell_rule (raw_text={cell.raw_text!r})"
                 )
             idx = r * cols + c
-            cr = cell.cell_rule
-            if cr == RuleId.W:
+            rset = frozenset(eff)
+            # Drop redundant Vanilla [V] if paired with another rule
+            if len(rset) > 1 and RuleId.V in rset:
+                rset = rset - {RuleId.V}
+            if rset == frozenset({RuleId.W}):
                 if cell.wall_lengths is None:
                     raise UnsatisfiableBoardError(
                         f"Hashtag Wall clue at ({r}, {c}) missing wall_lengths"
                     )
                 wall_by_rule.append((idx, cell.wall_lengths))
-            elif cr == RuleId.E_PRIME:
+            elif rset == frozenset({RuleId.E_PRIME}):
                 if cell.clue_value is None:
                     raise UnsatisfiableBoardError(
                         f"Hashtag Eyesight' clue at ({r}, {c}) missing clue_value"
@@ -226,17 +230,17 @@ def _build_hash_constraints(game_state: GameState) -> list[RuleConstraint]:
             else:
                 if cell.clue_value is None:
                     raise UnsatisfiableBoardError(
-                        f"Hashtag [{cr.value}] clue at ({r}, {c}) missing clue_value"
+                        f"Hashtag [{''.join(x.value for x in eff)}] clue at ({r}, {c}) missing clue_value"
                     )
-                by_rule[cr].append((idx, cell.clue_value))
+                by_rset[rset].append((idx, cell.clue_value))
 
     out: list[RuleConstraint] = []
-    # Order tighter constraints first for stronger branching heuristics
+    # Order tighter single-rule constraints first for stronger branching heuristics
     if wall_by_rule:
         out.append(WallWConstraint(rows, cols, wall_by_rule))
     if ep_by_rule:
         out.append(EyesightPrimeEConstraint(rows, cols, ep_by_rule))
-    order = (
+    single_order = (
         RuleId.E,
         RuleId.M,
         RuleId.V,
@@ -248,8 +252,8 @@ def _build_hash_constraints(game_state: GameState) -> list[RuleConstraint]:
         RuleId.N,
         RuleId.L,
     )
-    for rid in order:
-        clues = by_rule.pop(rid, None)
+    for rid in single_order:
+        clues = by_rset.pop(frozenset({rid}), None)
         if not clues:
             continue
         if rid == RuleId.E:
@@ -272,8 +276,54 @@ def _build_hash_constraints(game_state: GameState) -> list[RuleConstraint]:
             out.append(NegationNConstraint(rows, cols, cmask, clues))
         elif rid == RuleId.L:
             out.append(LiarLConstraint(clues))
-    if by_rule:
-        bad = ", ".join(f"[{r.value}]" for r in by_rule)
+
+    # Multi-rule per-cell combinations from MV1 `[#']` (e.g. MX, MK, NX, LX, LM, LN, LP, LW', LE, LMX)
+    shape_rules_set = frozenset({RuleId.X, RuleId.X_PRIME, RuleId.K})
+    for rset, clues in list(by_rset.items()):
+        has_l = RuleId.L in rset
+        rem = rset - {RuleId.L}
+        if rem == frozenset({RuleId.P}) and has_l:
+            out.append(PartitionPConstraint(rows, cols, clues, liar=True))
+            del by_rset[rset]
+            continue
+        if rem == frozenset({RuleId.W_PRIME}) and has_l:
+            out.append(LongestWallWPrimeConstraint(rows, cols, clues, liar=True))
+            del by_rset[rset]
+            continue
+        if rem == frozenset({RuleId.E}) and has_l:
+            out.append(EyesightEConstraint(rows, cols, clues, liar=True))
+            del by_rset[rset]
+            continue
+
+        shapes = rem & shape_rules_set
+        non_shapes = rem - shape_rules_set
+        if len(shapes) > 1:
+            continue
+        shape_rule = next(iter(shapes)) if shapes else None
+        if non_shapes == frozenset({RuleId.M}):
+            out.append(
+                MultipleMConstraint(
+                    rows, cols, cmask, clues, shape_rule=shape_rule, liar=has_l
+                )
+            )
+            del by_rset[rset]
+        elif non_shapes == frozenset({RuleId.N}):
+            out.append(
+                NegationNConstraint(
+                    rows, cols, cmask, clues, shape_rule=shape_rule, liar=has_l
+                )
+            )
+            del by_rset[rset]
+        elif not non_shapes and shape_rule is not None and has_l:
+            out.append(
+                LiarLConstraint(clues, rows=rows, cols=cols, shape_rule=shape_rule)
+            )
+            del by_rset[rset]
+
+    if by_rset:
+        bad = ", ".join(
+            f"[{''.join(sorted(r.value for r in rset))}]" for rset in by_rset
+        )
         raise UnsupportedRuleError(f"Unsupported per-cell Hashtag [#] rule(s): {bad}")
     return out
 

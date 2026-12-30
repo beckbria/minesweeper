@@ -157,6 +157,15 @@ class Cell:
     wall_lengths: tuple[int, ...] | None = None
     clue_dir: str | None = None
     cell_rule: RuleId | None = None
+    cell_rules: tuple[RuleId, ...] = ()
+
+    @property
+    def effective_cell_rules(self) -> tuple[RuleId, ...]:
+        if self.cell_rules:
+            return self.cell_rules
+        if self.cell_rule is not None:
+            return (self.cell_rule,)
+        return ()
 
 
 @dataclass
@@ -223,7 +232,12 @@ class Board:
                         base = cell.raw_text
                     else:
                         base = "C"
-                    sym = f"{base}_{cell.cell_rule.value}" if cell.cell_rule is not None else base
+                    eff_rules = cell.effective_cell_rules
+                    if eff_rules:
+                        suffix = "".join(r.value for r in eff_rules)
+                        sym = f"{base}_{suffix}"
+                    else:
+                        sym = base
                 else:
                     sym = "*"
                 if len(sym) > max_len:

@@ -144,7 +144,11 @@ def _cell_symbol(cell: Cell) -> str:
             )
         else:
             base = cell.raw_text or "C"
-        return f"{base}_{cell.cell_rule.value}" if cell.cell_rule is not None else base
+        eff_rules = cell.effective_cell_rules
+        if eff_rules:
+            suffix = "".join(r.value for r in eff_rules)
+            return f"{base}_{suffix}"
+        return base
     return f"UNKNOWN({cell.raw_text!r})"
 
 
@@ -167,6 +171,7 @@ def _diff_boards(prev: Board, curr: Board) -> list[str]:
                 or old.wall_lengths != new.wall_lengths
                 or old.clue_dir != new.clue_dir
                 or old.cell_rule != new.cell_rule
+                or old.cell_rules != new.cell_rules
                 or old.raw_text != new.raw_text
             ):
                 new_sym = _cell_symbol(new)

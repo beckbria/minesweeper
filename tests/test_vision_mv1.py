@@ -147,6 +147,99 @@ class TestVisionMV1(unittest.TestCase):
                         self.assertEqual(st.board.count_state(CellState.UNKNOWN), 0)
                     self.assertEqual(st.board.count_state(CellState.FLAG), mines)
 
+    def test_hash_prime_multi_rule_and_prime_subscripts(self) -> None:
+        """Verify `[#']` parser recognizes single, prime (`X'`, `W'`, `E'`), `K`, and multi-rule (`MX`, `LX'`, `MK`) cell subscripts."""
+        from PIL import ImageDraw
+        from mv2_solver.models import GridGeometry
+        from mv2_solver.vision.cell_classifier import classify_board
+        from mv2_solver.vision.glyphs import get_glyph_bank
+        from mv2_solver.vision.hud import _normalize_rule_token
+
+        self.assertEqual(_normalize_rule_token("#'"), "#")
+        self.assertEqual(_normalize_rule_token("#."), "#")
+
+        bank = get_glyph_bank()
+        sub_map = {t.char: t for t in bank.hash_subscripts}
+        dig_map = {t.char: t for t in bank.board}
+
+        def render_tmpl(tmpl, w: int, h: int) -> Image.Image:
+            raw = bytes(min(255, max(0, int(round(v * 255)))) for v in tmpl.norm_vec)
+            return Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+
+        def paste_gray(dst: Image.Image, src: Image.Image, gx: int, gy: int) -> None:
+            for py in range(src.size[1]):
+                for px in range(src.size[0]):
+                    v = src.getpixel((px, py))
+                    if v > 35:
+                        dst.putpixel((gx + px, gy + py), (v, v, v))
+
+        cell_sz = 100
+        rows, cols = 2, 4
+        im = Image.new("RGB", (cols * cell_sz + 40, rows * cell_sz + 40), (0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        ox, oy = 20, 20
+        xs = [ox + c * cell_sz for c in range(cols + 1)]
+        ys = [oy + r * cell_sz for r in range(rows + 1)]
+        for r in range(rows):
+            for c in range(cols):
+                if (r + c) % 2 == 1:
+                    draw.rectangle([xs[c], ys[r], xs[c + 1], ys[r + 1]], fill=(76, 76, 76))
+        for x in xs:
+            draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+        for y in ys:
+            draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+        def draw_hash_cell(r: int, c: int, digit: str, sub_tokens: list[str]) -> None:
+            x0, y0 = xs[c], ys[r]
+            # Main digit in upper-center (y0+20..y0+72)
+            dg = render_tmpl(dig_map[digit], 34, 48)
+            paste_gray(im, dg, x0 + 30, y0 + 22)
+            # Subscript tokens right-aligned at bottom (y0+75..y0+94)
+            sub_h = 19
+            # Compute right-to-left positions
+            widths = [
+                7 if tok == "'" else max(14, int(round(sub_h * sub_map[tok].aspect)))
+                for tok in sub_tokens
+            ]
+            gap = 3
+            total_w = sum(widths) + gap * (len(widths) - 1)
+            cur_x = x0 + cell_sz - 6 - total_w
+            for tok, tw in zip(sub_tokens, widths):
+                if tok == "'":
+                    draw.line(
+                        [(cur_x + tw // 2, y0 + 75), (cur_x + tw // 2, y0 + 83)],
+                        fill=(255, 255, 255),
+                        width=2,
+                    )
+                else:
+                    sg = render_tmpl(sub_map[tok], tw, sub_h)
+                    paste_gray(im, sg, cur_x, y0 + 75)
+                cur_x += tw + gap
+
+        cases = [
+            (0, 0, "4", ["M", "X"], (RuleId.M, RuleId.X), "4_MX"),
+            (0, 1, "3", ["K"], (RuleId.K,), "3_K"),
+            (0, 2, "2", ["X", "'"], (RuleId.X_PRIME,), "2_X'"),
+            (0, 3, "5", ["L", "X", "'"], (RuleId.L, RuleId.X_PRIME), "5_LX'"),
+            (1, 0, "6", ["M", "K"], (RuleId.M, RuleId.K), "6_MK"),
+            (1, 1, "2", ["N", "X"], (RuleId.N, RuleId.X), "2_NX"),
+            (1, 2, "3", ["L", "W", "'"], (RuleId.L, RuleId.W_PRIME), "3_LW'"),
+            (1, 3, "1", ["L", "M", "X"], (RuleId.L, RuleId.M, RuleId.X), "1_LMX"),
+        ]
+        for r, c, d, toks, _exp_rules, _exp_txt in cases:
+            draw_hash_cell(r, c, d, toks)
+
+        grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+        board = classify_board(im, grid, has_coloring=True, rules=[RuleId.HASH])
+        self.assertEqual(board.count_state(CellState.UNKNOWN), 0)
+        for r, c, d, _toks, exp_rules, exp_txt in cases:
+            cell = board.cell(r, c)
+            self.assertEqual(cell.clue_value, int(d), f"Cell ({r},{c}) value mismatch")
+            self.assertEqual(cell.effective_cell_rules, exp_rules, f"Cell ({r},{c}) rules mismatch")
+            self.assertEqual(cell.raw_text, exp_txt)
+
 
 if __name__ == "__main__":
     unittest.main()

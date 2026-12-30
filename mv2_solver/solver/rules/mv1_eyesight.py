@@ -65,38 +65,51 @@ def _apply_ray_bounds(state: SolverState, ray: list[int], lo: int, hi: int) -> b
 
 
 class EyesightEConstraint(RuleConstraint):
-    """MV1 `[E]` Eyesight: non-mines visible in 4 directions including self."""
+    """MV1 `[E]` Eyesight: non-mines visible in 4 directions including self (composable with L)."""
 
     rule_id = RuleId.E
     is_clue_rule = True
 
-    def __init__(self, rows: int, cols: int, clues: list[tuple[int, int]]) -> None:
+    def __init__(
+        self, rows: int, cols: int, clues: list[tuple[int, int]], *, liar: bool = False
+    ) -> None:
+        self.liar = liar
         self.entries: list[tuple[tuple[list[int], list[int], list[int], list[int]], int]] = [
             (_build_rays(rows, cols, idx), target - 1) for idx, target in clues
         ]
 
     def propagate(self, state: SolverState) -> bool:
         vals = state.vals
+        liar = self.liar
         for rays, target in self.entries:
-            if target < 0:
-                return False
             bounds = [_ray_bounds(vals, ray) for ray in rays]
             sum_min = sum(b[0] for b in bounds)
             sum_max = sum(b[1] for b in bounds)
-            if sum_min > target or sum_max < target:
+            cands = (
+                [t for t in (target - 1, target + 1) if t >= 0 and sum_min <= t <= sum_max]
+                if liar
+                else ([target] if target >= 0 and sum_min <= target <= sum_max else [])
+            )
+            if not cands:
                 return False
+            t_lo, t_hi = cands[0], cands[-1]
             for d in range(4):
                 mn_d, mx_d = bounds[d]
-                lo_d = max(mn_d, target - (sum_max - mx_d))
-                hi_d = min(mx_d, target - (sum_min - mn_d))
+                lo_d = max(mn_d, t_lo - (sum_max - mx_d))
+                hi_d = min(mx_d, t_hi - (sum_min - mn_d))
                 if not _apply_ray_bounds(state, rays[d], lo_d, hi_d):
                     return False
         return True
 
     def check_complete(self, state: SolverState) -> bool:
         vals = state.vals
+        liar = self.liar
         for rays, target in self.entries:
-            if sum(_ray_sight(vals, ray) for ray in rays) != target:
+            actual = sum(_ray_sight(vals, ray) for ray in rays)
+            if liar:
+                if abs(actual - target) != 1:
+                    return False
+            elif actual != target:
                 return False
         return True
 

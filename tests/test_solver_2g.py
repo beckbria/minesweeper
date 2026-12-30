@@ -151,8 +151,8 @@ class TestSolver2G(unittest.TestCase):
         self.assertTrue(_check_2g_layout(5, 5, valid_right))
 
     def test_unsupported_rule_raises(self) -> None:
-        # All 16 individual rules are implemented; combining two alternate clue rules must raise.
-        gs = _make_game_state([RuleId.R2D, RuleId.R2M], 5, 5, 10, set(), set(), set())
+        # Incompatible clue combinations (e.g. [2A][2P]) must raise UnsupportedRuleError.
+        gs = _make_game_state([RuleId.R2A, RuleId.R2P], 5, 5, 10, set(), set(), set())
         with self.assertRaises(UnsupportedRuleError):
             SolverEngine().find_forced_moves(gs)
 

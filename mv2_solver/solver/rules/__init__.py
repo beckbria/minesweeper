@@ -11,10 +11,18 @@ from mv2_solver.solver.base import (
     UnsupportedRuleError,
     build_clue_list,
 )
-from mv2_solver.solver.rules.area_2a import Area2AConstraint
+from mv2_solver.solver.rules.area_2a import (
+    Area2AConstraint,
+    EncryptedArea2E2AConstraint,
+    LiarArea2L2AConstraint,
+)
 from mv2_solver.solver.rules.bridge_2b import Bridge2BConstraint
 from mv2_solver.solver.rules.connected_2c import Connected2CConstraint
-from mv2_solver.solver.rules.cross_2x import Cross2XConstraint
+from mv2_solver.solver.rules.cross_2x import (
+    Cross2XConstraint,
+    EncryptedCross2E2XConstraint,
+    LiarCross2L2XConstraint,
+)
 from mv2_solver.solver.rules.deviation_2d import Deviation2DConstraint
 from mv2_solver.solver.rules.encrypted_2e import Encrypted2EConstraint
 from mv2_solver.solver.rules.flowers_2f import Flowers2FConstraint
@@ -270,6 +278,97 @@ def _build_hash_constraints(game_state: GameState) -> list[RuleConstraint]:
     return out
 
 
+MV2_CLUE_RULES: frozenset[RuleId] = frozenset(
+    {
+        RuleId.R2A,
+        RuleId.R2D,
+        RuleId.R2E,
+        RuleId.R2L,
+        RuleId.R2M,
+        RuleId.R2P,
+        RuleId.R2X,
+    }
+)
+
+
+def _build_mv2_combined_clue_constraint(
+    game_state: GameState,
+    active_clue_rules: list[RuleId],
+) -> RuleConstraint:
+    """Build a single unified constraint for compatible MV2 multi-clue combinations (`&` / `+&`)."""
+    clue_set = set(active_clue_rules)
+    names = ", ".join(f"[{r.value}]" for r in active_clue_rules)
+
+    # All combined clue rules must be MV2 clue rules
+    if not clue_set.issubset(MV2_CLUE_RULES):
+        raise UnsupportedRuleError(
+            f"Combining multiple clue-interpretation rules ({names}) is not supported."
+        )
+
+    has_2e = RuleId.R2E in clue_set
+    has_2l = RuleId.R2L in clue_set
+    has_2p = RuleId.R2P in clue_set
+    has_2a = RuleId.R2A in clue_set
+    has_2x = RuleId.R2X in clue_set
+    has_2d = RuleId.R2D in clue_set
+    has_2m = RuleId.R2M in clue_set
+
+    # Dual secondary-board conflict ([2E] cipher table vs [2L] liar matrix)
+    if has_2e and has_2l:
+        raise UnsupportedRuleError(
+            f"Combining multiple clue-interpretation rules ({names}) is not supported."
+        )
+    # Product [2P] radicals do not compose with other clue rules
+    if has_2p:
+        raise UnsupportedRuleError(
+            f"Combining multiple clue-interpretation rules ({names}) is not supported."
+        )
+    # Area [2A] does not compose with Cross [2X] or Deviation [2D]
+    if has_2a and (has_2x or has_2d):
+        raise UnsupportedRuleError(
+            f"Combining multiple clue-interpretation rules ({names}) is not supported."
+        )
+
+    board = game_state.board
+    rows = board.rows if board is not None else 0
+    cols = board.cols if board is not None else 0
+
+    if has_2a:
+        if has_2e:
+            return EncryptedArea2E2AConstraint(game_state, use_modulo=has_2m)
+        if has_2l:
+            return LiarArea2L2AConstraint(game_state, use_modulo=has_2m)
+        return Area2AConstraint(build_clue_list(game_state), use_modulo=has_2m)
+
+    if has_2x:
+        if has_2e:
+            return EncryptedCross2E2XConstraint(
+                game_state, use_deviation=has_2d, use_modulo=has_2m
+            )
+        if has_2l:
+            return LiarCross2L2XConstraint(
+                game_state, use_deviation=has_2d, use_modulo=has_2m
+            )
+        return Cross2XConstraint(game_state, use_deviation=has_2d, use_modulo=has_2m)
+
+    # Single-count neighborhood family: [2D], [2M], [2E], [2L] combinations
+    if has_2e:
+        return Encrypted2EConstraint(game_state, use_deviation=has_2d, use_modulo=has_2m)
+    if has_2l:
+        return Liar2LConstraint(game_state, use_deviation=has_2d, use_modulo=has_2m)
+    if has_2m:
+        return Modulo2MConstraint(
+            build_clue_list(game_state),
+            use_deviation=has_2d,
+            rows=rows,
+            cols=cols,
+        )
+
+    raise UnsupportedRuleError(
+        f"Combining multiple clue-interpretation rules ({names}) is not supported."
+    )
+
+
 def build_constraints(game_state: GameState) -> list[RuleConstraint]:
     """Build the full constraint stack for a parsed GameState.
 
@@ -285,11 +384,6 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             )
 
     active_clue_rules = [r for r in active_rules if r in ALTERNATE_CLUE_RULES]
-    if len(active_clue_rules) > 1:
-        names = ", ".join(f"[{r.value}]" for r in active_clue_rules)
-        raise UnsupportedRuleError(
-            f"Combining multiple clue-interpretation rules ({names}) is not supported."
-        )
 
     board = game_state.board
     rows = board.rows if board is not None else 0
@@ -313,9 +407,11 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             )
         )
 
-    # Clue-interpretation rule (default to Vanilla [V] if no alternate clue rule is active)
+    # Clue-interpretation rule(s) (default to Vanilla [V] if no alternate clue rule is active)
     if not active_clue_rules:
         constraints.append(VanillaClueConstraint(build_clue_list(game_state)))
+    elif len(active_clue_rules) > 1:
+        constraints.append(_build_mv2_combined_clue_constraint(game_state, active_clue_rules))
     else:
         clue_rule = active_clue_rules[0]
         if clue_rule == RuleId.HASH:

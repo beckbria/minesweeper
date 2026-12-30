@@ -36,6 +36,10 @@ class SolverEngine:
         if needs_sec:
             if sec_board is not None:
                 sec_rows, sec_cols = sec_board.rows, sec_board.cols
+            elif RuleId.R2E in rules and RuleId.R2M in rules:
+                sec_rows, sec_cols = 3, 3
+            elif RuleId.R2E in rules and RuleId.R2X in rules:
+                sec_rows, sec_cols = 5, 5
             else:
                 sec_rows, sec_cols = board.rows, board.cols
         else:

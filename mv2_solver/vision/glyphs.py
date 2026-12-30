@@ -366,7 +366,7 @@ def recognize_board_encrypted_glyph(
     """Recognize a single Rule [2E] clue glyph: uppercase letter ('A'..) or decoded digit ('0'..)."""
     bank = get_glyph_bank()
     limit_char = chr(ord("A") + max(1, min(26, max_letters)) - 1)
-    max_digit = str(min(8, max(0, max_letters - 1)))
+    max_digit = str(min(9, max(0, max_letters - 1)))
     templates = [t for t in bank.board_letters if "A" <= t.char <= limit_char] + [
         t for t in bank.board if t.char.isdigit() and "0" <= t.char <= max_digit
     ]

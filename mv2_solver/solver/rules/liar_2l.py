@@ -1,4 +1,4 @@
-"""Rule [2L] Liar: each row and column has exact 1 liar (±1 off from actual count)."""
+"""Rule [2L] Liar: each row and column has exact 1 liar (±1 off from actual count; composable with [2D], [2M])."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from mv2_solver.solver.rules.bijection import (
     choose_bijection_branch,
     propagate_bijection,
 )
+from mv2_solver.solver.rules.encrypted_2e import _clue_scope, _matching_counts
 
 
 class Liar2LConstraint(RuleConstraint):
@@ -24,7 +25,13 @@ class Liar2LConstraint(RuleConstraint):
     rule_id = RuleId.R2L
     is_clue_rule = True
 
-    def __init__(self, game_state: GameState) -> None:
+    def __init__(
+        self,
+        game_state: GameState,
+        *,
+        use_deviation: bool = False,
+        use_modulo: bool = False,
+    ) -> None:
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Liar [2L] constraint")
@@ -33,36 +40,40 @@ class Liar2LConstraint(RuleConstraint):
                 f"Liar [2L] requires a square board, got {board.rows}x{board.cols}"
             )
         self.k = board.rows
-        self.clues: list[tuple[int, int]] = []
+        self.use_deviation = use_deviation
+        self.use_modulo = use_modulo
+        self.clues: list[tuple[int, int, list[int]]] = []
         clue_rows: set[int] = set()
         clue_cols: set[int] = set()
+        max_clue = 3 if use_modulo else 8
         for r in range(self.k):
             for c in range(self.k):
                 cell = board.cell(r, c)
                 if cell.state != CellState.CLUE:
                     continue
-                if cell.clue_value is None or not (0 <= cell.clue_value <= 8):
+                if cell.clue_value is None or not (0 <= cell.clue_value <= max_clue):
                     raise UnsatisfiableBoardError(
                         f"Liar [2L] clue at ({r}, {c}) invalid value {cell.clue_value!r}"
                     )
-                self.clues.append((r * self.k + c, cell.clue_value))
+                scope = _clue_scope(self.k, self.k, r, c, use_deviation)
+                self.clues.append((r * self.k + c, cell.clue_value, scope))
                 clue_rows.add(r)
                 clue_cols.add(c)
         self.clue_rows = sorted(clue_rows)
         self.clue_cols = sorted(clue_cols)
 
     @staticmethod
-    def _unit_prop(state: SolverState, nbs: list[int], target: int, m: int, u: int) -> bool:
-        if m > target or m + u < target:
+    def _prop_bounds(state: SolverState, nbs: list[int], lo: int, hi: int, m: int, u: int) -> bool:
+        if m > hi or m + u < lo:
             return False
         if u == 0:
             return True
         vals = state.vals
-        if m == target:
+        if m == hi:
             for nb in nbs:
                 if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
                     return False
-        elif m + u == target:
+        elif m + u == lo:
             for nb in nbs:
                 if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
                     return False
@@ -95,9 +106,8 @@ class Liar2LConstraint(RuleConstraint):
             return True
 
         # 3. Clue propagation coupled with liar flag
-        neigh8 = state.neigh8
-        for idx, target in self.clues:
-            nbs = neigh8[idx]
+        use_modulo = self.use_modulo
+        for idx, target, nbs in self.clues:
             deg = len(nbs)
             m = 0
             u = 0
@@ -108,57 +118,40 @@ class Liar2LConstraint(RuleConstraint):
                 elif v == UNKNOWN:
                     u += 1
 
-            truth_ok = m <= target <= m + u
-            liar_targets = [
-                t for t in (target - 1, target + 1) if 0 <= t <= deg and m <= t <= m + u
-            ]
-            liar_ok = bool(liar_targets)
-            sv = sec[idx]
+            truth_counts = _matching_counts(m, u, target, use_modulo)
+            max_domain = 2 if use_modulo else deg
+            liar_counts_set: set[int] = set()
+            for t_cand in (target - 1, target + 1):
+                if 0 <= t_cand <= max_domain:
+                    liar_counts_set.update(_matching_counts(m, u, t_cand, use_modulo))
+            liar_counts = sorted(liar_counts_set)
 
+            sv = sec[idx]
             if sv == SAFE:  # Truth-teller
-                if not truth_ok:
+                if not truth_counts:
                     return False
-                if not self._unit_prop(state, nbs, target, m, u):
+                if not self._prop_bounds(state, nbs, truth_counts[0], truth_counts[-1], m, u):
                     return False
             elif sv == MINE:  # Liar
-                if not liar_ok:
+                if not liar_counts:
                     return False
-                if len(liar_targets) == 1:
-                    if not self._unit_prop(state, nbs, liar_targets[0], m, u):
-                        return False
-                else:
-                    # Both target-1 and target+1 are feasible
-                    if u > 0:
-                        if m == target + 1:
-                            for nb in nbs:
-                                if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
-                                    return False
-                        elif m + u == target - 1:
-                            for nb in nbs:
-                                if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
-                                    return False
+                if not self._prop_bounds(state, nbs, liar_counts[0], liar_counts[-1], m, u):
+                    return False
             else:  # UNKNOWN liar status
-                if not truth_ok and not liar_ok:
+                if not truth_counts and not liar_counts:
                     return False
-                if not truth_ok:
+                if not truth_counts:
                     if not state.assign_sec(idx, MINE):
                         return False
                     return True
-                if not liar_ok:
+                if not liar_counts:
                     if not state.assign_sec(idx, SAFE):
                         return False
                     return True
-                lo = max(0, target - 1)
-                hi = min(deg, target + 1)
-                if u > 0:
-                    if m == hi:
-                        for nb in nbs:
-                            if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
-                                return False
-                    elif m + u == lo:
-                        for nb in nbs:
-                            if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
-                                return False
+                lo = min(truth_counts[0], liar_counts[0])
+                hi = max(truth_counts[-1], liar_counts[-1])
+                if not self._prop_bounds(state, nbs, lo, hi, m, u):
+                    return False
 
         return True
 
@@ -171,9 +164,11 @@ class Liar2LConstraint(RuleConstraint):
         for i in range(state.n):
             if vals[i] == MINE and sec[i] == MINE:
                 return False
-        neigh8 = state.neigh8
-        for idx, target in self.clues:
-            actual = sum(1 for nb in neigh8[idx] if vals[nb] == MINE)
+        use_modulo = self.use_modulo
+        for idx, target, nbs in self.clues:
+            actual = sum(1 for nb in nbs if vals[nb] == MINE)
+            if use_modulo:
+                actual %= 3
             if sec[idx] == SAFE:
                 if actual != target:
                     return False
@@ -193,11 +188,10 @@ class Liar2LConstraint(RuleConstraint):
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         vals = state.vals
         sec = state.sec_vals
-        neigh8 = state.neigh8
         best_score = 1000
         best_unks: list[int] = []
-        for idx, _target in self.clues:
-            unks = [nb for nb in neigh8[idx] if vals[nb] == UNKNOWN]
+        for idx, _target, nbs in self.clues:
+            unks = [nb for nb in nbs if vals[nb] == UNKNOWN]
             if not unks:
                 continue
             status_pen = 0 if sec[idx] != UNKNOWN else 5

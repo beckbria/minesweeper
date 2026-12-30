@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from PIL import Image
 
-from mv2_solver.models import CellState, DialogKind, GameState, GameStatus
+from mv2_solver.models import CellState, DialogKind, GameState, GameStatus, RuleId
 from mv2_solver.vision.board_detector import detect_grids, normalize_canvas
 from mv2_solver.vision.cell_classifier import classify_board, classify_secondary_board
 from mv2_solver.vision.dialog import detect_dialog, find_next_button_rect
@@ -68,11 +68,14 @@ class ScreenReader:
         secondary_board = None
 
         if primary_grid is not None:
-            max_letters = (
-                secondary_grid.cols
-                if secondary_grid is not None
-                else primary_grid.rows
-            )
+            if secondary_grid is not None:
+                max_letters = secondary_grid.cols
+            elif RuleId.R2M in hud.rules:
+                max_letters = 3
+            elif RuleId.R2X in hud.rules:
+                max_letters = 5
+            else:
+                max_letters = primary_grid.rows
             primary_board = classify_board(
                 canvas,
                 primary_grid,

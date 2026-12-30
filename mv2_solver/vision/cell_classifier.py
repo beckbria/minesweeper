@@ -312,6 +312,9 @@ def _classify_cell(
     rect = grid.cell_rect(r, c)
     is_2p = RuleId.R2P in rules
     is_2l = RuleId.R2L in rules
+    is_2e = RuleId.R2E in rules
+    is_2x = RuleId.R2X in rules
+    is_2a = RuleId.R2A in rules
     is_hash = RuleId.HASH in rules
     is_tight_mv1 = any(
         rid in rules
@@ -323,7 +326,7 @@ def _classify_cell(
     elif is_2p:
         pad_x = max(2, int(rect.w * 0.04))
         pad_y = max(2, int(rect.h * 0.08))
-    elif is_2l:
+    elif is_2l or (is_2x and is_2e):
         pad_x = max(2, int(rect.w * 0.06))
         pad_y = max(2, int(rect.h * 0.06))
     else:
@@ -331,7 +334,7 @@ def _classify_cell(
         pad_y = max(2, int(rect.h * 0.11))
     # At lower resolutions (e.g. 1280x720), small fractional padding can touch the
     # anti-aliased grid border line; ensure at least 3px inset when cell is wide enough.
-    if (is_2p or is_2l) and rect.w >= 40:
+    if (is_2p or is_2l or (is_2x and is_2e)) and rect.w >= 40:
         pad_x = max(pad_x, 3)
         pad_y = max(pad_y, 3)
     crop_rgb = rgb_im.crop(
@@ -399,8 +402,7 @@ def _classify_cell(
     fg_full = Image.frombytes("L", (cw, ch), bytes(fg_bytes))
     fg_tight = fg_full.crop((min_x, min_y, max_x + 1, max_y + 1))
 
-    # Detect multi-component clues (e.g. 2X two-digit pair) with strict safety guard
-    is_2x = RuleId.R2X in rules
+    # Detect multi-component clues (e.g. 2X pair, optionally combined with 2E or 2L) with strict safety guard
     if is_2x:
         # Check '?' first (it has two vertically stacked components that segment_text_line may see as 1)
         ch_q, score_q = recognize_board_glyph(fg_tight)
@@ -413,11 +415,79 @@ def _classify_cell(
                 colored=colored,
                 dimmed=dimmed,
             )
+        if is_2e:
+            for split_th in (70, 80, 110, 135):
+                boxes = segment_text_line(fg_tight, thresh=70, do_strip=False, split_thresh=split_th)
+                if len(boxes) == 2:
+                    t1, s1 = recognize_board_encrypted_glyph(
+                        fg_tight.crop(boxes[0]), max_letters=max_letters
+                    )
+                    t2, s2 = recognize_board_encrypted_glyph(
+                        fg_tight.crop(boxes[1]), max_letters=max_letters
+                    )
+                    if t1 and t2 and s1 > 0.35 and s2 > 0.35:
+                        pair_ints = (
+                            (int(t1), int(t2)) if (t1.isdigit() and t2.isdigit()) else None
+                        )
+                        return Cell(
+                            row=r,
+                            col=c,
+                            state=CellState.CLUE,
+                            clue_pair=pair_ints,
+                            clue_pair_tokens=(t1, t2),
+                            raw_text=f"{t1}{t2}",
+                            colored=colored,
+                            dimmed=dimmed,
+                        )
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text=ch_q,
+                colored=colored,
+                dimmed=dimmed,
+            )
+        if is_2l:
+            # [2L][2X]: two digits + optional upper-right '±' (confirmed liar) or '?' (undecided)
+            for split_th in (70, 95, 120, 140):
+                boxes = segment_text_line(fg_tight, thresh=60, do_strip=False, split_thresh=split_th)
+                if len(boxes) == 3:
+                    b0, b1, b2 = boxes
+                    main_h = max(b0[3] - b0[1], b1[3] - b1[1])
+                    main_top = min(b0[1], b1[1])
+                    b2_h = b2[3] - b2[1]
+                    if b2_h <= main_h * 0.68 and b2[3] <= main_top + main_h * 0.55:
+                        d1, s1 = recognize_board_glyph(fg_tight.crop(b0), allow_question=False)
+                        d2, s2 = recognize_board_glyph(fg_tight.crop(b1), allow_question=False)
+                        if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
+                            sup = _classify_2l_superscript(fg_tight.crop(b2))
+                            if sup == "±":
+                                return Cell(
+                                    row=r,
+                                    col=c,
+                                    state=CellState.CLUE,
+                                    clue_pair=(int(d1), int(d2)),
+                                    raw_text=f"{d1}{d2}±",
+                                    colored=colored,
+                                    dimmed=dimmed,
+                                    liar_marked=True,
+                                )
+                            if sup == "?":
+                                return Cell(
+                                    row=r,
+                                    col=c,
+                                    state=CellState.CLUE,
+                                    clue_pair=(int(d1), int(d2)),
+                                    raw_text=f"{d1}{d2}?",
+                                    colored=colored,
+                                    dimmed=dimmed,
+                                    liar_marked=False,
+                                )
         for split_th in (80, 110, 135):
             boxes = segment_text_line(fg_tight, thresh=80, do_strip=False, split_thresh=split_th)
             if len(boxes) == 2:
-                d1, s1 = recognize_board_glyph(fg_tight.crop(boxes[0]))
-                d2, s2 = recognize_board_glyph(fg_tight.crop(boxes[1]))
+                d1, s1 = recognize_board_glyph(fg_tight.crop(boxes[0]), allow_question=False)
+                d2, s2 = recognize_board_glyph(fg_tight.crop(boxes[1]), allow_question=False)
                 if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
                     return Cell(
                         row=r,
@@ -427,6 +497,7 @@ def _classify_cell(
                         raw_text=f"{d1}{d2}",
                         colored=colored,
                         dimmed=dimmed,
+                        liar_marked=False,
                     )
         # Never silently fall back to single-digit CLUE on a 2X board
         return Cell(
@@ -507,8 +578,8 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
-    # Rule [2E] Encrypted: single uppercase letter clue, decoded digit, or '?'
-    if RuleId.R2E in rules:
+    # Rule [2E] Encrypted: single uppercase letter clue, decoded digit(s), or '?'
+    if is_2e:
         ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
         if ch_q == "?" and score_q > 0.35:
             return Cell(
@@ -519,6 +590,25 @@ def _classify_cell(
                 colored=colored,
                 dimmed=dimmed,
             )
+        if is_2a:
+            # Handle decoded 2-digit Area clues (>= 10) if segmented into 2 digits
+            for split_th in (80, 110, 135):
+                boxes = segment_text_line(fg_tight, thresh=80, do_strip=False, split_thresh=split_th)
+                if len(boxes) == 2:
+                    d1, s1 = recognize_board_glyph(fg_tight.crop(boxes[0]), allow_question=False)
+                    d2, s2 = recognize_board_glyph(fg_tight.crop(boxes[1]), allow_question=False)
+                    if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
+                        val = int(d1 + d2)
+                        if 10 <= val <= 64:
+                            return Cell(
+                                row=r,
+                                col=c,
+                                state=CellState.CLUE,
+                                clue_value=val,
+                                raw_text=str(val),
+                                colored=colored,
+                                dimmed=dimmed,
+                            )
         ch_e, score_e = recognize_board_encrypted_glyph(fg_tight, max_letters=max_letters)
         if ch_e and score_e > 0.35:
             if ch_e.isdigit():
@@ -549,8 +639,8 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
-    # Rule [2L] Liar: digit clue with optional upper-right `±` (confirmed liar)
-    # or `?` (undecided liar status) superscript
+    # Rule [2L] Liar: digit clue (1 or 2 digits for [2L][2A]) with optional upper-right
+    # `±` (confirmed liar) or `?` (undecided liar status) superscript
     if is_2l:
         ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
         if ch_q == "?" and score_q > 0.35:
@@ -564,6 +654,40 @@ def _classify_cell(
             )
         for split_th in (70, 95, 120):
             boxes = segment_text_line(fg_tight, thresh=60, do_strip=False, split_thresh=split_th)
+            if is_2a and len(boxes) == 3:
+                b0, b1, b2 = boxes
+                main_h = max(b0[3] - b0[1], b1[3] - b1[1])
+                main_top = min(b0[1], b1[1])
+                b2_h = b2[3] - b2[1]
+                if b2_h <= main_h * 0.68 and b2[3] <= main_top + main_h * 0.55:
+                    d1, s1 = recognize_board_glyph(fg_tight.crop(b0), allow_question=False)
+                    d2, s2 = recognize_board_glyph(fg_tight.crop(b1), allow_question=False)
+                    if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
+                        val = int(d1 + d2)
+                        if 10 <= val <= 64:
+                            sup = _classify_2l_superscript(fg_tight.crop(b2))
+                            if sup == "±":
+                                return Cell(
+                                    row=r,
+                                    col=c,
+                                    state=CellState.CLUE,
+                                    clue_value=val,
+                                    raw_text=f"{val}±",
+                                    colored=colored,
+                                    dimmed=dimmed,
+                                    liar_marked=True,
+                                )
+                            if sup == "?":
+                                return Cell(
+                                    row=r,
+                                    col=c,
+                                    state=CellState.CLUE,
+                                    clue_value=val,
+                                    raw_text=f"{val}?",
+                                    colored=colored,
+                                    dimmed=dimmed,
+                                    liar_marked=False,
+                                )
             if len(boxes) == 2:
                 b0, b1 = boxes[0], boxes[1]
                 b0_h = b0[3] - b0[1]
@@ -590,6 +714,22 @@ def _classify_cell(
                                 state=CellState.CLUE,
                                 clue_value=int(d_ch),
                                 raw_text=f"{d_ch}?",
+                                colored=colored,
+                                dimmed=dimmed,
+                                liar_marked=False,
+                            )
+                elif is_2a:
+                    d1, s1 = recognize_board_glyph(fg_tight.crop(b0), allow_question=False)
+                    d2, s2 = recognize_board_glyph(fg_tight.crop(b1), allow_question=False)
+                    if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
+                        val = int(d1 + d2)
+                        if 10 <= val <= 64:
+                            return Cell(
+                                row=r,
+                                col=c,
+                                state=CellState.CLUE,
+                                clue_value=val,
+                                raw_text=str(val),
                                 colored=colored,
                                 dimmed=dimmed,
                                 liar_marked=False,

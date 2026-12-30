@@ -574,8 +574,8 @@ class TestPhase2PlaythroughsAndGuards(unittest.TestCase):
                 self.assertLess(elapsed, 2.0, f"{label} took {elapsed:.2f}s")
 
     def test_guards_and_error_handling(self) -> None:
-        # Conflicting dual clue rules must raise UnsupportedRuleError
-        gs_dual = _make_state_from_mines([RuleId.R2D, RuleId.R2M], 5, 5, set(), set())
+        # Genuinely conflicting dual clue rules (e.g. [2A][2X]) must raise UnsupportedRuleError
+        gs_dual = _make_state_from_mines([RuleId.R2A, RuleId.R2X], 5, 5, set(), set())
         with self.assertRaises(UnsupportedRuleError):
             build_constraints(gs_dual)
 

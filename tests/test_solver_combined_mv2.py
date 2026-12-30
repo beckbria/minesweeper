@@ -1,0 +1,1011 @@
+"""Comprehensive tests for MV2 multi-rule (+, &, +&) solver and vision composition."""
+
+from __future__ import annotations
+
+import random
+import time
+import unittest
+
+from PIL import Image, ImageDraw
+
+from mv2_solver.models import (
+    Action,
+    Board,
+    Cell,
+    CellState,
+    DialogInfo,
+    GameState,
+    GameStatus,
+    GridGeometry,
+    HudInfo,
+    RuleId,
+)
+from mv2_solver.solver.base import (
+    MINE,
+    SAFE,
+    UNKNOWN,
+    SolverState,
+    UnsupportedRuleError,
+)
+from mv2_solver.solver.engine import SolverEngine
+from mv2_solver.solver.rules import build_constraints
+from mv2_solver.vision.board_detector import detect_grids
+from mv2_solver.vision.cell_classifier import classify_board
+from mv2_solver.vision.glyphs import get_glyph_bank
+
+
+def _neigh8(rows: int, cols: int, r: int, c: int) -> list[tuple[int, int]]:
+    return [
+        (r + dr, c + dc)
+        for dr in (-1, 0, 1)
+        for dc in (-1, 0, 1)
+        if (dr or dc) and 0 <= r + dr < rows and 0 <= c + dc < cols
+    ]
+
+
+def _dev_scope(rows: int, cols: int, r: int, c: int) -> list[tuple[int, int]]:
+    return [
+        (rr, cc)
+        for rr in range(r - 2, r + 1)
+        for cc in range(c - 1, c + 2)
+        if 0 <= rr < rows and 0 <= cc < cols
+    ]
+
+
+def _area_sum(rows: int, cols: int, mines: set[tuple[int, int]], r: int, c: int) -> int:
+    # Build 4-connected mine components
+    comp_id: dict[tuple[int, int], int] = {}
+    comp_sizes: list[int] = []
+    for cell in mines:
+        if cell in comp_id:
+            continue
+        cid = len(comp_sizes)
+        stack = [cell]
+        comp_id[cell] = cid
+        sz = 0
+        while stack:
+            cr, cc = stack.pop()
+            sz += 1
+            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nb = (cr + dr, cc + dc)
+                if nb in mines and nb not in comp_id:
+                    comp_id[nb] = cid
+                    stack.append(nb)
+        comp_sizes.append(sz)
+    seen = {
+        comp_id[(r + dr, c + dc)]
+        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+        if (r + dr, c + dc) in comp_id
+    }
+    return sum(comp_sizes[cid] for cid in seen)
+
+
+def _is_colored(r: int, c: int) -> bool:
+    return (r + c) % 2 == 1
+
+
+def _compute_base_value(
+    rules: set[RuleId],
+    rows: int,
+    cols: int,
+    mines: set[tuple[int, int]],
+    r: int,
+    c: int,
+) -> int | tuple[int, int]:
+    has_2a = RuleId.R2A in rules
+    has_2x = RuleId.R2X in rules
+    has_2d = RuleId.R2D in rules
+    has_2m = RuleId.R2M in rules
+
+    if has_2a:
+        v = _area_sum(rows, cols, mines, r, c)
+        return v % 3 if has_2m else v
+
+    scope = _dev_scope(rows, cols, r, c) if has_2d else _neigh8(rows, cols, r, c)
+    if has_2x:
+        cm = sum(1 for nr, nc in scope if (nr, nc) in mines and _is_colored(nr, nc))
+        um = sum(1 for nr, nc in scope if (nr, nc) in mines and not _is_colored(nr, nc))
+        if has_2m:
+            cm %= 3
+            um %= 3
+        return (min(cm, um), max(cm, um))
+
+    cnt = sum(1 for nb in scope if nb in mines)
+    return cnt % 3 if has_2m else cnt
+
+
+def _make_combined_state(
+    rules: list[RuleId],
+    rows: int,
+    cols: int,
+    mines: set[tuple[int, int]],
+    revealed: set[tuple[int, int]],
+    *,
+    flagged: set[tuple[int, int]] | None = None,
+    cipher: list[int] | None = None,
+    liars: set[tuple[int, int]] | None = None,
+    liar_deltas: dict[tuple[int, int], int] | None = None,
+    sec_rej: set[tuple[int, int]] | None = None,
+    sec_lock: set[tuple[int, int]] | None = None,
+    decode_locked: bool = False,
+) -> GameState:
+    rule_set = set(rules)
+    has_2e = RuleId.R2E in rule_set
+    has_2l = RuleId.R2L in rule_set
+    has_2x = RuleId.R2X in rule_set
+    has_2m = RuleId.R2M in rule_set
+    has_coloring = RuleId.R2X in rule_set or RuleId.R2F in rule_set
+    flg = flagged or set()
+    srej = sec_rej or set()
+    slock = sec_lock or set()
+    liar_set = liars or set()
+    deltas = liar_deltas or {}
+
+    d2l: dict[int, str] = {}
+    k = 0
+    if has_2e:
+        assert cipher is not None
+        k = len(cipher)
+        d2l = {d: chr(ord("A") + l) for l, d in enumerate(cipher)}
+    elif has_2l:
+        k = rows
+
+    pcells: list[list[Cell]] = []
+    for r in range(rows):
+        row: list[Cell] = []
+        for c in range(cols):
+            col_flag = has_coloring and _is_colored(r, c)
+            if (r, c) in flg:
+                row.append(Cell(r, c, CellState.FLAG, colored=col_flag))
+                continue
+            if (r, c) not in revealed:
+                row.append(Cell(r, c, CellState.UNREVEALED, colored=col_flag))
+                continue
+            base = _compute_base_value(rule_set, rows, cols, mines, r, c)
+            if has_2x:
+                assert isinstance(base, tuple)
+                a, b = base
+                if has_2e:
+                    toks: list[str] = []
+                    for dv in (a, b):
+                        lt = d2l[dv]
+                        li = ord(lt) - ord("A")
+                        if decode_locked and (dv, li) in slock:
+                            toks.append(str(dv))
+                        else:
+                            toks.append(lt)
+                    pair_ints = (
+                        (int(toks[0]), int(toks[1]))
+                        if toks[0].isdigit() and toks[1].isdigit()
+                        else None
+                    )
+                    row.append(
+                        Cell(
+                            r,
+                            c,
+                            CellState.CLUE,
+                            clue_pair=pair_ints,
+                            clue_pair_tokens=(toks[0], toks[1]),
+                            raw_text=f"{toks[0]}{toks[1]}",
+                            colored=col_flag,
+                        )
+                    )
+                elif has_2l:
+                    is_liar = (r, c) in liar_set
+                    if is_liar:
+                        d = deltas.get((r, c), 1)
+                        max_d = 2 if has_2m else 4
+                        if 0 <= a + d <= max_d:
+                            la, lb = a + d, b
+                        elif 0 <= a - d <= max_d:
+                            la, lb = a - d, b
+                        elif 0 <= b + d <= max_d:
+                            la, lb = a, b + d
+                        else:
+                            la, lb = a, b - d
+                        pair_val = (min(la, lb), max(la, lb))
+                    else:
+                        pair_val = (a, b)
+                    marked = (r, c) in slock
+                    row.append(
+                        Cell(
+                            r,
+                            c,
+                            CellState.CLUE,
+                            clue_pair=pair_val,
+                            raw_text=f"{pair_val[0]}{pair_val[1]}±" if marked else f"{pair_val[0]}{pair_val[1]}",
+                            colored=col_flag,
+                            liar_marked=marked,
+                        )
+                    )
+                else:
+                    row.append(
+                        Cell(
+                            r,
+                            c,
+                            CellState.CLUE,
+                            clue_pair=(a, b),
+                            raw_text=f"{a}{b}",
+                            colored=col_flag,
+                        )
+                    )
+            else:
+                assert isinstance(base, int)
+                if has_2e:
+                    lt = d2l[base]
+                    li = ord(lt) - ord("A")
+                    if decode_locked and (base, li) in slock:
+                        row.append(
+                            Cell(
+                                r,
+                                c,
+                                CellState.CLUE,
+                                clue_value=base,
+                                raw_text=str(base),
+                                colored=col_flag,
+                            )
+                        )
+                    else:
+                        row.append(
+                            Cell(
+                                r,
+                                c,
+                                CellState.CLUE,
+                                clue_letter=lt,
+                                raw_text=lt,
+                                colored=col_flag,
+                            )
+                        )
+                elif has_2l:
+                    is_liar = (r, c) in liar_set
+                    if is_liar:
+                        d = deltas.get((r, c), 1)
+                        max_d = 2 if has_2m else 64
+                        if 0 <= base + d <= max_d:
+                            val = base + d
+                        else:
+                            val = base - d
+                    else:
+                        val = base
+                    marked = (r, c) in slock
+                    row.append(
+                        Cell(
+                            r,
+                            c,
+                            CellState.CLUE,
+                            clue_value=val,
+                            raw_text=f"{val}±" if marked else str(val),
+                            colored=col_flag,
+                            liar_marked=marked,
+                        )
+                    )
+                else:
+                    row.append(
+                        Cell(
+                            r,
+                            c,
+                            CellState.CLUE,
+                            clue_value=base,
+                            raw_text=str(base),
+                            colored=col_flag,
+                        )
+                    )
+        pcells.append(row)
+
+    sec_board = None
+    if has_2e or has_2l:
+        scells: list[list[Cell]] = []
+        for r in range(k):
+            srow: list[Cell] = []
+            for c in range(k):
+                if (r, c) in slock:
+                    srow.append(Cell(r, c, CellState.SECONDARY_LOCKED, raw_text="O"))
+                elif (r, c) in srej:
+                    srow.append(Cell(r, c, CellState.SECONDARY_REJECTED, raw_text="X"))
+                else:
+                    srow.append(Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text="."))
+            scells.append(srow)
+        sec_board = Board(k, k, scells)
+
+    return GameState(
+        status=GameStatus.PLAYING,
+        dialog=DialogInfo(),
+        hud=HudInfo(
+            rules=list(rules),
+            has_coloring=has_coloring,
+            total_mines=len(mines),
+            remaining_mines=len(mines) - len(flg),
+            remaining_cells=rows * cols - len(revealed) - len(flg),
+        ),
+        board=Board(rows, cols, pcells, is_checkerboard=has_coloring),
+        secondary_board=sec_board,
+    )
+
+
+class TestCombinedMV2RegressionAndGuards(unittest.TestCase):
+    def test_2e_2x_5x10_10_740_regression(self) -> None:
+        """Exact initial board from user failure report [2E][2X][@c]5x10-10-740."""
+        pcells: list[list[Cell]] = []
+        for r in range(5):
+            row: list[Cell] = []
+            for c in range(5):
+                row.append(Cell(r, c, CellState.UNREVEALED, colored=_is_colored(r, c)))
+            pcells.append(row)
+        pcells[0][3] = Cell(
+            0, 3, CellState.CLUE, clue_pair_tokens=("A", "D"), raw_text="AD", colored=True
+        )
+        pcells[0][4] = Cell(
+            0, 4, CellState.CLUE, clue_pair_tokens=("A", "D"), raw_text="AD", colored=False
+        )
+        pcells[3][0] = Cell(
+            3, 0, CellState.CLUE, clue_pair_tokens=("E", "E"), raw_text="EE", colored=True
+        )
+        scells = [
+            [Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text=".") for c in range(5)]
+            for r in range(5)
+        ]
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2X, RuleId.R2E],
+                has_coloring=True,
+                total_mines=10,
+                remaining_mines=10,
+                remaining_cells=22,
+                puzzle_id="[2E][2X][@c]5x10-10-740",
+            ),
+            board=Board(5, 5, pcells, is_checkerboard=True),
+            secondary_board=Board(5, 5, scells),
+        )
+        ascii_board = gs.board.to_ascii()
+        self.assertIn("AD", ascii_board)
+        self.assertIn("EE", ascii_board)
+
+        solver = SolverEngine(default_node_limit=100_000)
+        moves = solver.find_forced_moves(gs, find_all=True)
+        pri_moves = {(m.row, m.col): m.action for m in moves if m.board_target == "primary"}
+        sec_locks = {(m.row, m.col) for m in moves if m.action == Action.SECONDARY_LOCK}
+        sec_rejs = {(m.row, m.col) for m in moves if m.action == Action.SECONDARY_REJECT}
+
+        self.assertEqual(pri_moves[(0, 2)], Action.REVEAL)
+        self.assertEqual(pri_moves[(1, 2)], Action.REVEAL)
+        self.assertEqual(pri_moves[(2, 1)], Action.FLAG)
+        self.assertEqual(pri_moves[(4, 1)], Action.FLAG)
+        self.assertEqual(sec_locks, {(2, 4)})  # E = 2
+        self.assertGreaterEqual(len(sec_rejs), 14)
+
+        # Verify every single move is proven UNSAT under the opposite assumption
+        sstate, cons = solver._init_state(gs)
+        for mv in moves:
+            if mv.board_target == "primary":
+                alt = SAFE if mv.action == Action.FLAG else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, assumptions=[(mv.row * 5 + mv.col, alt)]
+                )
+            else:
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, sec_assumptions=[(mv.row * 5 + mv.col, alt)]
+                )
+            self.assertFalse(to)
+            self.assertIsNone(w, f"Move {mv} had counterexample witness!")
+
+    def test_incompatible_combinations_raise_unsupported(self) -> None:
+        bad_combos = [
+            [RuleId.R2E, RuleId.R2L],
+            [RuleId.R2A, RuleId.R2P],
+            [RuleId.R2E, RuleId.R2P],
+            [RuleId.R2L, RuleId.R2P],
+            [RuleId.R2X, RuleId.R2P],
+            [RuleId.R2D, RuleId.R2P],
+            [RuleId.R2M, RuleId.R2P],
+            [RuleId.R2A, RuleId.R2X],
+            [RuleId.R2A, RuleId.R2D],
+            [RuleId.M, RuleId.N],
+            [RuleId.E, RuleId.R2X],
+        ]
+        for combo in bad_combos:
+            with self.subTest(combo=[r.value for r in combo]):
+                cells = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(rules=combo, total_mines=8),
+                    board=Board(5, 5, cells),
+                )
+                with self.assertRaises(UnsupportedRuleError):
+                    build_constraints(gs)
+
+
+class TestCombinedMV2FuzzSoundness(unittest.TestCase):
+    def setUp(self) -> None:
+        self.rng = random.Random(2026)
+
+    def _fuzz_combo(
+        self,
+        rules: list[RuleId],
+        rows: int,
+        cols: int,
+        trials: int = 8,
+    ) -> None:
+        rule_set = set(rules)
+        has_2e = RuleId.R2E in rule_set
+        has_2l = RuleId.R2L in rule_set
+        has_2m = RuleId.R2M in rule_set
+        has_2x = RuleId.R2X in rule_set
+
+        for _ in range(trials):
+            if has_2l:
+                perm = list(range(rows))
+                self.rng.shuffle(perm)
+                liars = {(r, perm[r]) for r in range(rows)}
+                mines = {
+                    (r, c)
+                    for r in range(rows)
+                    for c in range(cols)
+                    if (r, c) not in liars and self.rng.random() < 0.30
+                }
+            else:
+                liars = set()
+                mines = {
+                    (r, c)
+                    for r in range(rows)
+                    for c in range(cols)
+                    if self.rng.random() < 0.28
+                }
+
+            k = 0
+            cipher: list[int] | None = None
+            if has_2e:
+                if has_2m:
+                    k = 3
+                elif has_2x:
+                    k = 5
+                else:
+                    k = rows
+                cipher = list(range(k))
+                self.rng.shuffle(cipher)
+            elif has_2l:
+                k = rows
+
+            rev: set[tuple[int, int]] = set()
+            for r in range(rows):
+                for c in range(cols):
+                    if (r, c) in mines:
+                        continue
+                    if self.rng.random() >= 0.45:
+                        continue
+                    base = _compute_base_value(rule_set, rows, cols, mines, r, c)
+                    if has_2e:
+                        if isinstance(base, tuple):
+                            if base[0] >= k or base[1] >= k:
+                                continue
+                        elif base >= k:
+                            continue
+                    rev.add((r, c))
+
+            gs = _make_combined_state(
+                rules,
+                rows,
+                cols,
+                mines,
+                rev,
+                cipher=cipher,
+                liars=liars,
+            )
+            cons = build_constraints(gs)
+            t_pri = [
+                MINE if (r, c) in mines else SAFE
+                for r in range(rows)
+                for c in range(cols)
+            ]
+            t_sec: list[int] = []
+            if has_2e:
+                assert cipher is not None
+                t_sec = [
+                    MINE if cipher[c] == r else SAFE
+                    for r in range(k)
+                    for c in range(k)
+                ]
+            elif has_2l:
+                t_sec = [
+                    MINE if (r, c) in liars else SAFE
+                    for r in range(k)
+                    for c in range(k)
+                ]
+
+            # Complete board must satisfy check_complete
+            full_st = SolverState(rows, cols, total_mines=len(mines), sec_rows=k, sec_cols=k)
+            for i, v in enumerate(t_pri):
+                full_st.assign(i, v)
+            for i, v in enumerate(t_sec):
+                full_st.assign_sec(i, v)
+            for co in cons:
+                self.assertTrue(co.check_complete(full_st))
+
+            # Partial states must propagate soundly (never contradict or disagree with ground truth)
+            for _t in range(6):
+                st = SolverState(rows, cols, total_mines=len(mines), sec_rows=k, sec_cols=k)
+                frac = self.rng.uniform(0.15, 0.70)
+                for r, c in rev:
+                    st.assign(r * cols + c, SAFE)
+                for i, v in enumerate(t_pri):
+                    if self.rng.random() < frac:
+                        st.assign(i, v)
+                for i, v in enumerate(t_sec):
+                    if self.rng.random() < frac:
+                        st.assign_sec(i, v)
+                while True:
+                    st.changed = False
+                    for co in cons:
+                        self.assertTrue(co.propagate(st))
+                    if not st.changed:
+                        break
+                for i, v in enumerate(t_pri):
+                    if st.vals[i] != UNKNOWN:
+                        self.assertEqual(st.vals[i], v)
+                for i, v in enumerate(t_sec):
+                    if st.sec_vals[i] != UNKNOWN:
+                        self.assertEqual(st.sec_vals[i], v)
+
+    def test_fuzz_all_combined_mv2_clue_families(self) -> None:
+        combos = [
+            ([RuleId.R2E, RuleId.R2X], 5, 5),
+            ([RuleId.R2E, RuleId.R2X], 6, 6),  # 6x6 primary + 5x5 secondary!
+            ([RuleId.R2E, RuleId.R2D], 5, 5),
+            ([RuleId.R2E, RuleId.R2M], 5, 5),  # 5x5 primary + 3x3 secondary!
+            ([RuleId.R2E, RuleId.R2A], 5, 5),
+            ([RuleId.R2E, RuleId.R2D, RuleId.R2X], 5, 5),
+            ([RuleId.R2E, RuleId.R2X, RuleId.R2M], 5, 5),
+            ([RuleId.R2E, RuleId.R2A, RuleId.R2M], 5, 5),
+            ([RuleId.R2L, RuleId.R2X], 5, 5),
+            ([RuleId.R2L, RuleId.R2D], 5, 5),
+            ([RuleId.R2L, RuleId.R2M], 5, 5),
+            ([RuleId.R2L, RuleId.R2A], 5, 5),
+            ([RuleId.R2L, RuleId.R2D, RuleId.R2X], 5, 5),
+            ([RuleId.R2L, RuleId.R2X, RuleId.R2M], 5, 5),
+            ([RuleId.R2L, RuleId.R2A, RuleId.R2M], 5, 5),
+            ([RuleId.R2D, RuleId.R2M], 5, 5),
+            ([RuleId.R2D, RuleId.R2X], 5, 5),
+            ([RuleId.R2X, RuleId.R2M], 5, 5),
+            ([RuleId.R2A, RuleId.R2M], 5, 5),
+            ([RuleId.R2D, RuleId.R2X, RuleId.R2M], 5, 5),
+        ]
+        for rules, rows, cols in combos:
+            with self.subTest(rules=[r.value for r in rules], size=(rows, cols)):
+                self._fuzz_combo(rules, rows, cols, trials=6)
+
+
+class TestCombinedMV2Playthroughs(unittest.TestCase):
+    def _play(
+        self,
+        rules: list[RuleId],
+        rows: int,
+        cols: int,
+        mines: set[tuple[int, int]],
+        init_rev: set[tuple[int, int]],
+        *,
+        cipher: list[int] | None = None,
+        liars: set[tuple[int, int]] | None = None,
+        deltas: dict[tuple[int, int], int] | None = None,
+        init_rej: set[tuple[int, int]] | None = None,
+        init_lock: set[tuple[int, int]] | None = None,
+        decode_locked: bool = False,
+    ) -> tuple[bool, float]:
+        rev = set(init_rev)
+        flg: set[tuple[int, int]] = set()
+        srej = set(init_rej or set())
+        slock = set(init_lock or set())
+        solver = SolverEngine(default_node_limit=100_000)
+        t0 = time.monotonic()
+        while len(rev) + len(flg) < rows * cols:
+            gs = _make_combined_state(
+                rules,
+                rows,
+                cols,
+                mines,
+                rev,
+                flagged=flg,
+                cipher=cipher,
+                liars=liars,
+                liar_deltas=deltas,
+                sec_rej=srej,
+                sec_lock=slock,
+                decode_locked=decode_locked,
+            )
+            moves = solver.find_forced_moves(gs, find_all=True)
+            if not moves:
+                return False, time.monotonic() - t0
+            for mv in moves:
+                pos = (mv.row, mv.col)
+                if mv.action == Action.REVEAL:
+                    self.assertNotIn(pos, mines)
+                    rev.add(pos)
+                elif mv.action == Action.FLAG:
+                    self.assertIn(pos, mines)
+                    flg.add(pos)
+                elif mv.action == Action.SECONDARY_REJECT:
+                    if cipher is not None:
+                        self.assertNotEqual(cipher[pos[1]], pos[0])
+                    if liars is not None:
+                        self.assertNotIn(pos, liars)
+                    srej.add(pos)
+                elif mv.action == Action.SECONDARY_LOCK:
+                    if cipher is not None:
+                        self.assertEqual(cipher[pos[1]], pos[0])
+                    if liars is not None:
+                        self.assertIn(pos, liars)
+                    slock.add(pos)
+        return True, time.monotonic() - t0
+
+    def test_plus_and_ampersand_playthroughs(self) -> None:
+        # 1. [2E][2X] with MV2 mid-game decoding of locked letters
+        m_ex = {(0, 0), (0, 1), (1, 1), (1, 3), (2, 1), (2, 4), (3, 2), (4, 1), (4, 3), (4, 4)}
+        c_ex = [3, 0, 4, 1, 2]
+        r_ex = {(0, 2), (0, 4), (1, 0), (1, 2), (2, 0), (2, 2), (3, 0), (3, 4), (4, 0), (4, 2)}
+        ok, dt = self._play(
+            [RuleId.R2E, RuleId.R2X],
+            5,
+            5,
+            m_ex,
+            r_ex,
+            cipher=c_ex,
+            init_rej={(0, 0), (1, 0)},
+            decode_locked=True,
+        )
+        self.assertTrue(ok)
+        self.assertLess(dt, 2.0)
+
+        # 2. [2H][2E][2X] (+& = Global + Encrypted + Cross)
+        m_hex = {(0, 0), (0, 1), (1, 3), (1, 4), (2, 0), (2, 1), (3, 2), (3, 3), (4, 3), (4, 4)}
+        c_hex = [2, 4, 0, 3, 1]
+        r_hex = {(0, 3), (1, 1), (2, 3), (3, 0), (4, 1)}
+        ok, dt = self._play(
+            [RuleId.R2H, RuleId.R2E, RuleId.R2X],
+            5,
+            5,
+            m_hex,
+            r_hex,
+            cipher=c_hex,
+            decode_locked=True,
+        )
+        self.assertTrue(ok)
+        self.assertLess(dt, 2.0)
+
+        # 3. [2H][2E][2M] (3x3 secondary board + Global + Modulo)
+        m_hem = {(0, 0), (0, 1), (1, 3), (1, 4), (2, 1), (2, 2), (4, 0), (4, 1), (4, 2)}
+        c_hem = [2, 0, 1]
+        r_hem = {(0, 2), (0, 4), (1, 0), (1, 2), (2, 4), (3, 0), (3, 2), (3, 4), (4, 4)}
+        ok, dt = self._play(
+            [RuleId.R2H, RuleId.R2E, RuleId.R2M],
+            5,
+            5,
+            m_hem,
+            r_hem,
+            cipher=c_hem,
+            init_lock={(2, 0)},
+            decode_locked=True,
+        )
+        self.assertTrue(ok)
+        self.assertLess(dt, 2.0)
+
+        # 4. [2H][2E][2D] (Global + Encrypted + Deviation)
+        m_hed = {(0, 0), (0, 1), (1, 3), (1, 4), (3, 0), (3, 1), (4, 2), (4, 3)}
+        c_hed = [1, 4, 2, 0, 3]
+        r_hed = {(0, 3), (1, 0), (1, 2), (2, 1), (2, 3), (3, 3), (4, 0), (4, 4)}
+        ok, dt = self._play(
+            [RuleId.R2H, RuleId.R2E, RuleId.R2D],
+            5,
+            5,
+            m_hed,
+            r_hed,
+            cipher=c_hed,
+            decode_locked=True,
+        )
+        self.assertTrue(ok)
+        self.assertLess(dt, 2.0)
+
+        # 5. [2H][2L][2X] (Global + Liar + Cross)
+        m_hlx = {(0, 0), (0, 1), (1, 3), (1, 4), (3, 0), (3, 1), (4, 2), (4, 3)}
+        liars_hlx = {(0, 2), (1, 0), (2, 3), (3, 4), (4, 1)}
+        r_hlx = {(0, 2), (0, 4), (1, 0), (1, 2), (2, 1), (2, 3), (3, 2), (3, 4), (4, 0), (4, 1)}
+        ok, dt = self._play(
+            [RuleId.R2H, RuleId.R2L, RuleId.R2X],
+            5,
+            5,
+            m_hlx,
+            r_hlx,
+            liars=liars_hlx,
+            init_lock={(0, 2), (2, 3)},
+        )
+        self.assertTrue(ok)
+        self.assertLess(dt, 2.0)
+
+        # 6. [2H][2L][2D] (Global + Liar + Deviation)
+        ok, dt = self._play(
+            [RuleId.R2H, RuleId.R2L, RuleId.R2D],
+            5,
+            5,
+            m_hlx,
+            r_hlx,
+            liars=liars_hlx,
+            init_lock={(0, 2), (2, 3)},
+        )
+        self.assertTrue(ok)
+        self.assertLess(dt, 2.0)
+
+        # 7. [2H][2L][2A] (Global + Liar + Area)
+        ok, dt = self._play(
+            [RuleId.R2H, RuleId.R2L, RuleId.R2A],
+            5,
+            5,
+            m_hlx,
+            r_hlx,
+            liars=liars_hlx,
+            init_lock={(0, 2), (2, 3)},
+        )
+        self.assertTrue(ok)
+        self.assertLess(dt, 2.0)
+
+        # 8. [2H][2D][2X] (Global + Deviation + Cross)
+        r_hdx = {(0, 2), (0, 4), (1, 1), (2, 0), (2, 3), (3, 3), (4, 0), (4, 4)}
+        ok, dt = self._play([RuleId.R2H, RuleId.R2D, RuleId.R2X], 5, 5, m_hlx, r_hdx)
+        self.assertTrue(ok)
+        self.assertLess(dt, 2.0)
+
+        # 9. [2H][2D][2M] (Global + Deviation + Modulo)
+        r_hdm = {
+            (0, 2), (0, 3), (0, 4), (1, 0), (1, 2),
+            (2, 0), (2, 2), (2, 4), (3, 2), (3, 4), (4, 0), (4, 4),
+        }
+        ok, dt = self._play([RuleId.R2H, RuleId.R2D, RuleId.R2M], 5, 5, m_hlx, r_hdm)
+        self.assertTrue(ok)
+        self.assertLess(dt, 2.0)
+
+        # 10. [2L][2M] specific check: lying 0 -> actual 1, lying 2 -> actual 1
+        m_lm = {(0, 0), (0, 1), (1, 3), (1, 4), (3, 0), (3, 1), (4, 2), (4, 3)}
+        liars_lm = {(0, 2), (1, 0), (2, 3), (3, 4), (4, 1)}
+        # On (0,2): neigh8 mines = (0,1),(1,3) -> 2 -> mod 3 = 2 -> liar displays 1
+        # On (1,0): neigh8 mines = (0,0),(0,1) -> 2 -> mod 3 = 2 -> liar displays 1
+        # On (2,3): neigh8 mines = (1,3),(1,4) -> 2 -> mod 3 = 2 -> liar displays 1
+        # On (3,4): neigh8 mines = (4,3) -> 1 -> mod 3 = 1 -> liar displays 0 (delta=-1)
+        # On (4,1): neigh8 mines = (3,0),(3,1),(4,2) -> 3 -> mod 3 = 0 -> liar displays 1
+        deltas_lm = {(3, 4): -1}
+        r_lm = {
+            (0, 2), (0, 3), (0, 4), (1, 0), (1, 1), (1, 2),
+            (2, 0), (2, 1), (2, 3), (2, 4), (3, 2), (3, 3), (3, 4), (4, 0), (4, 1), (4, 4),
+        }
+        ok, dt = self._play(
+            [RuleId.R2H, RuleId.R2L, RuleId.R2M],
+            5,
+            5,
+            m_lm,
+            r_lm,
+            liars=liars_lm,
+            deltas=deltas_lm,
+            init_lock={(3, 4)},
+        )
+        self.assertTrue(ok)
+        self.assertLess(dt, 2.0)
+
+
+class TestCombinedMV2Vision(unittest.TestCase):
+    @staticmethod
+    def _render_template(char: str, bank_kind: str, w: int, h: int) -> Image.Image:
+        bank = get_glyph_bank()
+        src = bank.board_letters if bank_kind == "letter" else bank.board
+        tmpl = next(t for t in src if t.char == char)
+        raw = bytes(min(255, max(0, int(round(v * 255)))) for v in tmpl.norm_vec)
+        im = Image.frombytes("L", (bank.size, bank.size), raw)
+        return im.resize((w, h), Image.Resampling.BILINEAR)
+
+    def test_detect_differently_sized_secondary_grids(self) -> None:
+        """Primary 6x6 + Secondary 3x3 ([2E][2M]) and Primary 6x6 + Secondary 5x5 ([2E][2X])."""
+        for sec_n in (3, 5):
+            with self.subTest(sec_n=sec_n):
+                w, h = 1920, 1080
+                im = Image.new("RGB", (w, h), (0, 0, 0))
+                draw = ImageDraw.Draw(im)
+                cell = 96
+                px0, py0 = 360, 260
+                for i in range(7):
+                    draw.line([(px0, py0 + i * cell), (px0 + 6 * cell, py0 + i * cell)], fill=(255, 255, 255), width=2)
+                    draw.line([(px0 + i * cell, py0), (px0 + i * cell, py0 + 6 * cell)], fill=(255, 255, 255), width=2)
+
+                sx0 = px0 + 6 * cell + 90
+                sy0 = py0 + (6 - sec_n) * cell // 2
+                for i in range(sec_n + 1):
+                    draw.line([(sx0, sy0 + i * cell), (sx0 + sec_n * cell, sy0 + i * cell)], fill=(255, 255, 255), width=2)
+                    draw.line([(sx0 + i * cell, sy0), (sx0 + i * cell, sy0 + sec_n * cell)], fill=(255, 255, 255), width=2)
+
+                g1, g2 = detect_grids(im)
+                self.assertIsNotNone(g1)
+                self.assertIsNotNone(g2)
+                assert g1 is not None and g2 is not None
+                self.assertEqual((g1.rows, g1.cols), (6, 6))
+                self.assertEqual((g2.rows, g2.cols), (sec_n, sec_n))
+
+    def test_classify_2e_2x_letters_and_decoded_digits(self) -> None:
+        """Verify [2E][2X] cell classifier handles 'AD', 'EE', mixed '1D', and decoded '22'."""
+        cell_sz = 100
+        rows, cols = 5, 5
+        im = Image.new("RGB", (cols * cell_sz + 40, rows * cell_sz + 40), (0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        ox, oy = 20, 20
+        xs = [ox + c * cell_sz for c in range(cols + 1)]
+        ys = [oy + r * cell_sz for r in range(rows + 1)]
+        for r in range(rows):
+            for c in range(cols):
+                if _is_colored(r, c):
+                    draw.rectangle([xs[c], ys[r], xs[c + 1], ys[r + 1]], fill=(76, 76, 76))
+        for x in xs:
+            draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+        for y in ys:
+            draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+        samples = {
+            (0, 3): (("A", "letter"), ("D", "letter")),
+            (3, 0): (("E", "letter"), ("E", "letter")),
+            (1, 2): (("1", "digit"), ("D", "letter")),
+            (2, 2): (("2", "digit"), ("2", "digit")),
+        }
+        for (r, c), ((c1, k1), (c2, k2)) in samples.items():
+            g1 = self._render_template(c1, k1, 30, 44)
+            g2 = self._render_template(c2, k2, 30, 44)
+            x0, y0 = xs[c], ys[r]
+            # Paste white glyphs onto cell background
+            for gx, glyph in ((x0 + 14, g1), (x0 + 54, g2)):
+                for py in range(glyph.size[1]):
+                    for px in range(glyph.size[0]):
+                        v = glyph.getpixel((px, py))
+                        if v > 40:
+                            im.putpixel((gx + px, y0 + 28 + py), (v, v, v))
+
+        grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+        board = classify_board(
+            im,
+            grid,
+            has_coloring=True,
+            rules=[RuleId.R2E, RuleId.R2X],
+            max_letters=5,
+        )
+        self.assertEqual(board.cell(0, 3).clue_pair_tokens, ("A", "D"))
+        self.assertIsNone(board.cell(0, 3).clue_pair)
+        self.assertEqual(board.cell(3, 0).clue_pair_tokens, ("E", "E"))
+        self.assertEqual(board.cell(1, 2).clue_pair_tokens, ("1", "D"))
+        self.assertIsNone(board.cell(1, 2).clue_pair)
+        self.assertEqual(board.cell(2, 2).clue_pair_tokens, ("2", "2"))
+        self.assertEqual(board.cell(2, 2).clue_pair, (2, 2))
+        self.assertEqual(board.count_state(CellState.UNKNOWN), 0)
+
+    def test_classify_2l_2x_with_superscripts(self) -> None:
+        """Verify [2L][2X] parses plain '12', undecided '12?', and confirmed liar '12±'."""
+        cell_sz = 100
+        rows, cols = 5, 5
+        im = Image.new("RGB", (cols * cell_sz + 40, rows * cell_sz + 40), (0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        ox, oy = 20, 20
+        xs = [ox + c * cell_sz for c in range(cols + 1)]
+        ys = [oy + r * cell_sz for r in range(rows + 1)]
+        for x in xs:
+            draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+        for y in ys:
+            draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+        def paste_digits(r: int, c: int, d1: str, d2: str, sup: str = "") -> None:
+            x0, y0 = xs[c], ys[r]
+            g1 = self._render_template(d1, "digit", 26, 44)
+            g2 = self._render_template(d2, "digit", 26, 44)
+            for gx, glyph in ((x0 + 12, g1), (x0 + 44, g2)):
+                for py in range(glyph.size[1]):
+                    for px in range(glyph.size[0]):
+                        v = glyph.getpixel((px, py))
+                        if v > 40:
+                            im.putpixel((gx + px, y0 + 28 + py), (v, v, v))
+            if sup == "±":
+                # Draw clear '±' in upper-right corner (x0+74..x0+90, y0+14..y0+32)
+                draw.line([(x0 + 75, y0 + 20), (x0 + 89, y0 + 20)], fill=(255, 255, 255), width=2)
+                draw.line([(x0 + 82, y0 + 14), (x0 + 82, y0 + 26)], fill=(255, 255, 255), width=2)
+                draw.line([(x0 + 75, y0 + 30), (x0 + 89, y0 + 30)], fill=(255, 255, 255), width=2)
+            elif sup == "?":
+                gq = self._render_template("?", "digit", 12, 18)
+                for py in range(gq.size[1]):
+                    for px in range(gq.size[0]):
+                        v = gq.getpixel((px, py))
+                        if v > 40:
+                            im.putpixel((x0 + 76 + px, y0 + 14 + py), (v, v, v))
+
+        paste_digits(0, 0, "1", "2", "")
+        paste_digits(0, 1, "1", "2", "±")
+        paste_digits(0, 2, "1", "2", "?")
+
+        grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+        board = classify_board(im, grid, has_coloring=True, rules=[RuleId.R2L, RuleId.R2X])
+        self.assertEqual(board.cell(0, 0).clue_pair, (1, 2))
+        self.assertFalse(board.cell(0, 0).liar_marked)
+        self.assertEqual(board.cell(0, 1).clue_pair, (1, 2))
+        self.assertTrue(board.cell(0, 1).liar_marked)
+        self.assertEqual(board.cell(0, 1).raw_text, "12±")
+        self.assertEqual(board.cell(0, 2).clue_pair, (1, 2))
+        self.assertFalse(board.cell(0, 2).liar_marked)
+        self.assertEqual(board.cell(0, 2).raw_text, "12?")
+
+    def test_classify_2l_2a_multi_digit_with_superscripts(self) -> None:
+        """Verify [2L][2A] parses 2-digit '12', undecided '12?', and confirmed liar '12±'."""
+        cell_sz = 100
+        rows, cols = 5, 5
+        im = Image.new("RGB", (cols * cell_sz + 40, rows * cell_sz + 40), (0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        ox, oy = 20, 20
+        xs = [ox + c * cell_sz for c in range(cols + 1)]
+        ys = [oy + r * cell_sz for r in range(rows + 1)]
+        for x in xs:
+            draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+        for y in ys:
+            draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+        def paste_num(r: int, c: int, d1: str, d2: str, sup: str = "") -> None:
+            x0, y0 = xs[c], ys[r]
+            g1 = self._render_template(d1, "digit", 26, 44)
+            g2 = self._render_template(d2, "digit", 26, 44)
+            for gx, glyph in ((x0 + 12, g1), (x0 + 44, g2)):
+                for py in range(glyph.size[1]):
+                    for px in range(glyph.size[0]):
+                        v = glyph.getpixel((px, py))
+                        if v > 40:
+                            im.putpixel((gx + px, y0 + 28 + py), (v, v, v))
+            if sup == "±":
+                draw.line([(x0 + 75, y0 + 20), (x0 + 89, y0 + 20)], fill=(255, 255, 255), width=2)
+                draw.line([(x0 + 82, y0 + 14), (x0 + 82, y0 + 26)], fill=(255, 255, 255), width=2)
+                draw.line([(x0 + 75, y0 + 30), (x0 + 89, y0 + 30)], fill=(255, 255, 255), width=2)
+            elif sup == "?":
+                gq = self._render_template("?", "digit", 12, 18)
+                for py in range(gq.size[1]):
+                    for px in range(gq.size[0]):
+                        v = gq.getpixel((px, py))
+                        if v > 40:
+                            im.putpixel((x0 + 76 + px, y0 + 14 + py), (v, v, v))
+
+        paste_num(0, 0, "1", "2", "")
+        paste_num(0, 1, "1", "2", "±")
+        paste_num(0, 2, "1", "2", "?")
+
+        grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+        board = classify_board(im, grid, has_coloring=False, rules=[RuleId.R2L, RuleId.R2A])
+        self.assertEqual(board.cell(0, 0).clue_value, 12)
+        self.assertFalse(board.cell(0, 0).liar_marked)
+        self.assertEqual(board.cell(0, 1).clue_value, 12)
+        self.assertTrue(board.cell(0, 1).liar_marked)
+        self.assertEqual(board.cell(0, 1).raw_text, "12±")
+        self.assertEqual(board.cell(0, 2).clue_value, 12)
+        self.assertFalse(board.cell(0, 2).liar_marked)
+        self.assertEqual(board.cell(0, 2).raw_text, "12?")
+
+    def test_hud_merges_mv2_rules_from_bottom_left_tag(self) -> None:
+        """Verify 3-rule +& bottom-left tags merge missing 2* MV2 rules cleanly."""
+        from unittest.mock import patch
+        from mv2_solver.vision.hud import parse_hud
+
+        im = Image.new("RGB", (1920, 1080), (0, 0, 0))
+        with patch("mv2_solver.vision.hud._read_region_lines") as mock_read, patch(
+            "mv2_solver.vision.hud._read_perfect_clear_counter", return_value=(0, 10, [])
+        ):
+            # Simulate upper-left HUD clipping the 3rd rule ([2E]) while bottom-left tag has all 3
+            mock_read.side_effect = [
+                [
+                    "[R] Mine Count: 10 (Remaining mines/cells: 10/22)",
+                    "[2G] Group: each continuous mine region is of size 4",
+                    "[2X] Cross: clues represent the number of mines",
+                ],
+                ["[2G][2E][2X][@c]5x10-10-740 (Expert Mode)"],
+            ]
+            hud = parse_hud(im)
+        self.assertEqual(hud.rules, [RuleId.R2G, RuleId.R2X, RuleId.R2E])
+        self.assertTrue(hud.has_coloring)
+        self.assertEqual(hud.total_mines, 10)
+        self.assertEqual(hud.grid_spec, (5, 10))
+
+
+if __name__ == "__main__":
+    unittest.main()

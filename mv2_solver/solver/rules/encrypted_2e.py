@@ -1,4 +1,4 @@
-"""Rule [2E] Encrypted: letter clues map bijectively to numeric 8-neighbor counts."""
+"""Rule [2E] Encrypted: letter clues map bijectively to numeric counts (composable with [2D], [2M])."""
 
 from __future__ import annotations
 
@@ -18,16 +18,51 @@ from mv2_solver.solver.rules.bijection import (
 )
 
 
+def _clue_scope(rows: int, cols: int, r: int, c: int, use_deviation: bool) -> list[int]:
+    if use_deviation:
+        cr = r - 1
+        return [
+            rr * cols + cc
+            for rr in range(cr - 1, cr + 2)
+            for cc in range(c - 1, c + 2)
+            if 0 <= rr < rows and 0 <= cc < cols
+        ]
+    return [
+        rr * cols + cc
+        for rr in range(r - 1, r + 2)
+        for cc in range(c - 1, c + 2)
+        if (rr != r or cc != c) and 0 <= rr < rows and 0 <= cc < cols
+    ]
+
+
+def _matching_counts(m: int, u: int, target: int, use_modulo: bool) -> list[int]:
+    if use_modulo:
+        if target not in (0, 1, 2):
+            return []
+        return [t for t in range(m, m + u + 1) if t % 3 == target]
+    if m <= target <= m + u:
+        return [target]
+    return []
+
+
 class Encrypted2EConstraint(RuleConstraint):
     """Enforces a bijection between letters A.. and digits 0..k-1 on the k x k secondary board."""
 
     rule_id = RuleId.R2E
     is_clue_rule = True
 
-    def __init__(self, game_state: GameState) -> None:
+    def __init__(
+        self,
+        game_state: GameState,
+        *,
+        use_deviation: bool = False,
+        use_modulo: bool = False,
+    ) -> None:
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Encrypted [2E] constraint")
+        self.use_deviation = use_deviation
+        self.use_modulo = use_modulo
         sec = game_state.secondary_board
         if sec is not None:
             if sec.rows != sec.cols:
@@ -36,18 +71,20 @@ class Encrypted2EConstraint(RuleConstraint):
                 )
             self.k = sec.cols
         else:
-            self.k = board.rows
+            self.k = 3 if use_modulo else board.rows
 
-        self.clues: list[tuple[int, int]] = []
-        self.numeric_clues: list[tuple[int, int]] = []
+        self.clues: list[tuple[int, int, list[int]]] = []
+        self.numeric_clues: list[tuple[int, int, list[int]]] = []
         present: set[int] = set()
         rows, cols = board.rows, board.cols
+        max_num = 2 if use_modulo else 8
         for r in range(rows):
             for c in range(cols):
                 cell = board.cell(r, c)
                 if cell.state != CellState.CLUE:
                     continue
                 idx = r * cols + c
+                scope = _clue_scope(rows, cols, r, c, use_deviation)
                 if cell.clue_letter:
                     if len(cell.clue_letter) != 1:
                         raise UnsatisfiableBoardError(
@@ -58,14 +95,14 @@ class Encrypted2EConstraint(RuleConstraint):
                         raise UnsatisfiableBoardError(
                             f"Encrypted [2E] letter {cell.clue_letter!r} at ({r}, {c}) out of range for k={self.k}"
                         )
-                    self.clues.append((idx, li))
+                    self.clues.append((idx, li, scope))
                     present.add(li)
                 elif cell.clue_value is not None:
-                    if not (0 <= cell.clue_value <= 8):
+                    if not (0 <= cell.clue_value <= max_num):
                         raise UnsatisfiableBoardError(
                             f"Encrypted [2E] numeric clue {cell.clue_value} at ({r}, {c}) out of range"
                         )
-                    self.numeric_clues.append((idx, cell.clue_value))
+                    self.numeric_clues.append((idx, cell.clue_value, scope))
                 else:
                     raise UnsatisfiableBoardError(
                         f"Encrypted [2E] clue at ({r}, {c}) missing clue_letter/clue_value (raw_text={cell.raw_text!r})"
@@ -82,33 +119,35 @@ class Encrypted2EConstraint(RuleConstraint):
 
         vals = state.vals
         sec = state.sec_vals
-        neigh8 = state.neigh8
+        use_modulo = self.use_modulo
 
-        for idx, target in self.numeric_clues:
+        for _idx, target, scope in self.numeric_clues:
             m = 0
             u = 0
-            for nb in neigh8[idx]:
+            for nb in scope:
                 v = vals[nb]
                 if v == MINE:
                     m += 1
                 elif v == UNKNOWN:
                     u += 1
-            if m > target or m + u < target:
+            valid = _matching_counts(m, u, target, use_modulo)
+            if not valid:
                 return False
             if u > 0:
-                if m == target:
-                    for nb in neigh8[idx]:
+                lo, hi = valid[0], valid[-1]
+                if m == hi:
+                    for nb in scope:
                         if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
                             return False
-                elif m + u == target:
-                    for nb in neigh8[idx]:
+                elif m + u == lo:
+                    for nb in scope:
                         if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
                             return False
 
-        for idx, l_col in self.clues:
+        for _idx, l_col, scope in self.clues:
             m = 0
             u = 0
-            for nb in neigh8[idx]:
+            for nb in scope:
                 v = vals[nb]
                 if v == MINE:
                     m += 1
@@ -116,34 +155,37 @@ class Encrypted2EConstraint(RuleConstraint):
                     u += 1
 
             # Prune impossible digit assignments for letter l_col
-            allowed: list[int] = []
+            allowed_counts: set[int] = set()
+            has_allowed_digit = False
             for d in range(k):
                 sidx = d * k + l_col
-                if d < m or d > m + u:
+                counts_d = _matching_counts(m, u, d, use_modulo)
+                if not counts_d:
                     if sec[sidx] == MINE:
                         return False
                     if sec[sidx] == UNKNOWN:
                         if not state.assign_sec(sidx, SAFE):
                             return False
                 elif sec[sidx] != SAFE:
-                    allowed.append(d)
+                    has_allowed_digit = True
+                    allowed_counts.update(counts_d)
 
-            if not allowed:
+            if not has_allowed_digit or not allowed_counts:
                 return False
-            lo_d = allowed[0]
-            hi_d = allowed[-1]
-            if m > hi_d or m + u < lo_d:
+            lo_c = min(allowed_counts)
+            hi_c = max(allowed_counts)
+            if m > hi_c or m + u < lo_c:
                 return False
             if u == 0:
-                if m not in allowed:
+                if m not in allowed_counts:
                     return False
                 continue
-            if m == hi_d:
-                for nb in neigh8[idx]:
+            if m == hi_c:
+                for nb in scope:
                     if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
                         return False
-            elif m + u == lo_d:
-                for nb in neigh8[idx]:
+            elif m + u == lo_c:
+                for nb in scope:
                     if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
                         return False
 
@@ -161,13 +203,17 @@ class Encrypted2EConstraint(RuleConstraint):
                 if sec[base + l_col] == MINE:
                     letter_to_digit[l_col] = d
         vals = state.vals
-        neigh8 = state.neigh8
-        for idx, target in self.numeric_clues:
-            actual = sum(1 for nb in neigh8[idx] if vals[nb] == MINE)
+        use_modulo = self.use_modulo
+        for _idx, target, scope in self.numeric_clues:
+            actual = sum(1 for nb in scope if vals[nb] == MINE)
+            if use_modulo:
+                actual %= 3
             if actual != target:
                 return False
-        for idx, l_col in self.clues:
-            actual = sum(1 for nb in neigh8[idx] if vals[nb] == MINE)
+        for _idx, l_col, scope in self.clues:
+            actual = sum(1 for nb in scope if vals[nb] == MINE)
+            if use_modulo:
+                actual %= 3
             if actual != letter_to_digit[l_col]:
                 return False
         return True
@@ -178,20 +224,19 @@ class Encrypted2EConstraint(RuleConstraint):
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         vals = state.vals
         sec = state.sec_vals
-        neigh8 = state.neigh8
         k = self.k
         best_score = 1000
         best_unks: list[int] = []
-        for idx, _target in self.numeric_clues:
-            unks = [nb for nb in neigh8[idx] if vals[nb] == UNKNOWN]
+        for _idx, _target, scope in self.numeric_clues:
+            unks = [nb for nb in scope if vals[nb] == UNKNOWN]
             if not unks:
                 continue
             score = 10 + len(unks)
             if score < best_score:
                 best_score = score
                 best_unks = unks
-        for idx, l_col in self.clues:
-            unks = [nb for nb in neigh8[idx] if vals[nb] == UNKNOWN]
+        for _idx, l_col, scope in self.clues:
+            unks = [nb for nb in scope if vals[nb] == UNKNOWN]
             if not unks:
                 continue
             allowed = sum(1 for d in range(k) if sec[d * k + l_col] != SAFE)

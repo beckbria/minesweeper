@@ -150,6 +150,7 @@ class Cell:
     colored: bool = False
     dimmed: bool = False
     clue_pair: tuple[int, int] | None = None
+    clue_pair_tokens: tuple[str, str] | None = None
     product_sq: int | None = None
     clue_letter: str | None = None
     liar_marked: bool = False
@@ -198,6 +199,16 @@ class Board:
                         base = f"↕{cell.clue_value}"
                     elif cell.clue_dir == "H" and cell.clue_value is not None:
                         base = f"↔{cell.clue_value}"
+                    elif cell.clue_pair_tokens is not None:
+                        base = "".join(cell.clue_pair_tokens)
+                    elif cell.clue_pair is not None:
+                        pair_str = f"{cell.clue_pair[0]}{cell.clue_pair[1]}"
+                        if cell.liar_marked:
+                            base = f"{pair_str}±"
+                        elif cell.raw_text.endswith("?"):
+                            base = f"{pair_str}?"
+                        else:
+                            base = pair_str
                     elif cell.liar_marked and cell.clue_value is not None:
                         base = f"{cell.clue_value}±"
                     elif cell.clue_letter:

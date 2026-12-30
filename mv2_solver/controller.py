@@ -122,6 +122,16 @@ def _cell_symbol(cell: Cell) -> str:
             base = f"↕{cell.clue_value}"
         elif cell.clue_dir == "H" and cell.clue_value is not None:
             base = f"↔{cell.clue_value}"
+        elif cell.clue_pair_tokens is not None:
+            base = "".join(cell.clue_pair_tokens)
+        elif cell.clue_pair is not None:
+            pair_str = f"{cell.clue_pair[0]}{cell.clue_pair[1]}"
+            if cell.liar_marked:
+                base = f"{pair_str}±"
+            elif cell.raw_text.endswith("?"):
+                base = f"{pair_str}?"
+            else:
+                base = pair_str
         elif cell.liar_marked and cell.clue_value is not None:
             base = f"{cell.clue_value}±"
         elif cell.clue_letter:
@@ -150,6 +160,7 @@ def _diff_boards(prev: Board, curr: Board) -> list[str]:
                 old.state != new.state
                 or old.clue_value != new.clue_value
                 or old.clue_pair != new.clue_pair
+                or old.clue_pair_tokens != new.clue_pair_tokens
                 or old.product_sq != new.product_sq
                 or old.clue_letter != new.clue_letter
                 or old.liar_marked != new.liar_marked

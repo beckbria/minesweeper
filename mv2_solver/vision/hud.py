@@ -273,6 +273,12 @@ def parse_hud(im: Image.Image) -> HudInfo:
             has_coloring = True
         if not rules:
             rules.extend(tag_rules)
+        else:
+            # Merge any 2-prefixed MV2 rules from the bottom-left tag so 3+ rule
+            # HUDs (e.g. +&) that wrap below y=0.21h never drop a rule.
+            for tr in tag_rules:
+                if tr.value.startswith("2") and tr not in rules:
+                    rules.append(tr)
         puzzle_id = tag.split(" ")[0]
         sm = _TAG_SPEC_RE.search(tag)
         if sm:

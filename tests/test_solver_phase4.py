@@ -647,6 +647,75 @@ class TestPhase4PlaythroughsAndGuards(unittest.TestCase):
             self.assertFalse(to)
             self.assertIsNone(w, f"Move {mv} had counterexample witness!")
 
+    def test_2l_initial_undecided_board_6x6(self) -> None:
+        # Exact initial [2L]6x12-14-266 state: all 8 clues have '?' (undecided) superscripts
+        clues = {
+            (0, 0): 1,
+            (1, 0): 1, (1, 3): 3, (1, 4): 6,
+            (2, 0): 2,
+            (3, 1): 3, (3, 2): 1,
+            (5, 1): 2,
+        }
+        hidden = {(0, 1), (3, 4), (4, 0), (4, 1), (5, 0), (5, 2)}
+        pcells: list[list[Cell]] = []
+        scells: list[list[Cell]] = []
+        for r in range(6):
+            prow: list[Cell] = []
+            srow: list[Cell] = []
+            for c in range(6):
+                if (r, c) in clues:
+                    v = clues[(r, c)]
+                    prow.append(
+                        Cell(r, c, CellState.CLUE, clue_value=v, raw_text=f"{v}?", liar_marked=False)
+                    )
+                elif (r, c) in hidden:
+                    prow.append(Cell(r, c, CellState.HIDDEN_CLUE, raw_text="?"))
+                else:
+                    prow.append(Cell(r, c, CellState.UNREVEALED))
+                if (r, c) in hidden:
+                    srow.append(Cell(r, c, CellState.SECONDARY_REJECTED, raw_text="X"))
+                else:
+                    srow.append(Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text="."))
+            pcells.append(prow)
+            scells.append(srow)
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2L],
+                total_mines=14,
+                remaining_mines=14,
+                remaining_cells=22,
+            ),
+            board=Board(6, 6, pcells),
+            secondary_board=Board(6, 6, scells),
+        )
+        ascii_board = gs.board.to_ascii()
+        self.assertIn("1?", ascii_board)
+        self.assertIn("6?", ascii_board)
+        self.assertNotIn("±", ascii_board)
+
+        solver = SolverEngine(default_node_limit=100_000)
+        moves = solver.find_forced_moves(gs, find_all=True)
+        self.assertEqual(len(moves), 41)
+        sec_locks = {(m.row, m.col) for m in moves if m.action == Action.SECONDARY_LOCK}
+        self.assertEqual(sec_locks, {(0, 0), (1, 4), (3, 2), (5, 1)})
+
+        sstate, cons = solver._init_state(gs)
+        for mv in moves:
+            if mv.board_target == "primary":
+                alt = SAFE if mv.action == Action.FLAG else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, assumptions=[(mv.row * 6 + mv.col, alt)]
+                )
+            else:
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, sec_assumptions=[(mv.row * 6 + mv.col, alt)]
+                )
+            self.assertFalse(to)
+            self.assertIsNone(w, f"Move {mv} had counterexample witness!")
+
     def test_guards_and_error_handling(self) -> None:
         # Conflicting [2E][2L]
         gs_dual = _make_2e_state([RuleId.R2L], 5, 5, set(), set(), [0, 1, 2, 3, 4])

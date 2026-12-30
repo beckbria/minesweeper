@@ -127,7 +127,11 @@ def _cell_symbol(cell: Cell) -> str:
         elif cell.clue_letter:
             base = cell.clue_letter
         elif cell.clue_value is not None:
-            base = str(cell.clue_value)
+            base = (
+                f"{cell.clue_value}?"
+                if cell.raw_text.endswith("?")
+                else str(cell.clue_value)
+            )
         else:
             base = cell.raw_text or "C"
         return f"{base}_{cell.cell_rule.value}" if cell.cell_rule is not None else base

@@ -259,6 +259,46 @@ def _extract_hash_subscript_and_main(
     return sub_crop, main_tight
 
 
+def _classify_2l_superscript(sup_img: Image.Image) -> str:
+    """Distinguish a [2L] upper-right superscript: '±' (locked liar) vs '?' (undecided)."""
+    sw, sh = sup_img.size
+    if sw <= 1 or sh <= 1:
+        return ""
+    raw = sup_img.tobytes()
+    peak = max(raw)
+    if peak <= 0:
+        return ""
+    thresh = peak * 0.35
+    bot_y0 = max(0, int(sh * 0.75))
+    bot_max_w = (
+        max(
+            sum(1 for x in range(sw) if raw[y * sw + x] > thresh)
+            for y in range(bot_y0, sh)
+        )
+        / sw
+    )
+    mid_y0 = int(sh * 0.20)
+    mid_y1 = max(mid_y0 + 1, int(sh * 0.60))
+    mid_max_w = (
+        max(
+            sum(1 for x in range(sw) if raw[y * sw + x] > thresh)
+            for y in range(mid_y0, mid_y1)
+        )
+        / sw
+    )
+
+    # '±' has two full-width horizontal bars (middle '+' bar and bottom '-' bar).
+    # Check this before '?' template/topology matching because a separated '+' and '-'
+    # also has a horizontal blank gap that mimics '?' topology.
+    if bot_max_w >= 0.75 and mid_max_w >= 0.75:
+        return "±"
+    s_ch, s_sc = recognize_board_glyph(sup_img, allow_radical=False, allow_question=True)
+    # '?' has a narrow bottom dot and matches the '?' glyph template/topology.
+    if (s_ch == "?" and s_sc > 0.35) or bot_max_w < 0.65:
+        return "?"
+    return ""
+
+
 def _classify_cell(
     rgb_im: Image.Image,
     grid: GridGeometry,
@@ -509,7 +549,8 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
-    # Rule [2L] Liar: digit clue with optional upper-right `±` superscript
+    # Rule [2L] Liar: digit clue with optional upper-right `±` (confirmed liar)
+    # or `?` (undecided liar status) superscript
     if is_2l:
         ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
         if ch_q == "?" and score_q > 0.35:
@@ -527,19 +568,32 @@ def _classify_cell(
                 b0, b1 = boxes[0], boxes[1]
                 b0_h = b0[3] - b0[1]
                 b1_h = b1[3] - b1[1]
-                if b1_h <= b0_h * 0.58 and b1[3] <= b0[1] + b0_h * 0.50:
+                if b1_h <= b0_h * 0.68 and b1[3] <= b0[1] + b0_h * 0.50:
                     d_ch, d_sc = recognize_board_glyph(fg_tight.crop(b0), allow_question=False)
                     if d_ch.isdigit() and d_sc > 0.35:
-                        return Cell(
-                            row=r,
-                            col=c,
-                            state=CellState.CLUE,
-                            clue_value=int(d_ch),
-                            raw_text=f"{d_ch}±",
-                            colored=colored,
-                            dimmed=dimmed,
-                            liar_marked=True,
-                        )
+                        sup = _classify_2l_superscript(fg_tight.crop(b1))
+                        if sup == "±":
+                            return Cell(
+                                row=r,
+                                col=c,
+                                state=CellState.CLUE,
+                                clue_value=int(d_ch),
+                                raw_text=f"{d_ch}±",
+                                colored=colored,
+                                dimmed=dimmed,
+                                liar_marked=True,
+                            )
+                        if sup == "?":
+                            return Cell(
+                                row=r,
+                                col=c,
+                                state=CellState.CLUE,
+                                clue_value=int(d_ch),
+                                raw_text=f"{d_ch}?",
+                                colored=colored,
+                                dimmed=dimmed,
+                                liar_marked=False,
+                            )
         ch_d, score_d = recognize_board_glyph(fg_tight, allow_question=False)
         if ch_d.isdigit() and score_d > 0.35:
             return Cell(

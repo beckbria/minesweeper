@@ -304,6 +304,93 @@ class TestVisionBoard(unittest.TestCase):
                         else:
                             self.assertEqual(scell.state, CellState.SECONDARY_REJECTED)
 
+    def test_2l_undecided_question_superscript_not_liar_marked(self) -> None:
+        from PIL import ImageDraw
+
+        from mv2_solver.models import GridGeometry, RuleId
+        from mv2_solver.vision.cell_classifier import classify_board
+        from mv2_solver.vision.glyphs import get_glyph_bank
+
+        bank = get_glyph_bank()
+        by_char = {t.char: t for t in bank.board}
+        sz = bank.size
+
+        def _render_tmpl(ch: str, target_h: int) -> Image.Image:
+            t = by_char[ch]
+            raw = bytes(max(0, min(255, int(round(v * 255)))) for v in t.norm_vec)
+            im = Image.frombytes("L", (sz, sz), raw)
+            target_w = max(2, int(round(t.aspect * target_h)))
+            return im.resize((target_w, target_h), Image.Resampling.BILINEAR)
+
+        def _render_plusminus(w: int, h: int) -> Image.Image:
+            im = Image.new("L", (w, h), 0)
+            draw = ImageDraw.Draw(im)
+            stroke = max(1, h // 5)
+            cx = w // 2
+            # Vertical stem of '+'
+            draw.rectangle((cx - stroke // 2, 0, cx + (stroke - 1) // 2, int(h * 0.65)), fill=255)
+            # Horizontal bar of '+'
+            my = int(h * 0.32)
+            draw.rectangle((0, my - stroke // 2, w - 1, my + (stroke - 1) // 2), fill=255)
+            # Bottom '-' bar
+            draw.rectangle((0, h - stroke, w - 1, h - 1), fill=255)
+            return im
+
+        # Build a 1x9 strip testing digits 0..8 with '?' superscript vs '±' superscript vs plain
+        for cell_sz in (46, 80, 110):
+            with self.subTest(cell_sz=cell_sz):
+                w = cell_sz * 9 + 20
+                h = cell_sz * 3 + 20
+                img = Image.new("RGB", (w, h), (0, 0, 0))
+                x_lines = [10 + i * cell_sz for i in range(10)]
+                y_lines = [10 + r * cell_sz for r in range(4)]
+                grid = GridGeometry(rows=3, cols=9, x_lines=x_lines, y_lines=y_lines)
+
+                digit_h = max(16, int(cell_sz * 0.50))
+                q_h = max(10, int(digit_h * 0.55))
+                pm_h = max(9, int(digit_h * 0.42))
+                pm_w = max(8, int(pm_h * 0.85))
+                q_glyph = _render_tmpl("?", q_h)
+                pm_glyph = _render_plusminus(pm_w, pm_h)
+
+                for c in range(9):
+                    d_glyph = _render_tmpl(str(c), digit_h)
+                    dw, dh = d_glyph.size
+                    for r, sup_kind in ((0, "?"), (1, "±"), (2, "")):
+                        rect = grid.cell_rect(r, c)
+                        dx = rect.x + (rect.w - dw) // 2 - (4 if sup_kind else 0)
+                        dy = rect.y + (rect.h - dh) // 2 + (3 if sup_kind else 0)
+                        img.paste((255, 255, 255), (dx, dy), d_glyph)
+                        if sup_kind == "?":
+                            sx = min(rect.x + rect.w - q_glyph.size[0] - 4, dx + dw + max(3, cell_sz // 12))
+                            sy = max(rect.y + 4, dy - q_h // 2)
+                            img.paste((255, 255, 255), (sx, sy), q_glyph)
+                        elif sup_kind == "±":
+                            sx = min(rect.x + rect.w - pm_w - 4, dx + dw + max(3, cell_sz // 12))
+                            sy = max(rect.y + 4, dy - pm_h // 2)
+                            img.paste((255, 255, 255), (sx, sy), pm_glyph)
+
+                board = classify_board(img, grid, has_coloring=False, rules=[RuleId.R2L])
+                for c in range(9):
+                    # Row 0: d? (undecided) must NOT be liar_marked
+                    c_q = board.cell(0, c)
+                    self.assertEqual(c_q.state, CellState.CLUE)
+                    self.assertEqual(c_q.clue_value, c)
+                    self.assertFalse(c_q.liar_marked, f"digit {c}? wrongly marked as liar")
+                    self.assertEqual(c_q.raw_text, f"{c}?")
+                    # Row 1: d± (confirmed liar) MUST be liar_marked
+                    c_pm = board.cell(1, c)
+                    self.assertEqual(c_pm.state, CellState.CLUE)
+                    self.assertEqual(c_pm.clue_value, c)
+                    self.assertTrue(c_pm.liar_marked, f"digit {c}± missed liar_marked")
+                    self.assertEqual(c_pm.raw_text, f"{c}±")
+                    # Row 2: plain d (confirmed truth-teller) must NOT be liar_marked
+                    c_plain = board.cell(2, c)
+                    self.assertEqual(c_plain.state, CellState.CLUE)
+                    self.assertEqual(c_plain.clue_value, c)
+                    self.assertFalse(c_plain.liar_marked)
+                    self.assertEqual(c_plain.raw_text, str(c))
+
     def test_2e_encrypted_glyph_digits_and_letters(self) -> None:
         from mv2_solver.models import RuleId
         from mv2_solver.vision.board_detector import detect_grids, normalize_canvas

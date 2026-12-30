@@ -377,30 +377,59 @@ class TripletTConstraint(RuleConstraint):
 
     def __init__(self, rows: int, cols: int) -> None:
         self.triples = _all_triples(rows, cols)
+        # Precompute (step, valid_start_mask) for O(1) bitmask propagation across 4 directions
+        dir_specs: list[tuple[int, int]] = []
+        for dr, dc in ((0, 1), (1, 0), (1, 1), (1, -1)):
+            step = dr * cols + dc
+            if step <= 0:
+                continue
+            vmask = 0
+            for r in range(rows):
+                r2 = r + 2 * dr
+                if not (0 <= r2 < rows):
+                    continue
+                base = r * cols
+                for c in range(cols):
+                    c2 = c + 2 * dc
+                    if 0 <= c2 < cols:
+                        vmask |= 1 << (base + c)
+            if vmask:
+                dir_specs.append((step, vmask))
+        self._dir_specs: tuple[tuple[int, int], ...] = tuple(dir_specs)
 
     def propagate(self, state: SolverState) -> bool:
-        vals = state.vals
-        for a, b, c in self.triples:
-            va, vb, vc = vals[a], vals[b], vals[c]
-            m = (va == MINE) + (vb == MINE) + (vc == MINE)
-            if m == 3:
+        mm = state.mine_mask
+        if mm == 0:
+            return True
+        um = state.all_mask ^ mm ^ state.safe_mask
+        forced = 0
+        for step, vmask in self._dir_specs:
+            step2 = step + step
+            m1 = mm >> step
+            m2 = mm >> step2
+            if mm & m1 & m2 & vmask:
                 return False
-            if m == 2:
-                if va == UNKNOWN:
-                    if not state.assign(a, SAFE):
-                        return False
-                elif vb == UNKNOWN:
-                    if not state.assign(b, SAFE):
-                        return False
-                elif vc == UNKNOWN:
-                    if not state.assign(c, SAFE):
-                        return False
+            if um:
+                u1 = um >> step
+                u2 = um >> step2
+                forced |= (
+                    (um & m1 & m2 & vmask)
+                    | ((mm & u1 & m2 & vmask) << step)
+                    | ((mm & m1 & u2 & vmask) << step2)
+                )
+        while forced:
+            lsb = forced & -forced
+            if not state.assign(lsb.bit_length() - 1, SAFE):
+                return False
+            forced ^= lsb
         return True
 
     def check_complete(self, state: SolverState) -> bool:
-        vals = state.vals
-        for a, b, c in self.triples:
-            if vals[a] == MINE and vals[b] == MINE and vals[c] == MINE:
+        mm = state.mine_mask
+        if mm == 0:
+            return True
+        for step, vmask in self._dir_specs:
+            if mm & (mm >> step) & (mm >> (step + step)) & vmask:
                 return False
         return True
 

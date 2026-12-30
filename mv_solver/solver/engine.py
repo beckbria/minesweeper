@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+
 from mv_solver.models import Action, CellState, GameState, Move, RuleId
 from mv_solver.solver.base import (
     MINE,
@@ -12,6 +14,7 @@ from mv_solver.solver.base import (
     UnsatisfiableBoardError,
 )
 from mv_solver.solver.rules import build_constraints
+from mv_solver.solver.symmetry import compute_board_symmetries
 
 
 class SolverEngine:
@@ -154,7 +157,9 @@ class SolverEngine:
 
     @staticmethod
     def _choose_branch_var(
-        state: SolverState, constraints: list[RuleConstraint]
+        state: SolverState,
+        constraints: list[RuleConstraint],
+        cell_rank: list[int] | None = None,
     ) -> tuple[str, int]:
         # 1. Rule-provided secondary variable hints (e.g. tightest 2E letter or 2L liar row/col)
         if state.sec_unknown_count > 0:
@@ -167,24 +172,48 @@ class SolverEngine:
 
         # 2. Rule-provided primary variable hints
         if state.unknown_count > 0:
+            vals = state.vals
             for cons in constraints:
                 cands = cons.priority_branch_candidates(state)
                 if cands:
-                    for idx in cands:
-                        if state.vals[idx] == UNKNOWN:
-                            return ("pri", idx)
+                    if cell_rank is None:
+                        for idx in cands:
+                            if vals[idx] == UNKNOWN:
+                                return ("pri", idx)
+                    else:
+                        best_c = -1
+                        best_r = 1_000_000
+                        for idx in cands:
+                            if vals[idx] == UNKNOWN:
+                                rk = cell_rank[idx]
+                                if rk < best_r:
+                                    best_r = rk
+                                    best_c = idx
+                        if best_c >= 0:
+                            return ("pri", best_c)
 
             # 3. Fallback primary: highest already-assigned 4-neighbor degree
+            #    (ties broken by `cell_rank` when provided, else lowest index)
             best_idx = -1
             best_deg = -1
-            vals = state.vals
+            best_rank = 1_000_000
             neigh4 = state.neigh4
-            for i in range(state.n):
-                if vals[i] == UNKNOWN:
-                    deg = sum(1 for nb in neigh4[i] if vals[nb] != UNKNOWN)
-                    if deg > best_deg:
-                        best_deg = deg
-                        best_idx = i
+            if cell_rank is None:
+                for i in range(state.n):
+                    if vals[i] == UNKNOWN:
+                        deg = sum(1 for nb in neigh4[i] if vals[nb] != UNKNOWN)
+                        if deg > best_deg:
+                            best_deg = deg
+                            best_idx = i
+            else:
+                for i in range(state.n):
+                    if vals[i] == UNKNOWN:
+                        deg = sum(1 for nb in neigh4[i] if vals[nb] != UNKNOWN)
+                        rk = cell_rank[i]
+                        if deg > best_deg or (deg == best_deg and rk < best_rank):
+                            best_deg = deg
+                            best_rank = rk
+                            best_idx = i
             if best_idx >= 0:
                 return ("pri", best_idx)
 
@@ -195,6 +224,67 @@ class SolverEngine:
 
         return ("", -1)
 
+    @staticmethod
+    def _build_diverse_ranks(
+        rows: int, cols: int, sym_perms: list[list[int]]
+    ) -> list[list[int]]:
+        """Build clean sweep-line rank tables for diverse witness seeding.
+
+        Uses axis-aligned sweep orders (reversed row-major, column-major,
+        reversed column-major, and horizontally mirrored row-major) so DFS
+        maintains a clean sweep-line frontier for connectivity/packing rules.
+        Skips sweeps whose starting corner is already in `(0, 0)`'s symmetry
+        orbit, since `sym_perms` already produces those witnesses from `witness0`.
+        """
+        n = rows * cols
+        covered = {perm[0] for perm in sym_perms}
+        # Candidate sweep generators: (start_corner_idx, sort_key_fn)
+        sweeps = [
+            ((rows - 1) * cols + (cols - 1), lambda r, c: (rows - 1 - r, cols - 1 - c)),
+            (cols - 1, lambda r, c: (r, cols - 1 - c)),
+            ((rows - 1) * cols, lambda r, c: (cols - 1 - c, rows - 1 - r)),
+            (0, lambda r, c: (c, r)),
+        ]
+        ranks: list[list[int]] = []
+        for corner, key_fn in sweeps:
+            if corner != 0 and corner in covered:
+                continue
+            # Only add transpose sweep `(c, r)` if transpose isn't already a symmetry
+            if corner == 0 and any(perm[1] == cols for perm in sym_perms):
+                continue
+            order = sorted(range(n), key=lambda i: key_fn(i // cols, i % cols))
+            rk = [0] * n
+            for pos, idx in enumerate(order):
+                rk[idx] = pos
+            ranks.append(rk)
+            for perm in sym_perms:
+                covered.add(perm[corner])
+        return ranks
+
+    @staticmethod
+    def _build_frontier_distances(
+        rows: int, cols: int, initial_assigned: list[int], neigh8: list[list[int]]
+    ) -> tuple[list[int], list[int]]:
+        """Compute 8-connected BFS distance from initially revealed/flagged cells."""
+        n = rows * cols
+        INF = 10_000
+        dist = [INF] * n
+        adj_known = [0] * n
+        q: deque[int] = deque()
+        for idx in initial_assigned:
+            dist[idx] = 0
+            q.append(idx)
+            for nb in neigh8[idx]:
+                adj_known[nb] += 1
+        while q:
+            cur = q.popleft()
+            nd = dist[cur] + 1
+            for nb in neigh8[cur]:
+                if dist[nb] > nd:
+                    dist[nb] = nd
+                    q.append(nb)
+        return dist, adj_known
+
     def solve_feasibility_full(
         self,
         state: SolverState,
@@ -203,6 +293,7 @@ class SolverEngine:
         sec_assumptions: list[tuple[int, int]] | None = None,
         node_limit: int | None = None,
         prefer_val: int = MINE,
+        cell_rank: list[int] | None = None,
     ) -> tuple[tuple[list[int], list[int]] | None, bool]:
         """Search for one valid complete assignment `(primary_vals, sec_vals)`.
 
@@ -242,7 +333,7 @@ class SolverEngine:
                     return (state.snapshot(), state.snapshot_sec())
                 return None
 
-            kind, var = self._choose_branch_var(state, constraints)
+            kind, var = self._choose_branch_var(state, constraints, cell_rank=cell_rank)
             if var < 0:
                 return None
 
@@ -371,6 +462,14 @@ class SolverEngine:
         prefer_safe = any(c.prefer_safe_branching for c in constraints)
         init_prefer_val = SAFE if prefer_safe else MINE
 
+        # Compute exact D4 symmetry subgroup preserving active rules and current board state
+        sym_perms = (
+            compute_board_symmetries(game_state)
+            if state.sec_n == 0
+            else [list(range(state.n))]
+        )
+        has_sym = len(sym_perms) > 1
+
         # Find initial witness solution
         witness0, timed_out = self.solve_feasibility_full(
             state, constraints, node_limit=node_limit, prefer_val=init_prefer_val
@@ -385,6 +484,44 @@ class SolverEngine:
         cand_pri_safe = {u for u in unknown_pri if w0_pri[u] == SAFE}
         cand_sec_lock = {u for u in unknown_sec if w0_sec[u] == MINE}
         cand_sec_rej = {u for u in unknown_sec if w0_sec[u] == SAFE}
+
+        def intersect_witness(ap: list[int], asec: list[int]) -> None:
+            nonlocal cand_pri_mine, cand_pri_safe, cand_sec_lock, cand_sec_rej
+            if has_sym:
+                cand_pri_mine = {
+                    x for x in cand_pri_mine if all(ap[perm[x]] == MINE for perm in sym_perms)
+                }
+                cand_pri_safe = {
+                    x for x in cand_pri_safe if all(ap[perm[x]] == SAFE for perm in sym_perms)
+                }
+            else:
+                cand_pri_mine = {x for x in cand_pri_mine if ap[x] == MINE}
+                cand_pri_safe = {x for x in cand_pri_safe if ap[x] == SAFE}
+            if cand_sec_lock:
+                cand_sec_lock = {x for x in cand_sec_lock if asec[x] == MINE}
+            if cand_sec_rej:
+                cand_sec_rej = {x for x in cand_sec_rej if asec[x] == SAFE}
+
+        # Free witness multiplication across board symmetries
+        if has_sym:
+            intersect_witness(w0_pri, w0_sec)
+
+        # Diverse witness seeding to quickly eliminate unconstrained cells on sparse boards
+        eff_limit = node_limit if node_limit is not None else self.default_node_limit
+        if len(cand_pri_mine) + len(cand_pri_safe) >= 8:
+            seed_limit = min(200, max(60, eff_limit // 50))
+            for seed_rank in self._build_diverse_ranks(board.rows, cols, sym_perms):
+                if len(cand_pri_mine) + len(cand_pri_safe) < 4:
+                    break
+                sw, sto = self.solve_feasibility_full(
+                    state,
+                    constraints,
+                    node_limit=seed_limit,
+                    prefer_val=init_prefer_val,
+                    cell_rank=seed_rank,
+                )
+                if not sto and sw is not None:
+                    intersect_witness(sw[0], sw[1])
 
         cheap, expensive = self._split_constraints(constraints)
 
@@ -442,12 +579,18 @@ class SolverEngine:
                             )
                             forced_sec.add(se)
 
-        def frontier_key(idx: int) -> tuple[int, int]:
-            has_revealed = any(
-                board.cell(nb // cols, nb % cols).state != CellState.UNREVEALED
-                for nb in state.neigh8[idx]
-            )
-            return (0 if has_revealed else 1, idx)
+        initial_assigned = [
+            r * cols + c
+            for r in range(board.rows)
+            for c in range(cols)
+            if board.cell(r, c).state != CellState.UNREVEALED
+        ]
+        bfs_dist, adj_known = self._build_frontier_distances(
+            board.rows, cols, initial_assigned, state.neigh8
+        )
+
+        def frontier_key(idx: int) -> tuple[int, int, int]:
+            return (bfs_dist[idx], -adj_known[idx], idx)
 
         for u in sorted(unknown_pri, key=frontier_key):
             if state.vals[u] != UNKNOWN:
@@ -464,36 +607,47 @@ class SolverEngine:
                 constraints,
                 assumptions=[(u, alt_val)],
                 node_limit=node_limit,
-                prefer_val=SAFE if prefer_safe else alt_val,
+                prefer_val=init_prefer_val,
             )
             if alt_to:
-                cand_pri_mine.discard(u)
-                cand_pri_safe.discard(u)
+                if has_sym:
+                    for perm in sym_perms:
+                        v = perm[u]
+                        cand_pri_mine.discard(v)
+                        cand_pri_safe.discard(v)
+                else:
+                    cand_pri_mine.discard(u)
+                    cand_pri_safe.discard(u)
                 continue
             if alt_w is not None:
-                ap, asec = alt_w
-                cand_pri_mine = {x for x in cand_pri_mine if ap[x] == MINE}
-                cand_pri_safe = {x for x in cand_pri_safe if ap[x] == SAFE}
-                cand_sec_lock = {x for x in cand_sec_lock if asec[x] == MINE}
-                cand_sec_rej = {x for x in cand_sec_rej if asec[x] == SAFE}
+                intersect_witness(alt_w[0], alt_w[1])
             else:
-                if u not in forced_pri:
-                    r, c = divmod(u, cols)
-                    forced_moves.append(
-                        Move(
-                            row=r,
-                            col=c,
-                            action=action,
-                            board_target="primary",
-                            reason="Proven by refutation",
-                        )
-                    )
-                    forced_pri.add(u)
-                cand_pri_mine.discard(u)
-                cand_pri_safe.discard(u)
+                orbit = (
+                    sorted({perm[u] for perm in sym_perms})
+                    if has_sym
+                    else [u]
+                )
+                for v in orbit:
+                    if v not in forced_pri:
+                        r, c = divmod(v, cols)
+                        if board.cell(r, c).state == CellState.UNREVEALED:
+                            forced_moves.append(
+                                Move(
+                                    row=r,
+                                    col=c,
+                                    action=action,
+                                    board_target="primary",
+                                    reason="Proven by refutation",
+                                )
+                            )
+                            forced_pri.add(v)
+                    cand_pri_mine.discard(v)
+                    cand_pri_safe.discard(v)
                 if not find_all:
                     return self._sort_moves(forced_moves)
-                assert_proven_and_harvest("pri", u, forced_val)
+                for v in orbit:
+                    if state.vals[v] == UNKNOWN:
+                        assert_proven_and_harvest("pri", v, forced_val)
 
         for sidx in unknown_sec:
             if state.sec_vals[sidx] != UNKNOWN:
@@ -510,18 +664,14 @@ class SolverEngine:
                 constraints,
                 sec_assumptions=[(sidx, alt_val)],
                 node_limit=node_limit,
-                prefer_val=SAFE if prefer_safe else alt_val,
+                prefer_val=init_prefer_val,
             )
             if alt_to:
                 cand_sec_lock.discard(sidx)
                 cand_sec_rej.discard(sidx)
                 continue
             if alt_w is not None:
-                ap, asec = alt_w
-                cand_pri_mine = {x for x in cand_pri_mine if ap[x] == MINE}
-                cand_pri_safe = {x for x in cand_pri_safe if ap[x] == SAFE}
-                cand_sec_lock = {x for x in cand_sec_lock if asec[x] == MINE}
-                cand_sec_rej = {x for x in cand_sec_rej if asec[x] == SAFE}
+                intersect_witness(alt_w[0], alt_w[1])
             else:
                 if sidx not in forced_sec:
                     r, c = divmod(sidx, sec_cols)

@@ -708,6 +708,290 @@ class TestPhase3PlaythroughsAndGuards(unittest.TestCase):
                     checked += 1
         self.assertGreater(checked, 200)
 
+    def test_2a_8x8_26_887_regression(self) -> None:
+        """Regression for [2A]8x8-26-887: (3,4) (row 4 col 5, 1-indexed) is forced SAFE."""
+
+        def parse_board(
+            text: str, total_mines: int, rem_mines: int, rem_cells: int
+        ) -> GameState:
+            lines = [ln.strip().split() for ln in text.strip().splitlines() if ln.strip()]
+            rows, cols = len(lines), len(lines[0])
+            cells: list[list[Cell]] = []
+            for r, toks in enumerate(lines):
+                row: list[Cell] = []
+                for c, s in enumerate(toks):
+                    if s == ".":
+                        row.append(Cell(r, c, CellState.UNREVEALED))
+                    elif s == "F":
+                        row.append(Cell(r, c, CellState.FLAG))
+                    elif s == "?":
+                        row.append(Cell(r, c, CellState.HIDDEN_CLUE))
+                    else:
+                        row.append(Cell(r, c, CellState.CLUE, clue_value=int(s)))
+                cells.append(row)
+            return GameState(
+                status=GameStatus.PLAYING,
+                dialog=DialogInfo(),
+                hud=HudInfo(
+                    rules=[RuleId.R2A],
+                    total_mines=total_mines,
+                    remaining_mines=rem_mines,
+                    remaining_cells=rem_cells,
+                ),
+                board=Board(rows, cols, cells),
+            )
+
+        solver = SolverEngine(default_node_limit=50_000)
+
+        gs_initial = parse_board(
+            """
+            . . . . . . . .
+            . . . . . . . .
+            . . . . ? . . .
+            8 . . 2 . . . .
+            . . 8 . . . . 5
+            6 . . . . . 5 .
+            ? . . . . 2 . .
+            . . . . . . . .
+            """,
+            total_mines=26,
+            rem_mines=26,
+            rem_cells=55,
+        )
+        moves_init = {
+            (m.action, m.row, m.col)
+            for m in solver.find_forced_moves(gs_initial, find_all=True)
+        }
+        self.assertEqual(
+            moves_init,
+            {
+                (Action.REVEAL, 2, 3),
+                (Action.REVEAL, 3, 4),
+                (Action.FLAG, 5, 1),
+            },
+        )
+
+        gs_post_step1 = parse_board(
+            """
+            . . . . . . . .
+            . . . . . . . .
+            . . . ? ? . . .
+            8 . . 2 . . . .
+            . . 8 . . . . 5
+            6 F . . . . 5 .
+            ? . . . . 2 . .
+            . . . . . . . .
+            """,
+            total_mines=26,
+            rem_mines=25,
+            rem_cells=53,
+        )
+        moves_post = {
+            (m.action, m.row, m.col)
+            for m in solver.find_forced_moves(gs_post_step1, find_all=True)
+        }
+        self.assertEqual(moves_post, {(Action.REVEAL, 3, 4)})
+
+        # Verify (3, 4) = MINE is refuted immediately by propagation (0 DFS nodes needed)
+        st, cons = solver._init_state(gs_post_step1)
+        self.assertTrue(st.assign(3 * 8 + 4, MINE))
+        self.assertFalse(solver._propagate_all(st, cons))
+
+    def test_2a_cross_clue_and_component_cap_soundness_fuzz(self) -> None:
+        """Fuzz component-cap, cross-clue, and pocket-cap upper bounds across [2A] variants."""
+        from mv_solver.solver.rules.area_2a import (
+            EncryptedArea2E2AConstraint,
+            LiarArea2L2AConstraint,
+            _build_mine_components,
+            _build_non_safe_pockets,
+            _compute_comp_upper_bounds,
+            _tighten_clue_upper_bound,
+        )
+
+        rng = random.Random(202603)
+        checked_bounds = 0
+        for trial in range(80):
+            rows = cols = rng.choice([5, 6, 7])
+            n = rows * cols
+            mines = {i for i in range(n) if rng.random() < rng.uniform(0.25, 0.55)}
+            st_full = SolverState(rows, cols, total_mines=len(mines))
+            for i in range(n):
+                st_full.assign(i, MINE if i in mines else SAFE)
+            full_cid, full_csz, _ = _build_mine_components(st_full)
+
+            # Compute true area sum at every safe cell
+            safe_cells = [i for i in range(n) if i not in mines]
+            if len(safe_cells) < 3:
+                continue
+            true_area: dict[int, int] = {}
+            for idx in safe_cells:
+                seen = {full_cid[nb] for nb in st_full.neigh4[idx] if full_cid[nb] != -1}
+                true_area[idx] = sum(full_csz[c] for c in seen)
+
+            num_clues = rng.randint(2, min(len(safe_cells), 12))
+            clue_idxs = rng.sample(safe_cells, num_clues)
+            clues = [(idx, true_area[idx]) for idx in clue_idxs]
+
+            # 1. Plain [2A] and [2A][2M] direct bound + propagation soundness
+            for use_mod in (False, True):
+                c_list = [(idx, v % 3) for idx, v in clues] if use_mod else clues
+                cons = Area2AConstraint(c_list, use_modulo=use_mod)
+                for _ in range(3):
+                    st = SolverState(rows, cols, total_mines=len(mines))
+                    for idx, _ in c_list:
+                        st.assign(idx, SAFE)
+                    for i in range(n):
+                        if st.vals[i] == UNKNOWN and rng.random() < rng.uniform(0.15, 0.6):
+                            st.assign(i, MINE if i in mines else SAFE)
+
+                    # Direct check of _compute_comp_upper_bounds & _tighten_clue_upper_bound
+                    if not use_mod:
+                        cid, csz, ccells = _build_mine_components(st)
+                        pid, psizes, pmines, pcaps, _ = _build_non_safe_pockets(st)
+                        recs = []
+                        for idx, target in c_list:
+                            adj = {cid[nb] for nb in st.neigh4[idx] if cid[nb] != -1}
+                            ms = sum(csz[c] for c in adj)
+                            recs.append((idx, adj, ms, target))
+                        cmax = _compute_comp_upper_bounds(
+                            st, recs, cid, csz, ccells, pid, pcaps
+                        )
+                        for c_idx, cells_in_c in enumerate(ccells):
+                            true_final_size = full_csz[full_cid[cells_in_c[0]]]
+                            self.assertLessEqual(true_final_size, cmax[c_idx])
+                        c2c: dict[int, list[int]] = {}
+                        for ci, (idx, *_) in enumerate(recs):
+                            for nb in st.neigh4[idx]:
+                                if st.vals[nb] != SAFE:
+                                    c2c.setdefault(nb, []).append(ci)
+                        for ci, (idx, _adj, _ms, target) in enumerate(recs):
+                            apids = {pid[nb] for nb in st.neigh4[idx] if pid[nb] != -1}
+                            mp = sum(psizes[p] for p in apids)
+                            mir = sum(pmines[p] for p in apids)
+                            mp = min(mp, len(mines) - (st.mine_count - mir))
+                            tight = _tighten_clue_upper_bound(
+                                st, ci, idx, mp, cid, csz, cmax, recs, c2c, pid, pcaps
+                            )
+                            self.assertLessEqual(target, tight)
+                            checked_bounds += 1
+
+                    # Full fixpoint propagation soundness
+                    while True:
+                        st.changed = False
+                        ok = cons.propagate(st)
+                        self.assertTrue(
+                            ok, f"Area2A(mod={use_mod}) falsely refuted true layout on trial {trial}"
+                        )
+                        if not st.changed:
+                            break
+                    for i in range(n):
+                        if st.vals[i] != UNKNOWN:
+                            self.assertEqual(st.vals[i], MINE if i in mines else SAFE)
+
+            # 2. Combined [2L][2A] propagation soundness on square board (when valid liar perm exists)
+            if trial < 30:
+                perm = list(range(rows))
+                rng.shuffle(perm)
+                if all((r * cols + perm[r]) not in mines for r in range(rows)):
+                    liar_set = {r * cols + perm[r] for r in range(rows)}
+                    cells_2l: list[list[Cell]] = []
+                    clue_set = set(clue_idxs)
+                    for r in range(rows):
+                        row_cells: list[Cell] = []
+                        for c in range(cols):
+                            idx = r * cols + c
+                            if idx in clue_set:
+                                actual = true_area[idx]
+                                if idx in liar_set:
+                                    val = actual + 1 if actual == 0 else actual + rng.choice([-1, 1])
+                                else:
+                                    val = actual
+                                row_cells.append(Cell(r, c, CellState.CLUE, clue_value=val))
+                            else:
+                                row_cells.append(Cell(r, c, CellState.UNREVEALED))
+                        cells_2l.append(row_cells)
+                    gs_2l = GameState(
+                        status=GameStatus.PLAYING,
+                        dialog=DialogInfo(),
+                        hud=HudInfo(rules=[RuleId.R2L, RuleId.R2A], total_mines=len(mines)),
+                        board=Board(rows, cols, cells_2l),
+                    )
+                    cons_2l = LiarArea2L2AConstraint(gs_2l)
+                    st_2l = SolverState(
+                        rows, cols, total_mines=len(mines), sec_rows=rows, sec_cols=cols
+                    )
+                    for idx in clue_set:
+                        st_2l.assign(idx, SAFE)
+                    for i in range(n):
+                        if st_2l.vals[i] == UNKNOWN and rng.random() < 0.35:
+                            st_2l.assign(i, MINE if i in mines else SAFE)
+                        if rng.random() < 0.25:
+                            st_2l.assign_sec(i, MINE if i in liar_set else SAFE)
+                    while True:
+                        st_2l.changed = False
+                        self.assertTrue(cons_2l.propagate(st_2l))
+                        if not st_2l.changed:
+                            break
+                    for i in range(n):
+                        if st_2l.vals[i] != UNKNOWN:
+                            self.assertEqual(st_2l.vals[i], MINE if i in mines else SAFE)
+                        if st_2l.sec_vals[i] != UNKNOWN:
+                            self.assertEqual(st_2l.sec_vals[i], MINE if i in liar_set else SAFE)
+
+            # 3. Combined [2E][2A] propagation soundness
+            if trial < 30:
+                k_enc = rows
+                valid_enc_clues = [idx for idx in clue_idxs if true_area[idx] < k_enc]
+                if len(valid_enc_clues) >= 2:
+                    digit_to_letter = list(range(k_enc))
+                    rng.shuffle(digit_to_letter)
+                    sec_true = {
+                        d * k_enc + digit_to_letter[d] for d in range(k_enc)
+                    }
+                    cells_2e: list[list[Cell]] = []
+                    enc_set = set(valid_enc_clues)
+                    for r in range(rows):
+                        row_cells = []
+                        for c in range(cols):
+                            idx = r * cols + c
+                            if idx in enc_set:
+                                letter = chr(ord("A") + digit_to_letter[true_area[idx]])
+                                row_cells.append(Cell(r, c, CellState.CLUE, clue_letter=letter))
+                            else:
+                                row_cells.append(Cell(r, c, CellState.UNREVEALED))
+                        cells_2e.append(row_cells)
+                    gs_2e = GameState(
+                        status=GameStatus.PLAYING,
+                        dialog=DialogInfo(),
+                        hud=HudInfo(rules=[RuleId.R2E, RuleId.R2A], total_mines=len(mines)),
+                        board=Board(rows, cols, cells_2e),
+                    )
+                    cons_2e = EncryptedArea2E2AConstraint(gs_2e)
+                    st_2e = SolverState(
+                        rows, cols, total_mines=len(mines), sec_rows=k_enc, sec_cols=k_enc
+                    )
+                    for idx in enc_set:
+                        st_2e.assign(idx, SAFE)
+                    for i in range(n):
+                        if st_2e.vals[i] == UNKNOWN and rng.random() < 0.35:
+                            st_2e.assign(i, MINE if i in mines else SAFE)
+                    for s in range(k_enc * k_enc):
+                        if rng.random() < 0.25:
+                            st_2e.assign_sec(s, MINE if s in sec_true else SAFE)
+                    while True:
+                        st_2e.changed = False
+                        self.assertTrue(cons_2e.propagate(st_2e))
+                        if not st_2e.changed:
+                            break
+                    for i in range(n):
+                        if st_2e.vals[i] != UNKNOWN:
+                            self.assertEqual(st_2e.vals[i], MINE if i in mines else SAFE)
+                    for s in range(k_enc * k_enc):
+                        if st_2e.sec_vals[s] != UNKNOWN:
+                            self.assertEqual(st_2e.sec_vals[s], MINE if s in sec_true else SAFE)
+
+        self.assertGreater(checked_bounds, 500)
+
 
 if __name__ == "__main__":
     unittest.main()

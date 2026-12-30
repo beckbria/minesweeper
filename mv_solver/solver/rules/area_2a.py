@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from collections import deque
+
 from mv_solver.models import CellState, GameState, RuleId
 from mv_solver.solver.base import (
     MINE,
@@ -129,6 +131,265 @@ def _reachability_upper_bound(
         mines_outside = state.mine_count - mines_in_reach
         max_possible = min(max_possible, state.total_mines - mines_outside)
     return reach, max_possible
+
+
+def _build_non_safe_pockets(
+    state: SolverState,
+) -> tuple[list[int], list[int], list[int], list[int], list[list[int]]]:
+    """Compute 4-connected components of non-SAFE cells and per-pocket area upper bounds."""
+    n = state.n
+    vals = state.vals
+    neigh4 = state.neigh4
+    pocket_id = [-1] * n
+    pocket_sizes: list[int] = []
+    pocket_mines: list[int] = []
+    pocket_cells: list[list[int]] = []
+    for i in range(n):
+        if vals[i] != SAFE and pocket_id[i] == -1:
+            pid = len(pocket_sizes)
+            stack = [i]
+            pocket_id[i] = pid
+            cells: list[int] = []
+            mines = 0
+            while stack:
+                cur = stack.pop()
+                cells.append(cur)
+                if vals[cur] == MINE:
+                    mines += 1
+                for nb in neigh4[cur]:
+                    if vals[nb] != SAFE and pocket_id[nb] == -1:
+                        pocket_id[nb] = pid
+                        stack.append(nb)
+            pocket_sizes.append(len(cells))
+            pocket_mines.append(mines)
+            pocket_cells.append(cells)
+
+    total_mines = state.total_mines
+    mine_count = state.mine_count
+    if total_mines is None:
+        pocket_caps = list(pocket_sizes)
+    else:
+        pocket_caps = [
+            min(sz, total_mines - (mine_count - m))
+            for sz, m in zip(pocket_sizes, pocket_mines)
+        ]
+    return pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_cells
+
+
+def _reachable_adj_cids(
+    state: SolverState,
+    sources: list[int],
+    adj_cids: set[int],
+    comp_id: list[int],
+    budget: int,
+) -> set[int]:
+    """Return subset of `adj_cids` reachable from `sources` using <= `budget` cells outside `adj_cids`.
+
+    Uses 0-1 BFS over non-SAFE cells where cells in `adj_cids` have cost 0 and all
+    other non-SAFE cells have cost 1. Any `c in adj_cids` NOT returned cannot merge
+    with any cell in `sources` without exceeding the clue's slack `budget`.
+    """
+    if budget < 0 or not adj_cids:
+        return set()
+    if budget == 0:
+        return {comp_id[s] for s in sources if comp_id[s] in adj_cids}
+
+    vals = state.vals
+    neigh4 = state.neigh4
+    dist: dict[int, int] = {}
+    dq: deque[int] = deque()
+    for s in sources:
+        if vals[s] == SAFE:
+            continue
+        cost = 0 if comp_id[s] in adj_cids else 1
+        if cost <= budget and cost < dist.get(s, budget + 1):
+            dist[s] = cost
+            if cost == 0:
+                dq.appendleft(s)
+            else:
+                dq.append(s)
+
+    reached: set[int] = set()
+    while dq:
+        cur = dq.popleft()
+        d = dist[cur]
+        cid = comp_id[cur]
+        if cid in adj_cids:
+            reached.add(cid)
+        for nb in neigh4[cur]:
+            if vals[nb] == SAFE:
+                continue
+            nd = d if comp_id[nb] in adj_cids else d + 1
+            if nd <= budget and nd < dist.get(nb, budget + 1):
+                dist[nb] = nd
+                if nd == d:
+                    dq.appendleft(nb)
+                else:
+                    dq.append(nb)
+    return reached
+
+
+def _compute_comp_upper_bounds(
+    state: SolverState,
+    clue_records: list[tuple[int, set[int], int, int]],
+    comp_id: list[int],
+    comp_sizes: list[int],
+    comp_cells: list[list[int]],
+    pocket_id: list[int] | None = None,
+    pocket_caps: list[int] | None = None,
+) -> list[int]:
+    """Compute sound upper bounds on the final size of each existing MINE component."""
+    num_comps = len(comp_sizes)
+    if num_comps == 0:
+        return []
+    vals = state.vals
+    neigh4 = state.neigh4
+    cap_init = state.total_mines if state.total_mines is not None else state.n
+    comp_max = [cap_init] * num_comps
+
+    for cid, cells in enumerate(comp_cells):
+        if pocket_id is not None and pocket_caps is not None:
+            pcap = pocket_caps[pocket_id[cells[0]]]
+            if pcap < comp_max[cid]:
+                comp_max[cid] = pcap
+        if all(vals[nb] != UNKNOWN for cell in cells for nb in neigh4[cell]):
+            if comp_sizes[cid] < comp_max[cid]:
+                comp_max[cid] = comp_sizes[cid]
+
+    for _idx, adj_cids, min_sum, hi in clue_records:
+        if len(adj_cids) == 1:
+            cid = next(iter(adj_cids))
+            if hi < comp_max[cid]:
+                comp_max[cid] = hi
+        elif len(adj_cids) > 1:
+            slack = hi - min_sum
+            for cid in adj_cids:
+                if comp_sizes[cid] + slack < comp_max[cid]:
+                    reached = _reachable_adj_cids(state, comp_cells[cid], adj_cids, comp_id, slack)
+                    unreached_sum = sum(comp_sizes[c2] for c2 in adj_cids if c2 not in reached)
+                    cap = hi - unreached_sum
+                    if cap < comp_max[cid]:
+                        comp_max[cid] = cap
+    return comp_max
+
+
+def _tighten_clue_upper_bound(
+    state: SolverState,
+    ci: int,
+    idx: int,
+    max_possible: int,
+    comp_id: list[int],
+    comp_sizes: list[int],
+    comp_max: list[int],
+    clue_records: list[tuple[int, set[int], int, int]],
+    cell_to_clues: dict[int, list[int]],
+    pocket_id: list[int] | None = None,
+    pocket_caps: list[int] | None = None,
+) -> int:
+    """Tighten a clue's upper bound via component caps, neighbor-clue caps, and pocket caps.
+
+    For a clue's non-SAFE orthogonal neighbors N(q) (|N(q)| <= 4), computes a sound
+    subadditive cover bound over all 2^|N(q)| <= 16 subsets of N(q).
+    """
+    vals = state.vals
+    neigh4 = state.neigh4
+    nbs = [nb for nb in neigh4[idx] if vals[nb] != SAFE]
+    k = len(nbs)
+    if k == 0:
+        return 0
+
+    full = (1 << k) - 1
+    ub = [max_possible] * (1 << k)
+    ub[0] = 0
+    has_tighter = False
+
+    # 1. Per-pocket reachability caps (when non-SAFE pockets are available)
+    if pocket_id is not None and pocket_caps is not None:
+        pid_masks: dict[int, int] = {}
+        for bi, nb in enumerate(nbs):
+            pid = pocket_id[nb]
+            pid_masks[pid] = pid_masks.get(pid, 0) | (1 << bi)
+        if len(pid_masks) > 1:
+            for pid, m in pid_masks.items():
+                pcap = pocket_caps[pid]
+                if pcap < ub[m]:
+                    ub[m] = pcap
+                    has_tighter = True
+
+    # 2. Existing mine component caps (cells in or 4-adjacent to a component cid)
+    touched_cids: set[int] = set()
+    for nb in nbs:
+        c = comp_id[nb]
+        if c != -1:
+            touched_cids.add(c)
+        else:
+            for nb2 in neigh4[nb]:
+                c2 = comp_id[nb2]
+                if c2 != -1:
+                    touched_cids.add(c2)
+    for cid in touched_cids:
+        cap = comp_max[cid]
+        if cap >= max_possible:
+            continue
+        m = 0
+        for bi, nb in enumerate(nbs):
+            if comp_id[nb] == cid or (
+                vals[nb] == UNKNOWN and any(comp_id[nb2] == cid for nb2 in neigh4[nb])
+            ):
+                m |= 1 << bi
+        if m and cap < ub[m]:
+            ub[m] = cap
+            has_tighter = True
+
+    # 3. Cross-clue caps from other clues sharing orthogonal neighbors with `idx`
+    other_cis: set[int] = set()
+    for nb in nbs:
+        for oci in cell_to_clues.get(nb, ()):
+            if oci != ci:
+                other_cis.add(oci)
+    for oci in other_cis:
+        oidx, oadj, omin, ohi = clue_records[oci]
+        if ohi - omin >= max_possible:
+            continue
+        o_nbs = neigh4[oidx]
+        shared: list[int] = []
+        m = 0
+        for bi, nb in enumerate(nbs):
+            if nb in o_nbs:
+                m |= 1 << bi
+                shared.append(nb)
+        if not m:
+            continue
+        if oadj:
+            reached = _reachable_adj_cids(state, shared, oadj, comp_id, ohi - omin)
+            unreached_sum = sum(comp_sizes[c2] for c2 in oadj if c2 not in reached)
+            cap = ohi - unreached_sum
+        else:
+            cap = ohi
+        if cap < ub[m]:
+            ub[m] = cap
+            has_tighter = True
+
+    if not has_tighter:
+        return max_possible
+
+    # Downward monotonicity + subadditive closure on 2^k <= 16 masks
+    for m in range(full, 0, -1):
+        v = ub[m]
+        for bi in range(k):
+            if m & (1 << bi):
+                sub = m ^ (1 << bi)
+                if v < ub[sub]:
+                    ub[sub] = v
+    for m in range(1, full + 1):
+        sub = (m - 1) & m
+        while sub:
+            cand = ub[sub] + ub[m ^ sub]
+            if cand < ub[m]:
+                ub[m] = cand
+            sub = (sub - 1) & m
+
+    return ub[full] if ub[full] < max_possible else max_possible
 
 
 def _clue_frontier_unknowns(
@@ -272,26 +533,101 @@ class Area2AConstraint(RuleConstraint):
 
     def propagate(self, state: SolverState) -> bool:
         neigh4 = state.neigh4
-        comp_id, comp_sizes, comp_cells = _build_mine_components(state)
+        vals = state.vals
         use_modulo = self.use_modulo
         fmask = self.flowers_colored_mask
 
+        # Handle exact-0 clues first so newly-assigned SAFE cells are visible to pocket/cap bounds
+        if not use_modulo:
+            for idx, target in self.clues:
+                if target == 0:
+                    for nb in neigh4[idx]:
+                        if vals[nb] == MINE:
+                            return False
+                        if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
+                            return False
+
+        comp_id, comp_sizes, comp_cells = _build_mine_components(state)
+        if fmask == 0:
+            pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_cells = (
+                _build_non_safe_pockets(state)
+            )
+        else:
+            pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_cells = None
+
+        # Pass 1: per-clue reachability and initial valid area ranges
+        clue_records: list[tuple[int, set[int], int, int]] = []
+        clue_work: list[tuple[int, int, set[int], int, list[int], list[int], int, set[int] | None]] = []
+        total_mines = state.total_mines
+        mine_count = state.mine_count
+
         for idx, target in self.clues:
+            if not use_modulo and target == 0:
+                continue
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
-            if not use_modulo and target == 0:
-                ok, _ = _propagate_area_clue(
-                    state, idx, adj_cids, comp_id, comp_sizes, comp_cells, min_sum, [0], []
-                )
-                if not ok:
-                    return False
-                continue
+            if pocket_id is not None and pocket_sizes is not None and pocket_mines is not None:
+                adj_pids = {pocket_id[nb] for nb in neigh4[idx] if pocket_id[nb] != -1}
+                reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
+                max_possible = reach_len
+                if total_mines is not None:
+                    mines_in_reach = sum(pocket_mines[pid] for pid in adj_pids)
+                    max_possible = min(max_possible, total_mines - (mine_count - mines_in_reach))
+                reach: list[int] = []
+            else:
+                adj_pids = None
+                reach, max_possible = _reachability_upper_bound(state, idx, fmask)
+                reach_len = len(reach)
 
-            reach, max_possible = _reachability_upper_bound(state, idx, fmask)
             if use_modulo:
                 valid = [t for t in range(min_sum, max_possible + 1) if t % 3 == target]
             else:
                 valid = [target] if min_sum <= target <= max_possible else []
+            if not valid:
+                return False
+            clue_records.append((idx, adj_cids, min_sum, valid[-1]))
+            clue_work.append((idx, target, adj_cids, min_sum, valid, reach, max_possible, adj_pids))
+
+        # Pass 2: cross-clue, component-cap, and pocket-cap upper-bound tightening + propagation
+        comp_max = _compute_comp_upper_bounds(
+            state, clue_records, comp_id, comp_sizes, comp_cells, pocket_id, pocket_caps
+        )
+        cell_to_clues: dict[int, list[int]] = {}
+        for ci, (idx, *_rest) in enumerate(clue_records):
+            for nb in neigh4[idx]:
+                if vals[nb] != SAFE:
+                    cell_to_clues.setdefault(nb, []).append(ci)
+
+        for ci, (idx, target, adj_cids, min_sum, valid, reach, max_possible, adj_pids) in enumerate(
+            clue_work
+        ):
+            new_max = _tighten_clue_upper_bound(
+                state,
+                ci,
+                idx,
+                max_possible,
+                comp_id,
+                comp_sizes,
+                comp_max,
+                clue_records,
+                cell_to_clues,
+                pocket_id,
+                pocket_caps,
+            )
+            if new_max < max_possible:
+                max_possible = new_max
+                if use_modulo:
+                    valid = [t for t in valid if t <= max_possible]
+                else:
+                    valid = [target] if min_sum <= target <= max_possible else []
+                if not valid:
+                    return False
+
+            if adj_pids is not None and pocket_sizes is not None and pocket_cells is not None:
+                reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
+                if reach_len == valid[0] and valid[0] > min_sum:
+                    reach = [c for pid in adj_pids for c in pocket_cells[pid]]
+
             ok, topo_changed = _propagate_area_clue(
                 state, idx, adj_cids, comp_id, comp_sizes, comp_cells, min_sum, valid, reach
             )
@@ -399,31 +735,67 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
             return True
 
         neigh4 = state.neigh4
+        vals = state.vals
         sec = state.sec_vals
         comp_id, comp_sizes, comp_cells = _build_mine_components(state)
         use_modulo = self.use_modulo
         fmask = self.flowers_colored_mask
+        if fmask == 0:
+            pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_cells = (
+                _build_non_safe_pockets(state)
+            )
+        else:
+            pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_cells = None
+
+        total_mines = state.total_mines
+        mine_count = state.mine_count
+        clue_records: list[tuple[int, set[int], int, int]] = []
+        # (is_letter, idx, target_or_lcol, adj_cids, min_sum, valid, reach, max_possible, adj_pids, allowed_d)
+        clue_work: list[
+            tuple[
+                bool,
+                int,
+                int,
+                set[int],
+                int,
+                list[int],
+                list[int],
+                int,
+                set[int] | None,
+                set[int] | None,
+            ]
+        ] = []
+
+        def _reach_info(idx: int) -> tuple[list[int], int, set[int] | None]:
+            if pocket_id is not None and pocket_sizes is not None and pocket_mines is not None:
+                adj_pids = {pocket_id[nb] for nb in neigh4[idx] if pocket_id[nb] != -1}
+                mp = sum(pocket_sizes[pid] for pid in adj_pids)
+                if total_mines is not None:
+                    mir = sum(pocket_mines[pid] for pid in adj_pids)
+                    mp = min(mp, total_mines - (mine_count - mir))
+                return [], mp, adj_pids
+            r, mp = _reachability_upper_bound(state, idx, fmask)
+            return r, mp, None
 
         for idx, target in self.numeric_clues:
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
-            reach, max_possible = _reachability_upper_bound(state, idx, fmask)
+            reach, max_possible, adj_pids = _reach_info(idx)
             if use_modulo:
                 valid = [t for t in range(min_sum, max_possible + 1) if t % 3 == target]
             else:
                 valid = [target] if min_sum <= target <= max_possible else []
-            ok, topo_changed = _propagate_area_clue(
-                state, idx, adj_cids, comp_id, comp_sizes, comp_cells, min_sum, valid, reach
-            )
-            if not ok:
+            if not valid:
                 return False
-            if topo_changed:
-                return True
+            clue_records.append((idx, adj_cids, min_sum, valid[-1]))
+            clue_work.append(
+                (False, idx, target, adj_cids, min_sum, valid, reach, max_possible, adj_pids, None)
+            )
 
         for idx, l_col in self.clues:
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
-            reach, max_possible = _reachability_upper_bound(state, idx, fmask)
+            reach, max_possible, adj_pids = _reach_info(idx)
 
             allowed_d: set[int] = set()
             for d in range(k):
@@ -448,6 +820,89 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                 valid = [t for t in range(min_sum, max_possible + 1) if (t % 3) in allowed_d]
             else:
                 valid = sorted(d for d in allowed_d if min_sum <= d <= max_possible)
+            if not valid:
+                return False
+            clue_records.append((idx, adj_cids, min_sum, valid[-1]))
+            clue_work.append(
+                (True, idx, l_col, adj_cids, min_sum, valid, reach, max_possible, adj_pids, allowed_d)
+            )
+
+        comp_max = _compute_comp_upper_bounds(
+            state, clue_records, comp_id, comp_sizes, comp_cells, pocket_id, pocket_caps
+        )
+        cell_to_clues: dict[int, list[int]] = {}
+        for ci, (idx, *_rest) in enumerate(clue_records):
+            for nb in neigh4[idx]:
+                if vals[nb] != SAFE:
+                    cell_to_clues.setdefault(nb, []).append(ci)
+
+        for ci, (
+            is_letter,
+            idx,
+            tag,
+            adj_cids,
+            min_sum,
+            valid,
+            reach,
+            max_possible,
+            adj_pids,
+            allowed_d,
+        ) in enumerate(clue_work):
+            new_max = _tighten_clue_upper_bound(
+                state,
+                ci,
+                idx,
+                max_possible,
+                comp_id,
+                comp_sizes,
+                comp_max,
+                clue_records,
+                cell_to_clues,
+                pocket_id,
+                pocket_caps,
+            )
+            if new_max < max_possible:
+                max_possible = new_max
+                if is_letter:
+                    assert allowed_d is not None
+                    l_col = tag
+                    new_allowed: set[int] = set()
+                    for d in allowed_d:
+                        sidx = d * k + l_col
+                        if use_modulo:
+                            feasible_d = any(
+                                t % 3 == d for t in range(min_sum, max_possible + 1)
+                            )
+                        else:
+                            feasible_d = min_sum <= d <= max_possible
+                        if not feasible_d:
+                            if sec[sidx] == MINE:
+                                return False
+                            if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                                return False
+                        elif sec[sidx] != SAFE:
+                            new_allowed.add(d)
+                    if not new_allowed:
+                        return False
+                    if use_modulo:
+                        valid = [
+                            t for t in range(min_sum, max_possible + 1) if (t % 3) in new_allowed
+                        ]
+                    else:
+                        valid = sorted(d for d in new_allowed if min_sum <= d <= max_possible)
+                else:
+                    if use_modulo:
+                        valid = [t for t in valid if t <= max_possible]
+                    else:
+                        valid = [tag] if min_sum <= tag <= max_possible else []
+                if not valid:
+                    return False
+
+            if adj_pids is not None and pocket_sizes is not None and pocket_cells is not None:
+                reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
+                if reach_len == valid[0] and valid[0] > min_sum:
+                    reach = [c for pid in adj_pids for c in pocket_cells[pid]]
+
             ok, topo_changed = _propagate_area_clue(
                 state, idx, adj_cids, comp_id, comp_sizes, comp_cells, min_sum, valid, reach
             )
@@ -583,11 +1038,45 @@ class LiarArea2L2AConstraint(RuleConstraint):
         comp_id, comp_sizes, comp_cells = _build_mine_components(state)
         use_modulo = self.use_modulo
         fmask = self.flowers_colored_mask
+        if fmask == 0:
+            pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_cells = (
+                _build_non_safe_pockets(state)
+            )
+        else:
+            pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_cells = None
+
+        total_mines = state.total_mines
+        mine_count = state.mine_count
+        clue_records: list[tuple[int, set[int], int, int]] = []
+        clue_work: list[
+            tuple[
+                int,
+                set[int],
+                int,
+                list[int],
+                list[int],
+                list[int],
+                list[int],
+                int,
+                set[int] | None,
+            ]
+        ] = []
 
         for idx, target in self.clues:
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
-            reach, max_possible = _reachability_upper_bound(state, idx, fmask)
+            if pocket_id is not None and pocket_sizes is not None and pocket_mines is not None:
+                adj_pids: set[int] | None = {
+                    pocket_id[nb] for nb in neigh4[idx] if pocket_id[nb] != -1
+                }
+                max_possible = sum(pocket_sizes[pid] for pid in adj_pids)
+                if total_mines is not None:
+                    mines_in_reach = sum(pocket_mines[pid] for pid in adj_pids)
+                    max_possible = min(max_possible, total_mines - (mine_count - mines_in_reach))
+                reach: list[int] = []
+            else:
+                adj_pids = None
+                reach, max_possible = _reachability_upper_bound(state, idx, fmask)
 
             if use_modulo:
                 truth_valid = [t for t in range(min_sum, max_possible + 1) if t % 3 == target]
@@ -618,6 +1107,75 @@ class LiarArea2L2AConstraint(RuleConstraint):
                         return False
                     return True
                 valid = sorted(set(truth_valid) | set(liar_valid))
+
+            if not valid:
+                return False
+            clue_records.append((idx, adj_cids, min_sum, valid[-1]))
+            clue_work.append(
+                (idx, adj_cids, min_sum, truth_valid, liar_valid, valid, reach, max_possible, adj_pids)
+            )
+
+        comp_max = _compute_comp_upper_bounds(
+            state, clue_records, comp_id, comp_sizes, comp_cells, pocket_id, pocket_caps
+        )
+        cell_to_clues: dict[int, list[int]] = {}
+        for ci, (idx, *_rest) in enumerate(clue_records):
+            for nb in neigh4[idx]:
+                if vals[nb] != SAFE:
+                    cell_to_clues.setdefault(nb, []).append(ci)
+
+        for ci, (
+            idx,
+            adj_cids,
+            min_sum,
+            truth_valid,
+            liar_valid,
+            valid,
+            reach,
+            max_possible,
+            adj_pids,
+        ) in enumerate(clue_work):
+            new_max = _tighten_clue_upper_bound(
+                state,
+                ci,
+                idx,
+                max_possible,
+                comp_id,
+                comp_sizes,
+                comp_max,
+                clue_records,
+                cell_to_clues,
+                pocket_id,
+                pocket_caps,
+            )
+            if new_max < max_possible:
+                max_possible = new_max
+                truth_valid = [t for t in truth_valid if t <= max_possible]
+                liar_valid = [t for t in liar_valid if t <= max_possible]
+                sv = sec[idx]
+                if sv == SAFE:
+                    valid = truth_valid
+                elif sv == MINE:
+                    valid = liar_valid
+                else:
+                    if not truth_valid and not liar_valid:
+                        return False
+                    if not truth_valid:
+                        if not state.assign_sec(idx, MINE):
+                            return False
+                        return True
+                    if not liar_valid:
+                        if not state.assign_sec(idx, SAFE):
+                            return False
+                        return True
+                    valid = sorted(set(truth_valid) | set(liar_valid))
+                if not valid:
+                    return False
+
+            if adj_pids is not None and pocket_sizes is not None and pocket_cells is not None:
+                reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
+                if reach_len == valid[0] and valid[0] > min_sum:
+                    reach = [c for pid in adj_pids for c in pocket_cells[pid]]
 
             ok, topo_changed = _propagate_area_clue(
                 state, idx, adj_cids, comp_id, comp_sizes, comp_cells, min_sum, valid, reach

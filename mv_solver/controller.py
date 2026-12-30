@@ -500,7 +500,12 @@ class SolverController:
             time.sleep(retry_delay)
             im = self.backend.capture()
             state = self.reader.read(im)
-        if state.status == GameStatus.PLAYING and state.board is not None and not _is_hud_consistent(state):
+        if (
+            state.status == GameStatus.PLAYING
+            and state.finish_button is None
+            and state.board is not None
+            and not _is_hud_consistent(state)
+        ):
             logger.warning(
                 "HUD/board mismatch after %d retries: unrev=%d (hud=%s), flags=%d, rem_mines=%s, total=%s, unknown=%d",
                 retries,
@@ -1468,6 +1473,11 @@ class SolverController:
                 if est_rem_mines is None and state.hud.total_mines is not None:
                     est_rem_mines = state.hud.total_mines - state.board.count_state(CellState.FLAG)
                 for move_idx, mv in enumerate(to_run):
+                    auto_finish_eligible = (
+                        est_rem_cells > 0
+                        and est_rem_mines is not None
+                        and (est_rem_mines == 0 or est_rem_mines == est_rem_cells)
+                    )
                     if self.backend.should_abort():
                         return RunResult(
                             outcome="ABORTED",
@@ -1517,7 +1527,9 @@ class SolverController:
                                     mv.col,
                                 )
                                 break
-                            if _has_finish_button(self.reader, live_im, norm_canvas=norm_live):
+                            if auto_finish_eligible and _has_finish_button(
+                                self.reader, live_im, norm_canvas=norm_live
+                            ):
                                 logger.info(
                                     "Yellow checkmark auto-finish button detected mid-batch before %s (%d, %d); "
                                     "stopping batch early.",
@@ -1583,6 +1595,11 @@ class SolverController:
                                 est_rem_mines = max(0, est_rem_mines - 1)
                         elif mv.action == Action.REVEAL:
                             est_rem_cells = max(0, est_rem_cells - 1)
+                    auto_finish_eligible = (
+                        est_rem_cells > 0
+                        and est_rem_mines is not None
+                        and (est_rem_mines == 0 or est_rem_mines == est_rem_cells)
+                    )
 
                     # Wait briefly for visual frame update after each click
                     if frame_wait_timeout > 0:
@@ -1624,7 +1641,9 @@ class SolverController:
                                     mv.col,
                                 )
                                 break
-                            if _has_finish_button(self.reader, prev_im, norm_canvas=norm_prev):
+                            if auto_finish_eligible and _has_finish_button(
+                                self.reader, prev_im, norm_canvas=norm_prev
+                            ):
                                 logger.info(
                                     "Yellow checkmark auto-finish button detected mid-batch after %s (%d, %d); "
                                     "stopping batch early.",
@@ -1636,12 +1655,7 @@ class SolverController:
 
                     if click_delay > 0:
                         time.sleep(click_delay)
-                        if (
-                            move_idx + 1 < len(to_run)
-                            and est_rem_cells > 0
-                            and est_rem_mines is not None
-                            and (est_rem_mines == 0 or est_rem_mines == est_rem_cells)
-                        ):
+                        if move_idx + 1 < len(to_run) and auto_finish_eligible:
                             post_im = self.backend.capture()
                             norm_post = normalize_canvas(post_im)[0]
                             if has_modal_dialog(norm_post):
@@ -1664,6 +1678,24 @@ class SolverController:
                                 break
                             prev_im = post_im
                             live_im_settled = True
+                    elif (
+                        frame_wait_timeout <= 0
+                        and move_idx + 1 < len(to_run)
+                        and auto_finish_eligible
+                    ):
+                        post_im = self.backend.capture()
+                        norm_post = normalize_canvas(post_im)[0]
+                        if _has_finish_button(self.reader, post_im, norm_canvas=norm_post):
+                            logger.info(
+                                "Yellow checkmark auto-finish button detected mid-batch after %s (%d, %d); "
+                                "stopping batch early.",
+                                mv.action.value,
+                                mv.row,
+                                mv.col,
+                            )
+                            break
+                        prev_im = post_im
+                        live_im_settled = True
             else:
                 msg = f"Reached max_steps={max_steps}."
                 report = self._emit_failure_report(

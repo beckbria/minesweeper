@@ -1997,6 +1997,139 @@ class TestControllerMock(unittest.TestCase):
         self.assertEqual(backend.clicks[:2], [(*stuck_chk.center, "left")] * 2)
         self.assertTrue(any("falling back to normal cell moves" in msg for msg in logs.output))
 
+    def test_mid_batch_checkmark_check_only_runs_when_remaining_all_mines_or_all_safe(self) -> None:
+        """Batch mode skips checkmark checks until est_rem_mines == 0 or est_rem_mines == est_rem_cells."""
+        chk_im = Image.open(UX / "auto-finish-checkmark.png").convert("RGB")
+        pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
+        from mv_solver.vision.reader import ScreenReader
+
+        chk_rect = ScreenReader().read(chk_im).finish_button
+        assert chk_rect is not None
+
+        geom = GridGeometry(2, 3, [0, 100, 200, 300], [0, 100, 200])
+        cells = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.UNREVEALED), Cell(0, 2, CellState.UNREVEALED)],
+            [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED), Cell(1, 2, CellState.UNREVEALED)],
+        ]
+
+        scenarios = [
+            (
+                "all_safe_remaining",
+                2,  # rem_mines=2, rem_cells=5 -> after 2 FLAGs: 0/3 remaining
+                [
+                    Move(0, 1, Action.FLAG, reason="mine1"),
+                    Move(0, 2, Action.FLAG, reason="mine2"),
+                    Move(1, 0, Action.REVEAL, reason="safe1"),
+                    Move(1, 1, Action.REVEAL, reason="safe2"),
+                    Move(1, 2, Action.REVEAL, reason="safe3"),
+                ],
+                [(150, 50, "right"), (250, 50, "right"), (*chk_rect.center, "left")],
+            ),
+            (
+                "all_mines_remaining",
+                3,  # rem_mines=3, rem_cells=5 -> after 2 REVEALs: 3/3 remaining
+                [
+                    Move(0, 1, Action.REVEAL, reason="safe1"),
+                    Move(0, 2, Action.REVEAL, reason="safe2"),
+                    Move(1, 0, Action.FLAG, reason="mine1"),
+                    Move(1, 1, Action.FLAG, reason="mine2"),
+                    Move(1, 2, Action.FLAG, reason="mine3"),
+                ],
+                [(150, 50, "left"), (250, 50, "left"), (*chk_rect.center, "left")],
+            ),
+        ]
+
+        for label, rem_mines, batch_moves, expected_clicks in scenarios:
+            with self.subTest(case=label):
+                st_play = GameState(
+                    GameStatus.PLAYING,
+                    DialogInfo(),
+                    HudInfo(
+                        rules=[RuleId.V],
+                        total_mines=rem_mines,
+                        remaining_mines=rem_mines,
+                        remaining_cells=5,
+                        puzzle_id="[V]2x3-test",
+                    ),
+                    board=Board(2, 3, cells, geometry=geom),
+                )
+                st_chk = GameState(
+                    GameStatus.PLAYING,
+                    DialogInfo(),
+                    HudInfo(
+                        rules=[RuleId.V],
+                        total_mines=rem_mines,
+                        remaining_mines=0 if label == "all_safe_remaining" else rem_mines,
+                        remaining_cells=3,
+                        puzzle_id="[V]2x3-test",
+                    ),
+                    board=Board(2, 3, cells, geometry=geom),
+                    finish_button=chk_rect,
+                )
+                st_pc = GameState(
+                    GameStatus.PERFECT_CLEAR,
+                    DialogInfo(DialogKind.PERFECT_CLEAR, header_text="Perfect clear!"),
+                    HudInfo(rules=[RuleId.V], total_mines=rem_mines, remaining_mines=0, remaining_cells=0),
+                )
+
+                class _HeuristicBackend:
+                    def __init__(self) -> None:
+                        self.phase = "play"
+                        self.clicks: list[tuple[int, int, str]] = []
+
+                    def capture(self) -> Image.Image:
+                        if self.phase == "play":
+                            v = len(self.clicks) * 20
+                            return Image.new("RGB", chk_im.size, (v, v, v))
+                        if self.phase == "checkmark":
+                            return chk_im
+                        return pc_im
+
+                    def click(self, x: int, y: int, button: str) -> None:
+                        self.clicks.append((x, y, button))
+                        if self.phase == "play" and len(self.clicks) >= 2:
+                            self.phase = "checkmark"
+                        elif (
+                            self.phase == "checkmark"
+                            and button == "left"
+                            and chk_rect.x <= x <= chk_rect.x + chk_rect.w
+                            and chk_rect.y <= y <= chk_rect.y + chk_rect.h
+                        ):
+                            self.phase = "perfect"
+
+                    def should_abort(self) -> bool:
+                        return False
+
+                class _HeuristicReader:
+                    def __init__(self, b: _HeuristicBackend) -> None:
+                        self.b = b
+                        self.finish_checks = 0
+
+                    def read(self, _im: Image.Image) -> GameState:
+                        return {"play": st_play, "checkmark": st_chk, "perfect": st_pc}[self.b.phase]
+
+                    def has_finish_button(self, _im: Image.Image) -> bool:
+                        self.finish_checks += 1
+                        return self.b.phase == "checkmark"
+
+                class _BatchSolver:
+                    def find_forced_moves(self, _st: GameState, find_all: bool = True) -> list[Move]:
+                        return list(batch_moves)
+
+                backend = _HeuristicBackend()
+                reader = _HeuristicReader(backend)
+                ctrl = SolverController(
+                    backend=backend,
+                    reader=reader,  # type: ignore[arg-type]
+                    solver=_BatchSolver(),  # type: ignore[arg-type]
+                )
+                res = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+
+                self.assertEqual(res.outcome, "PERFECT_CLEAR")
+                self.assertEqual(backend.clicks, expected_clicks)
+                # Not checked after click #1 (still mixed mines/safe); checked once after click #2
+                self.assertEqual(reader.finish_checks, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

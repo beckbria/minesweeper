@@ -7,7 +7,7 @@ from PIL import Image
 from mv_solver.models import CellState, DialogKind, GameState, GameStatus, RuleId
 from mv_solver.vision.board_detector import detect_grids, normalize_canvas
 from mv_solver.vision.cell_classifier import classify_board, classify_secondary_board
-from mv_solver.vision.dialog import detect_dialog, find_next_button_rect
+from mv_solver.vision.dialog import detect_dialog, detect_yellow_slot3_button
 from mv_solver.vision.hud import parse_hud
 
 
@@ -18,7 +18,7 @@ class ScreenReader:
         orig_size = im.size
         canvas, off_x, off_y = normalize_canvas(im)
         dialog, yellow_next = detect_dialog(canvas)
-        next_button = find_next_button_rect(canvas)
+        next_button, finish_button = detect_yellow_slot3_button(canvas)
         hud = parse_hud(canvas)
 
         if off_x or off_y:
@@ -30,6 +30,8 @@ class ScreenReader:
                 dialog.close_button = dialog.close_button.offset(off_x, off_y)
             if next_button is not None:
                 next_button = next_button.offset(off_x, off_y)
+            if finish_button is not None:
+                finish_button = finish_button.offset(off_x, off_y)
 
         if dialog.kind == DialogKind.PERFECT_CLEAR:
             return GameState(
@@ -132,6 +134,7 @@ class ScreenReader:
             board=primary_board,
             secondary_board=secondary_board,
             next_button=next_button,
+            finish_button=finish_button if status == GameStatus.PLAYING else None,
             image_size=orig_size,
             canvas_offset=(off_x, off_y),
         )

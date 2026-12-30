@@ -1811,6 +1811,192 @@ class TestControllerMock(unittest.TestCase):
         self.assertEqual(res_abort.outcome, "ABORTED")
         mock_sleep.assert_called_once_with(5.0)
 
+    def test_yellow_checkmark_clicked_instead_of_remaining_cells_real_screenshot(self) -> None:
+        """When the yellow checkmark is visible, click it once instead of filling remaining cells."""
+        chk_im = Image.open(UX / "auto-finish-checkmark.png").convert("RGB")
+        pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
+
+        from mv_solver.vision.reader import ScreenReader
+
+        chk_rect = ScreenReader().read(chk_im).finish_button
+        assert chk_rect is not None
+
+        class _CheckmarkBackend:
+            def __init__(self) -> None:
+                self.finished = False
+                self.clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                return pc_im if self.finished else chk_im
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                if (
+                    button == "left"
+                    and chk_rect.x <= x <= chk_rect.x + chk_rect.w
+                    and chk_rect.y <= y <= chk_rect.y + chk_rect.h
+                ):
+                    self.finished = True
+
+            def should_abort(self) -> bool:
+                return False
+
+        # 1. Dry-run reports the checkmark without clicking
+        backend_dry = _CheckmarkBackend()
+        ctrl_dry = SolverController(backend=backend_dry)
+        res_dry = ctrl_dry.run(mode="batch", dry_run=True, click_delay=0.0)
+        self.assertEqual(res_dry.outcome, "DRY_RUN")
+        self.assertIn("checkmark", res_dry.message.lower())
+        self.assertEqual(backend_dry.clicks, [])
+
+        # 2. solve_to already satisfied (3/10) exits immediately without clicking
+        backend_target = _CheckmarkBackend()
+        ctrl_target = SolverController(backend=backend_target)
+        res_target = ctrl_target.run(mode="batch", click_delay=0.0, solve_to=3)
+        self.assertEqual(res_target.outcome, "PERFECT_CLEAR")
+        self.assertEqual(backend_target.clicks, [])
+
+        # 3. Live run clicks the yellow checkmark once instead of clicking the 5 remaining squares
+        backend = _CheckmarkBackend()
+        ctrl = SolverController(backend=backend)
+        with self.assertLogs("mv_solver.controller", level="INFO") as logs:
+            res = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+        self.assertEqual(res.outcome, "PERFECT_CLEAR")
+        self.assertEqual(res.puzzles_cleared, 1)
+        self.assertEqual(res.steps, 1)
+        self.assertTrue(backend.finished)
+        self.assertEqual(backend.clicks, [(*chk_rect.center, "left")])
+        self.assertTrue(any("Yellow checkmark auto-finish" in msg for msg in logs.output))
+
+    def test_yellow_checkmark_stops_batch_mid_execution_and_finishes(self) -> None:
+        """If the yellow checkmark appears partway through a batch, stop early and click it."""
+        chk_im = Image.open(UX / "auto-finish-checkmark.png").convert("RGB")
+        pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
+        from mv_solver.vision.reader import ScreenReader
+
+        chk_rect = ScreenReader().read(chk_im).finish_button
+        assert chk_rect is not None
+
+        geom = GridGeometry(2, 3, [0, 100, 200, 300], [0, 100, 200])
+        cells = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.UNREVEALED), Cell(0, 2, CellState.UNREVEALED)],
+            [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED), Cell(1, 2, CellState.UNREVEALED)],
+        ]
+        st_play = GameState(
+            GameStatus.PLAYING,
+            DialogInfo(),
+            HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=1, remaining_cells=5, puzzle_id="[V]2x3-1-1"),
+            board=Board(2, 3, cells, geometry=geom),
+        )
+        st_chk = GameState(
+            GameStatus.PLAYING,
+            DialogInfo(),
+            HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=0, remaining_cells=4, puzzle_id="[V]2x3-1-1"),
+            board=Board(2, 3, cells, geometry=geom),
+            finish_button=chk_rect,
+        )
+        st_pc = GameState(
+            GameStatus.PERFECT_CLEAR,
+            DialogInfo(DialogKind.PERFECT_CLEAR, header_text="Perfect clear!"),
+            HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=0, remaining_cells=0, puzzle_id="[V]2x3-1-1"),
+        )
+
+        class _MidBatchCheckmarkBackend:
+            def __init__(self) -> None:
+                self.phase = "play"  # play -> checkmark -> perfect
+                self.clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                if self.phase == "play":
+                    return Image.new("RGB", chk_im.size, (0, 0, 0))
+                if self.phase == "checkmark":
+                    return chk_im
+                return pc_im
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                if self.phase == "play":
+                    self.phase = "checkmark"
+                elif (
+                    self.phase == "checkmark"
+                    and button == "left"
+                    and chk_rect.x <= x <= chk_rect.x + chk_rect.w
+                    and chk_rect.y <= y <= chk_rect.y + chk_rect.h
+                ):
+                    self.phase = "perfect"
+
+            def should_abort(self) -> bool:
+                return False
+
+        class _MidBatchReader:
+            def __init__(self, backend: _MidBatchCheckmarkBackend) -> None:
+                self.backend = backend
+
+            def read(self, _im: Image.Image) -> GameState:
+                return {"play": st_play, "checkmark": st_chk, "perfect": st_pc}[self.backend.phase]
+
+        class _FiveMoveSolver:
+            def find_forced_moves(self, _st: GameState, find_all: bool = True) -> list[Move]:
+                return [
+                    Move(0, 1, Action.FLAG, reason="last mine"),
+                    Move(0, 2, Action.REVEAL, reason="safe"),
+                    Move(1, 0, Action.REVEAL, reason="safe"),
+                    Move(1, 1, Action.REVEAL, reason="safe"),
+                    Move(1, 2, Action.REVEAL, reason="safe"),
+                ]
+
+        backend = _MidBatchCheckmarkBackend()
+        ctrl = SolverController(
+            backend=backend,
+            reader=_MidBatchReader(backend),  # type: ignore[arg-type]
+            solver=_FiveMoveSolver(),  # type: ignore[arg-type]
+        )
+        with self.assertLogs("mv_solver.controller", level="INFO") as logs:
+            res = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+
+        self.assertEqual(res.outcome, "PERFECT_CLEAR")
+        self.assertEqual(res.puzzles_cleared, 1)
+        # Click 1: first move (0, 1); then batch aborted early; Click 2: yellow checkmark!
+        self.assertEqual(backend.clicks, [(150, 50, "right"), (*chk_rect.center, "left")])
+        self.assertTrue(any("detected mid-batch" in msg for msg in logs.output))
+
+    def test_yellow_checkmark_stuck_falls_back_to_normal_moves(self) -> None:
+        """If clicking the yellow checkmark twice does not complete the board, fall back to cell moves."""
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(5, 5, mines, init_rev)
+        stuck_chk = Rect(660, 40, 45, 45)
+        orig_click = backend.click
+
+        def _click_ignore_stuck_chk(x: int, y: int, button: str) -> None:
+            if (
+                stuck_chk.x <= x <= stuck_chk.x + stuck_chk.w
+                and stuck_chk.y <= y <= stuck_chk.y + stuck_chk.h
+            ):
+                backend.clicks.append((x, y, button))
+                return
+            orig_click(x, y, button)
+
+        backend.click = _click_ignore_stuck_chk  # type: ignore[method-assign]
+
+        class _StuckCheckmarkReader(_FakeReader):
+            def read(self, im: Image.Image) -> GameState:
+                st = super().read(im)
+                if st.status == GameStatus.PLAYING:
+                    st.finish_button = stuck_chk
+                return st
+
+        ctrl = SolverController(backend=backend, reader=_StuckCheckmarkReader(backend))
+        with self.assertLogs("mv_solver.controller", level="WARNING") as logs:
+            res = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.0)
+
+        self.assertEqual(res.outcome, "PERFECT_CLEAR")
+        self.assertFalse(backend.failed)
+        self.assertEqual(backend.flagged, mines)
+        # First 2 clicks tried the stuck checkmark, then fell back to normal solving
+        self.assertEqual(backend.clicks[:2], [(*stuck_chk.center, "left")] * 2)
+        self.assertTrue(any("falling back to normal cell moves" in msg for msg in logs.output))
+
 
 if __name__ == "__main__":
     unittest.main()

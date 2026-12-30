@@ -31,7 +31,7 @@ from mv_solver.solver.base import SolverError, UnsatisfiableBoardError
 from mv_solver.solver.engine import SolverEngine
 from mv_solver.vision.board_detector import normalize_canvas
 from mv_solver.vision.cell_classifier import classify_secondary_cell
-from mv_solver.vision.dialog import has_modal_dialog
+from mv_solver.vision.dialog import has_modal_dialog, is_finish_button_yellow
 from mv_solver.vision.menu import detect_exit_button, detect_menu, entries_match
 from mv_solver.vision.reader import ScreenReader
 
@@ -252,6 +252,22 @@ def _prune_redundant_batch_moves(moves: list[Move], state: GameState) -> list[Mo
     return pruned
 
 
+def _has_finish_button(
+    reader: object,
+    im: Image.Image,
+    norm_canvas: Image.Image | None = None,
+) -> bool:
+    """Fast check for whether the yellow checkmark auto-finish button is visible."""
+    if isinstance(reader, ScreenReader):
+        canvas = norm_canvas if norm_canvas is not None else normalize_canvas(im)[0]
+        return is_finish_button_yellow(canvas)
+    hook = getattr(reader, "has_finish_button", None)
+    if callable(hook):
+        return bool(hook(im))
+    canvas = norm_canvas if norm_canvas is not None else normalize_canvas(im)[0]
+    return is_finish_button_yellow(canvas)
+
+
 def _is_secondary_cell_marked(
     reader: object,
     live_im: Image.Image,
@@ -469,8 +485,10 @@ class SolverController:
         im = self.backend.capture()
         state = self.reader.read(im)
         for _ in range(retries):
-            board_ready = (state.status != GameStatus.PLAYING) or (
-                state.board is not None and _is_hud_consistent(state)
+            board_ready = (
+                (state.status != GameStatus.PLAYING)
+                or (state.finish_button is not None)
+                or (state.board is not None and _is_hud_consistent(state))
             )
             counter_ok = (
                 (not require_perfect_counter)
@@ -604,6 +622,7 @@ class SolverController:
             puzzle_steps = 0
             puzzle_start_perfect_clears: int | None = None
             unsat_retries = 0
+            consecutive_finish_clicks = 0
 
             for _ in range(1, max_steps + 1):
                 if self.backend.should_abort():
@@ -1110,7 +1129,7 @@ class SolverController:
                         failure_report=report,
                     )
 
-                if state.board is None or state.board.geometry is None:
+                if state.finish_button is None and (state.board is None or state.board.geometry is None):
                     msg = "Could not detect game board in screenshot."
                     report = self._emit_failure_report(
                         outcome="ERROR",
@@ -1151,7 +1170,10 @@ class SolverController:
                                 last_state=state,
                                 message="Aborted by user (ESC pressed).",
                             )
-                        if state.status != GameStatus.PLAYING or state.board is None or state.board.geometry is None:
+                        if state.status != GameStatus.PLAYING or (
+                            state.finish_button is None
+                            and (state.board is None or state.board.geometry is None)
+                        ):
                             continue
                     curr_pc = state.hud.perfect_clears
                     if curr_pc is None:
@@ -1177,6 +1199,122 @@ class SolverController:
                                 f"(target: {solve_to})."
                             ),
                         )
+
+                if state.finish_button is not None and consecutive_finish_clicks < 2:
+                    if dry_run:
+                        return RunResult(
+                            outcome="DRY_RUN",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message=(
+                                "Dry-run detected yellow checkmark auto-finish button "
+                                "(would click to finish puzzle)."
+                            ),
+                        )
+                    if self.backend.should_abort():
+                        return RunResult(
+                            outcome="ABORTED",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Aborted by user (ESC pressed).",
+                        )
+                    if state.board is not None:
+                        if prev_board is None:
+                            logger.info(
+                                "Initial board: %s rules=%s mines=%s/%s cells=%s (%dx%d)\n%s",
+                                state.hud.puzzle_id or "<unknown>",
+                                [r.value for r in state.hud.rules],
+                                state.hud.remaining_mines,
+                                state.hud.total_mines,
+                                state.hud.remaining_cells,
+                                state.board.rows,
+                                state.board.cols,
+                                state.board.to_ascii(),
+                            )
+                        else:
+                            changes = _diff_boards(prev_board, state.board)
+                            if changes:
+                                logger.info(
+                                    "Board update (rem mines=%s, cells=%s): %s",
+                                    state.hud.remaining_mines,
+                                    state.hud.remaining_cells,
+                                    ", ".join(changes),
+                                )
+                        if initial_state is None:
+                            initial_state = state
+                        prev_board = state.board
+                        prev_sec_board = state.secondary_board
+                        prev_board_state = state
+
+                    total_steps += 1
+                    puzzle_steps += 1
+                    consecutive_finish_clicks += 1
+                    last_step_moves = []
+                    fx, fy = state.finish_button.center
+                    logger.info(
+                        "Step %d: Yellow checkmark auto-finish button detected; "
+                        "clicking at (%d, %d) to finish puzzle.",
+                        total_steps,
+                        fx,
+                        fy,
+                    )
+                    self.backend.click(fx, fy, "left")
+
+                    if frame_wait_timeout > 0:
+                        deadline = time.monotonic() + frame_wait_timeout
+                        while time.monotonic() < deadline:
+                            if self.backend.should_abort():
+                                return RunResult(
+                                    outcome="ABORTED",
+                                    steps=total_steps,
+                                    puzzles_cleared=puzzles_cleared,
+                                    moves_executed=executed,
+                                    last_state=state,
+                                    message="Aborted by user (ESC pressed).",
+                                )
+                            next_im = self.backend.capture()
+                            if _images_differ(im, next_im):
+                                break
+                            time.sleep(0.03)
+                    if click_delay > 0:
+                        time.sleep(click_delay)
+                    continue
+
+                if state.finish_button is not None:
+                    logger.warning(
+                        "Yellow checkmark auto-finish button still visible after %d click(s); "
+                        "falling back to normal cell moves.",
+                        consecutive_finish_clicks,
+                    )
+                    if state.board is None or state.board.geometry is None:
+                        msg = "Could not detect game board in screenshot."
+                        report = self._emit_failure_report(
+                            outcome="ERROR",
+                            message=msg,
+                            mode=mode,
+                            puzzle_steps=puzzle_steps,
+                            current_state=state,
+                            initial_state=initial_state,
+                            final_board_state=prev_board_state,
+                            clicked_moves=[],
+                            puzzle_moves=puzzle_moves,
+                        )
+                        self._save_debug(debug_dir, im, "no_board")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message=msg,
+                            failure_report=report,
+                        )
+                else:
+                    consecutive_finish_clicks = 0
 
                 if not dry_run:
                     if prev_board is None:
@@ -1325,6 +1463,10 @@ class SolverController:
                 prev_im = im
                 clicks_in_batch = 0
                 live_im_settled = False
+                est_rem_cells = state.board.count_state(CellState.UNREVEALED)
+                est_rem_mines = state.hud.remaining_mines
+                if est_rem_mines is None and state.hud.total_mines is not None:
+                    est_rem_mines = state.hud.total_mines - state.board.count_state(CellState.FLAG)
                 for move_idx, mv in enumerate(to_run):
                     if self.backend.should_abort():
                         return RunResult(
@@ -1365,9 +1507,19 @@ class SolverController:
                     if mv.board_target == "secondary" and clicks_in_batch > 0:
                         if not live_im_settled and (click_delay > 0 or frame_wait_timeout <= 0):
                             live_im = self.backend.capture()
-                            if has_modal_dialog(normalize_canvas(live_im)[0]):
+                            norm_live = normalize_canvas(live_im)[0]
+                            if has_modal_dialog(norm_live):
                                 logger.info(
                                     "Modal dialog detected mid-batch before %s (%d, %d); "
+                                    "stopping batch early.",
+                                    mv.action.value,
+                                    mv.row,
+                                    mv.col,
+                                )
+                                break
+                            if _has_finish_button(self.reader, live_im, norm_canvas=norm_live):
+                                logger.info(
+                                    "Yellow checkmark auto-finish button detected mid-batch before %s (%d, %d); "
                                     "stopping batch early.",
                                     mv.action.value,
                                     mv.row,
@@ -1424,6 +1576,13 @@ class SolverController:
                     puzzle_moves.append((puzzle_steps, mv))
                     clicks_in_batch += 1
                     live_im_settled = False
+                    if mv.board_target == "primary":
+                        if mv.action == Action.FLAG:
+                            est_rem_cells = max(0, est_rem_cells - 1)
+                            if est_rem_mines is not None:
+                                est_rem_mines = max(0, est_rem_mines - 1)
+                        elif mv.action == Action.REVEAL:
+                            est_rem_cells = max(0, est_rem_cells - 1)
 
                     # Wait briefly for visual frame update after each click
                     if frame_wait_timeout > 0:
@@ -1455,9 +1614,19 @@ class SolverController:
                                     mv.col,
                                 )
                                 break
-                            if has_modal_dialog(normalize_canvas(prev_im)[0]):
+                            norm_prev = normalize_canvas(prev_im)[0]
+                            if has_modal_dialog(norm_prev):
                                 logger.info(
                                     "Modal dialog detected mid-batch after %s (%d, %d); "
+                                    "stopping batch early.",
+                                    mv.action.value,
+                                    mv.row,
+                                    mv.col,
+                                )
+                                break
+                            if _has_finish_button(self.reader, prev_im, norm_canvas=norm_prev):
+                                logger.info(
+                                    "Yellow checkmark auto-finish button detected mid-batch after %s (%d, %d); "
                                     "stopping batch early.",
                                     mv.action.value,
                                     mv.row,
@@ -1467,6 +1636,34 @@ class SolverController:
 
                     if click_delay > 0:
                         time.sleep(click_delay)
+                        if (
+                            move_idx + 1 < len(to_run)
+                            and est_rem_cells > 0
+                            and est_rem_mines is not None
+                            and (est_rem_mines == 0 or est_rem_mines == est_rem_cells)
+                        ):
+                            post_im = self.backend.capture()
+                            norm_post = normalize_canvas(post_im)[0]
+                            if has_modal_dialog(norm_post):
+                                logger.info(
+                                    "Modal dialog detected mid-batch after %s (%d, %d); "
+                                    "stopping batch early.",
+                                    mv.action.value,
+                                    mv.row,
+                                    mv.col,
+                                )
+                                break
+                            if _has_finish_button(self.reader, post_im, norm_canvas=norm_post):
+                                logger.info(
+                                    "Yellow checkmark auto-finish button detected mid-batch after %s (%d, %d); "
+                                    "stopping batch early.",
+                                    mv.action.value,
+                                    mv.row,
+                                    mv.col,
+                                )
+                                break
+                            prev_im = post_im
+                            live_im_settled = True
             else:
                 msg = f"Reached max_steps={max_steps}."
                 report = self._emit_failure_report(

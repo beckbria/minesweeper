@@ -8,12 +8,13 @@ from mv_solver.models import DialogInfo, DialogKind, Rect
 from mv_solver.vision.glyphs import find_text_lines, recognize_hud_line
 
 
-def find_next_button_rect(im: Image.Image) -> Rect | None:
-    """Locate the highlighted yellow top-right `>>` Next Level button, if present."""
-    rgb = im.convert("RGB")
+def _find_yellow_slot3_rect(rgb: Image.Image) -> Rect | None:
+    """Locate a highlighted yellow slot-3 top-right button (`>>` Next or `✓` Auto-Finish)."""
     w, h = rgb.size
-    x0, y0 = int(w * 0.76), int(h * 0.01)
-    x1, y1 = int(w * 0.89), int(h * 0.15)
+    # Slot 2 (Hint lightbulb) ends near 0.797w; slot 3 sits in [0.805w, 0.862w];
+    # slot 4 (Restart) begins near 0.875w.
+    x0, y0 = int(w * 0.798), int(h * 0.01)
+    x1, y1 = int(w * 0.875), int(h * 0.15)
     cw, ch = x1 - x0, y1 - y0
     if cw <= 0 or ch <= 0:
         return None
@@ -31,7 +32,7 @@ def find_next_button_rect(im: Image.Image) -> Rect | None:
                     col_ymin[rx] = ry
                 if ry > col_ymax[rx]:
                     col_ymax[rx] = ry
-    # Group horizontal runs so a thin yellow sliver on the adjacent Hint lightbulb is ignored
+    # Group horizontal runs across the button box
     max_gap = max(2, int(w * 0.006))
     runs: list[tuple[int, int]] = []
     start = -1
@@ -64,9 +65,90 @@ def find_next_button_rect(im: Image.Image) -> Rect | None:
     return best
 
 
+def _is_checkmark_icon(rgb: Image.Image, rect: Rect) -> bool:
+    """Distinguish a yellow checkmark (`✓`) from yellow fast-forward (`>>`) inside slot 3.
+
+    Both icons share the same yellow-bordered square box. Inset by 15% to exclude the
+    border: a checkmark runs diagonally from bottom-left to top-right (leaving top-left
+    and bottom-right quadrants mostly empty), whereas `>>` fills all four quadrants
+    roughly symmetrically.
+    """
+    pad_x = max(2, int(rect.w * 0.15))
+    pad_y = max(2, int(rect.h * 0.15))
+    ix0 = rect.x + pad_x
+    iy0 = rect.y + pad_y
+    ix1 = rect.x + rect.w - pad_x
+    iy1 = rect.y + rect.h - pad_y
+    iw = ix1 - ix0
+    ih = iy1 - iy0
+    if iw < 6 or ih < 6:
+        return False
+    raw = rgb.crop((ix0, iy0, ix1, iy1)).tobytes()
+    half_x = iw // 2
+    half_y = ih // 2
+    tl = tr = bl = br = 0
+    for ry in range(ih):
+        row_off = ry * iw * 3
+        is_top = ry < half_y
+        for rx in range(iw):
+            i = row_off + rx * 3
+            if raw[i] > 140 and raw[i + 1] > 140 and raw[i + 2] < 60:
+                if is_top:
+                    if rx < half_x:
+                        tl += 1
+                    else:
+                        tr += 1
+                else:
+                    if rx < half_x:
+                        bl += 1
+                    else:
+                        br += 1
+    tl_f = tl / max(1, half_y * half_x)
+    tr_f = tr / max(1, half_y * (iw - half_x))
+    bl_f = bl / max(1, (ih - half_y) * half_x)
+    br_f = br / max(1, (ih - half_y) * (iw - half_x))
+    return (
+        tl_f <= 0.16
+        and br_f <= 0.26
+        and tr_f >= 0.15
+        and bl_f >= 0.18
+        and (tr_f + bl_f) - (tl_f + br_f) >= 0.25
+    )
+
+
+def detect_yellow_slot3_button(im: Image.Image) -> tuple[Rect | None, Rect | None]:
+    """Detect the highlighted yellow top-right slot-3 button as `(next_button, finish_button)`.
+
+    Returns `(rect, None)` for the yellow `>>` Next Level button, `(None, rect)` for the
+    yellow `✓` Auto-Finish checkmark button, or `(None, None)` when slot 3 is not yellow.
+    """
+    rgb = im.convert("RGB")
+    rect = _find_yellow_slot3_rect(rgb)
+    if rect is None:
+        return None, None
+    if _is_checkmark_icon(rgb, rect):
+        return None, rect
+    return rect, None
+
+
+def find_next_button_rect(im: Image.Image) -> Rect | None:
+    """Locate the highlighted yellow top-right `>>` Next Level button, if present."""
+    return detect_yellow_slot3_button(im)[0]
+
+
+def find_finish_button_rect(im: Image.Image) -> Rect | None:
+    """Locate the highlighted yellow top-right `✓` Auto-Finish checkmark button, if present."""
+    return detect_yellow_slot3_button(im)[1]
+
+
 def is_next_button_yellow(im: Image.Image) -> bool:
     """Detect whether the top-right `>>` Next Level button is highlighted yellow."""
     return find_next_button_rect(im) is not None
+
+
+def is_finish_button_yellow(im: Image.Image) -> bool:
+    """Detect whether the top-right slot-3 button is the yellow `✓` Auto-Finish checkmark."""
+    return find_finish_button_rect(im) is not None
 
 
 def _is_modal_bg(rgb: tuple[int, int, int]) -> bool:

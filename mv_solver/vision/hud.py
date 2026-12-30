@@ -12,6 +12,7 @@ from mv_solver.vision.glyphs import find_text_lines, recognize_hud_line
 _BRACKET_RE = re.compile(r"\[([^\]]+)\]")
 _MINE_COUNT_RE = re.compile(r"(?:M[i\-]n[eQ]|Mine)\s*[Cc][oQ]unt\s*[:;]?\s*(\d+)", re.IGNORECASE)
 _REMAINING_RE = re.compile(r"(\d+)\s*/\s*(\d+)\s*\)?")
+_REMAINING_FALLBACK_RE = re.compile(r"[:\s]([0-9SO]+)\s*/\s*([0-9SO]+)\s*\)")
 _PERFECT_CLEAR_COUNTER_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
 _TAG_SPEC_RE = re.compile(r"(\d+)\s*[xX]\s*(\d+)\s*[-.l]\s*(\d+)\s*[-.l]\s*(\d+)")
 
@@ -334,6 +335,14 @@ def parse_hud(im: Image.Image) -> HudInfo:
                 rm, rc = pairs[-1]
                 remaining_mines = int(rm)
                 remaining_cells = int(rc)
+            else:
+                fb_pairs = _REMAINING_FALLBACK_RE.findall(line)
+                if fb_pairs:
+                    rm, rc = fb_pairs[-1]
+                    rm = rm.replace("S", "5").replace("O", "0")
+                    rc = rc.replace("S", "5").replace("O", "0")
+                    remaining_mines = int(rm)
+                    remaining_cells = int(rc)
 
     # Parse bottom-left puzzle tag line (e.g. `[2G][2X][@c]6x6-12-819 (Expert Mode)`)
     tag = ""

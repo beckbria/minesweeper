@@ -8,7 +8,11 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from mv_solver.models import DialogKind, GameStatus, MenuScreenKind
-from mv_solver.vision.dialog import has_modal_dialog
+from mv_solver.vision.dialog import (
+    has_modal_dialog,
+    is_finish_button_yellow,
+    is_next_button_yellow,
+)
 from mv_solver.vision.menu import detect_menu
 from mv_solver.vision.reader import ScreenReader
 
@@ -278,6 +282,7 @@ class TestVisionDialog(unittest.TestCase):
                 self.assertEqual(st.status, GameStatus.SOLVED)
                 self.assertEqual(st.dialog.kind, DialogKind.NONE)
                 self.assertIsNotNone(st.next_button)
+                self.assertIsNone(st.finish_button)
                 assert st.next_button is not None
                 cx, cy = st.next_button.center
                 w, h = im.size
@@ -324,6 +329,7 @@ class TestVisionDialog(unittest.TestCase):
                 self.assertEqual(st.status, GameStatus.PLAYING)
                 self.assertEqual(st.dialog.kind, DialogKind.NONE)
                 self.assertIsNone(st.next_button)
+                self.assertIsNone(st.finish_button)
 
     def test_perfect_clear_with_dimmed_yellow_next_and_masked_header(self) -> None:
         """Dimmed (178,178,0) yellow >> behind modal + unreadable header must still classify PERFECT_CLEAR."""
@@ -353,6 +359,64 @@ class TestVisionDialog(unittest.TestCase):
         self.assertEqual(st.dialog.kind, DialogKind.PERFECT_CLEAR)
         self.assertIn("Next Level", st.dialog.buttons)
         self.assertIsNotNone(st.next_button)
+        self.assertIsNone(st.finish_button)
+
+    def test_auto_finish_checkmark_native_rescaled_and_title_bar(self) -> None:
+        base = Image.open(UX / "auto-finish-checkmark.png").convert("RGB")
+        native = self.reader.read(base)
+        self.assertEqual(native.status, GameStatus.PLAYING)
+        self.assertEqual(native.dialog.kind, DialogKind.NONE)
+        self.assertIsNone(native.next_button)
+        self.assertIsNotNone(native.finish_button)
+        self.assertEqual(native.hud.remaining_mines, 0)
+        self.assertEqual(native.hud.remaining_cells, 5)
+        assert native.finish_button is not None
+
+        for sz in [None, (800, 450), (1280, 720), (1920, 1080), (3840, 2160)]:
+            im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+            with self.subTest(size=sz or base.size):
+                self.assertTrue(is_finish_button_yellow(im))
+                self.assertFalse(is_next_button_yellow(im))
+                st = self.reader.read(im)
+                self.assertEqual(st.status, GameStatus.PLAYING)
+                self.assertIsNone(st.next_button)
+                self.assertIsNotNone(st.finish_button)
+                assert st.finish_button is not None
+                cx, cy = st.finish_button.center
+                w, h = im.size
+                self.assertGreaterEqual(cx / w, 0.80)
+                self.assertLessEqual(cx / w, 0.86)
+                self.assertGreaterEqual(cy / h, 0.04)
+                self.assertLessEqual(cy / h, 0.11)
+
+        # Prepend a 20px bright window title bar (<5% of 589px height) and verify coordinate offset
+        bar_h = 20
+        with_bar = Image.new("RGB", (base.width, base.height + bar_h), (220, 220, 220))
+        with_bar.paste(base, (0, bar_h))
+        st_bar = self.reader.read(with_bar)
+        self.assertEqual(st_bar.status, GameStatus.PLAYING)
+        self.assertEqual(st_bar.canvas_offset, (0, bar_h))
+        self.assertIsNone(st_bar.next_button)
+        self.assertIsNotNone(st_bar.finish_button)
+        assert st_bar.finish_button is not None
+        self.assertEqual(st_bar.finish_button.y, native.finish_button.y + bar_h)
+
+    def test_yellow_hint_lightbulb_not_confused_with_slot3(self) -> None:
+        """A bright yellow Hint lightbulb in slot 2 must not trigger slot-3 Next or Checkmark detection."""
+        base = Image.open(UX / "auto-finish-checkmark.png").convert("RGB")
+        w, h = base.size
+        # Keep the bright yellow Hint lightbulb in slot 2 intact, but replace slot 3 with a white >> box
+        mod = base.copy()
+        draw = ImageDraw.Draw(mod)
+        draw.rectangle((int(w * 0.805), int(h * 0.02), int(w * 0.865), int(h * 0.13)), fill=(0, 0, 0))
+        draw.rectangle((int(w * 0.812), int(h * 0.04), int(w * 0.856), int(h * 0.12)), outline=(255, 255, 255), width=2)
+
+        self.assertFalse(is_next_button_yellow(mod))
+        self.assertFalse(is_finish_button_yellow(mod))
+        st = self.reader.read(mod)
+        self.assertEqual(st.status, GameStatus.PLAYING)
+        self.assertIsNone(st.next_button)
+        self.assertIsNone(st.finish_button)
 
 
 if __name__ == "__main__":

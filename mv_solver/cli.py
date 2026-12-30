@@ -37,6 +37,9 @@ def _format_state(state: GameState) -> str:
         )
     if state.hud.puzzle_id:
         lines.append(f"PuzzleID: {state.hud.puzzle_id}")
+    if state.finish_button is not None:
+        fx, fy = state.finish_button.center
+        lines.append(f"Finish:   yellow checkmark at ({fx}, {fy})")
     if state.dialog.kind.value != "NONE":
         lines.append(
             f"Dialog:   {state.dialog.kind.value} header={state.dialog.header_text!r} "

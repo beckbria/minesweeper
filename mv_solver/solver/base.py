@@ -41,6 +41,21 @@ class SolverState:
         self.vals: list[int] = [UNKNOWN] * self.n
         self.mine_count = 0
         self.safe_count = 0
+        self.mine_mask = 0
+        self.safe_mask = 0
+        self.all_mask = (1 << self.n) - 1
+        not_c0 = 0
+        not_cl = 0
+        for r in range(rows):
+            base = r * cols
+            for c in range(cols):
+                bit = 1 << (base + c)
+                if c > 0:
+                    not_c0 |= bit
+                if c < cols - 1:
+                    not_cl |= bit
+        self.not_col0_mask = not_c0
+        self.not_col_last_mask = not_cl
 
         # Optional secondary board binary matrix (-1=UNKNOWN, 0=REJECTED, 1=LOCKED)
         self.sec_rows = sec_rows
@@ -94,8 +109,10 @@ class SolverState:
                 vals[entry] = UNKNOWN
                 if v == MINE:
                     self.mine_count -= 1
+                    self.mine_mask ^= 1 << entry
                 elif v == SAFE:
                     self.safe_count -= 1
+                    self.safe_mask ^= 1 << entry
             else:
                 sidx = ~entry
                 sv = sec_vals[sidx]
@@ -115,11 +132,66 @@ class SolverState:
         self.vals[idx] = val
         self.trail.append(idx)
         self.changed = True
+        bit = 1 << idx
         if val == MINE:
             self.mine_count += 1
+            self.mine_mask |= bit
         else:
             self.safe_count += 1
+            self.safe_mask |= bit
         return True
+
+    def flood4(self, seed: int, allowed: int) -> int:
+        """4-connected bitmask flood-fill starting from `seed` within `allowed`."""
+        vis = seed & allowed
+        f = vis
+        cols = self.cols
+        not_c0 = self.not_col0_mask
+        not_cl = self.not_col_last_mask
+        all_m = self.all_mask
+        while f:
+            nxt = (
+                ((f << 1) & not_c0)
+                | ((f >> 1) & not_cl)
+                | ((f << cols) & all_m)
+                | (f >> cols)
+            ) & allowed & ~vis
+            vis |= nxt
+            f = nxt
+        return vis
+
+    def flood8(self, seed: int, allowed: int) -> int:
+        """8-connected bitmask flood-fill starting from `seed` within `allowed`."""
+        vis = seed & allowed
+        f = vis
+        cols = self.cols
+        not_c0 = self.not_col0_mask
+        not_cl = self.not_col_last_mask
+        all_m = self.all_mask
+        while f:
+            horiz = f | ((f << 1) & not_c0) | ((f >> 1) & not_cl)
+            nxt = (
+                horiz | ((horiz << cols) & all_m) | (horiz >> cols)
+            ) & allowed & ~vis
+            vis |= nxt
+            f = nxt
+        return vis
+
+    def expand4(self, mask: int) -> int:
+        """Return 4-neighbors of all bits in `mask`."""
+        cols = self.cols
+        return (
+            ((mask << 1) & self.not_col0_mask)
+            | ((mask >> 1) & self.not_col_last_mask)
+            | ((mask << cols) & self.all_mask)
+            | (mask >> cols)
+        )
+
+    def expand8(self, mask: int) -> int:
+        """Return 8-neighbors (plus `mask` itself) of all bits in `mask`."""
+        cols = self.cols
+        horiz = mask | ((mask << 1) & self.not_col0_mask) | ((mask >> 1) & self.not_col_last_mask)
+        return (horiz | ((horiz << cols) & self.all_mask) | (horiz >> cols)) & ~mask
 
     def assign_sec(self, sidx: int, val: int) -> bool:
         """Assign secondary cell `sidx` to REJECTED (0) or LOCKED (1). Returns False on conflict."""
@@ -149,6 +221,8 @@ class RuleConstraint(ABC):
 
     rule_id: RuleId
     is_clue_rule: bool = False
+    is_expensive: bool = False
+    prefer_safe_branching: bool = False
 
     @abstractmethod
     def propagate(self, state: SolverState) -> bool:

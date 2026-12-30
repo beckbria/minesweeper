@@ -48,6 +48,7 @@ from mv_solver.solver.rules.mv1_local_global import (
     BalanceBConstraint,
     BattleshipDPrimeConstraint,
     HorizontalHConstraint,
+    MinePackingBoundConstraint,
     QuadQConstraint,
     TripletPrimeTConstraint,
     TripletTConstraint,
@@ -663,10 +664,27 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             constraints.append(BattleshipDPrimeConstraint(rows, cols))
         if RuleId.H in active_rules:
             constraints.append(HorizontalHConstraint(rows, cols))
+        outside_cons: OutsideOConstraint | None = None
+        quad_cons: QuadQConstraint | None = None
         if RuleId.O in active_rules:
-            constraints.append(OutsideOConstraint(rows, cols))
+            outside_cons = OutsideOConstraint(rows, cols)
+            constraints.append(outside_cons)
         if RuleId.Q in active_rules:
-            constraints.append(QuadQConstraint(rows, cols))
+            quad_cons = QuadQConstraint(rows, cols)
+            constraints.append(quad_cons)
+        if quad_cons is not None and total_mines is not None:
+            vanilla_clues = (
+                build_clue_list(game_state) if not active_clue_rules else None
+            )
+            constraints.append(
+                MinePackingBoundConstraint(
+                    rows,
+                    cols,
+                    valid_tl_mask=quad_cons.valid_tl_mask,
+                    border_mask=outside_cons.border_mask if outside_cons is not None else 0,
+                    vanilla_clues=vanilla_clues,
+                )
+            )
         if RuleId.S in active_rules:
             constraints.append(SnakeSConstraint(rows, cols))
         if RuleId.T in active_rules:

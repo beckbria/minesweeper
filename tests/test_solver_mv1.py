@@ -931,6 +931,85 @@ class TestMV1MultiRulePlaythrough(unittest.TestCase):
                     for mv in moves:
                         self.assertEqual(mv.action == Action.FLAG, (mv.row, mv.col) in mines, f"{label}: {mv}")
 
+    def test_oq_8x8_regression_and_components(self) -> None:
+        """Regression test for [O][Q] 8x8-26-11510 and bitmask/Tarjan/packing propagators."""
+        from mv_solver.solver.rules.mv1_local_global import MinePackingBoundConstraint
+        from mv_solver.solver.rules.vanilla import VanillaClueConstraint
+
+        # 1. Exact [O][Q] 8x8-26-11510 board from performance regression report
+        rows, cols = 8, 8
+        clues = {(3, 5): 7, (4, 1): 3, (4, 3): 4, (6, 4): 4, (7, 4): 2}
+        cells = [
+            [
+                Cell(r, c, CellState.CLUE, clue_value=clues[(r, c)])
+                if (r, c) in clues
+                else Cell(r, c, CellState.UNREVEALED)
+                for c in range(cols)
+            ]
+            for r in range(rows)
+        ]
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.Q, RuleId.O], total_mines=26, remaining_mines=26),
+            board=Board(rows, cols, cells),
+        )
+        solver = SolverEngine()
+        moves = solver.find_forced_moves(gs, find_all=True)
+        got = {(m.row, m.col, m.action) for m in moves}
+        expected = {
+            (3, 3, Action.REVEAL),
+            (3, 4, Action.REVEAL),
+            (5, 0, Action.REVEAL),
+            (2, 4, Action.FLAG),
+            (2, 5, Action.FLAG),
+            (2, 6, Action.FLAG),
+            (3, 6, Action.FLAG),
+            (4, 4, Action.FLAG),
+            (4, 5, Action.FLAG),
+            (4, 6, Action.FLAG),
+            (5, 4, Action.FLAG),
+        }
+        self.assertEqual(got, expected)
+
+        # 2. Outside [O] Tarjan cut-vertex on border cell: interior mine with single border exit
+        st_o = SolverState(4, 4, total_mines=3)
+        o_cons = OutsideOConstraint(4, 4)
+        # Interior mine at (1, 1); block all paths to border except via (0, 1)
+        st_o.assign(1 * 4 + 1, MINE)
+        for r, c in ((1, 0), (1, 2), (2, 1), (0, 0), (0, 2)):
+            st_o.assign(r * 4 + c, SAFE)
+        self.assertTrue(o_cons.propagate(st_o))
+        # (0, 1) is the unique cut vertex to the border -> forced MINE
+        self.assertEqual(st_o.vals[0 * 4 + 1], MINE)
+
+        # 3. MinePackingBoundConstraint: 4 disjoint 2x2 blocks on 4x4 require >= 4 mines
+        q_cons = QuadQConstraint(4, 4)
+        pack = MinePackingBoundConstraint(4, 4, valid_tl_mask=q_cons.valid_tl_mask)
+        st_p3 = SolverState(4, 4, total_mines=3)
+        self.assertFalse(pack.propagate(st_p3))
+
+        # With 2 mines at (0,3) and (2,3), 2 disjoint unsatisfied 2x2 blocks remain in cols 0..1,
+        # consuming all remaining mines -> col 4 (outside packed blocks) is forced SAFE.
+        st_p = SolverState(4, 5, total_mines=4)
+        qp = QuadQConstraint(4, 5)
+        pack_p = MinePackingBoundConstraint(4, 5, valid_tl_mask=qp.valid_tl_mask)
+        st_p.assign(0 * 5 + 3, MINE)
+        st_p.assign(2 * 5 + 3, MINE)
+        self.assertTrue(pack_p.propagate(st_p))
+        for r in range(4):
+            self.assertEqual(st_p.vals[r * 5 + 4], SAFE)
+
+        # 4. VanillaClueConstraint pairwise difference propagation (1-2 subset rule)
+        st_v = SolverState(3, 3)
+        st_v.assign(0, SAFE)  # (0,0) = clue 1 -> neighbors (0,1),(1,0),(1,1)
+        st_v.assign(1, SAFE)  # (0,1) = clue 2 -> neighbors (0,0)=S,(0,2),(1,0),(1,1),(1,2)
+        v_cons = VanillaClueConstraint([(0, 1), (1, 2)])
+        # Wait: (0,2)+(1,2) = 1 -> not forced yet; make (0,2) SAFE -> (1,2) must be MINE!
+        st_v.assign(2, SAFE)
+        self.assertTrue(v_cons.propagate(st_v))
+        self.assertEqual(st_v.vals[1 * 3 + 2], MINE)
+
 
 if __name__ == "__main__":
     unittest.main()

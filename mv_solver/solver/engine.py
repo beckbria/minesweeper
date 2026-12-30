@@ -102,14 +102,51 @@ class SolverEngine:
         return state, constraints
 
     @staticmethod
-    def _propagate_all(state: SolverState, constraints: list[RuleConstraint]) -> bool:
+    def _split_constraints(
+        constraints: list[RuleConstraint],
+    ) -> tuple[list[RuleConstraint], list[RuleConstraint]]:
+        cheap: list[RuleConstraint] = []
+        expensive: list[RuleConstraint] = []
+        for cons in constraints:
+            if cons.is_expensive:
+                expensive.append(cons)
+            else:
+                cheap.append(cons)
+        return cheap, expensive
+
+    @staticmethod
+    def _propagate_split(
+        state: SolverState,
+        cheap: list[RuleConstraint],
+        expensive: list[RuleConstraint],
+    ) -> bool:
+        if not expensive:
+            while True:
+                state.changed = False
+                for cons in cheap:
+                    if not cons.propagate(state):
+                        return False
+                if not state.changed:
+                    return True
         while True:
+            while True:
+                state.changed = False
+                for cons in cheap:
+                    if not cons.propagate(state):
+                        return False
+                if not state.changed:
+                    break
             state.changed = False
-            for cons in constraints:
+            for cons in expensive:
                 if not cons.propagate(state):
                     return False
             if not state.changed:
                 return True
+
+    @classmethod
+    def _propagate_all(cls, state: SolverState, constraints: list[RuleConstraint]) -> bool:
+        cheap, expensive = cls._split_constraints(constraints)
+        return cls._propagate_split(state, cheap, expensive)
 
     @staticmethod
     def _check_all(state: SolverState, constraints: list[RuleConstraint]) -> bool:
@@ -173,6 +210,8 @@ class SolverEngine:
         MUST NOT treat `None` as a proof of unsatisfiability.
         """
         limit = node_limit if node_limit is not None else self.default_node_limit
+        cheap, expensive = self._split_constraints(constraints)
+        propagate_split = self._propagate_split
         nodes = [0]
         timed_out = [False]
         base_mark = state.mark()
@@ -187,7 +226,7 @@ class SolverEngine:
                 if not state.assign_sec(sidx, val):
                     state.undo_to(base_mark)
                     return None, False
-        if (assumptions or sec_assumptions) and not self._propagate_all(state, constraints):
+        if (assumptions or sec_assumptions) and not propagate_split(state, cheap, expensive):
             state.undo_to(base_mark)
             return None, False
 
@@ -210,7 +249,7 @@ class SolverEngine:
             assign_fn = state.assign_sec if kind == "sec" else state.assign
             for val in (prefer_val, second_val):
                 m = state.mark()
-                if assign_fn(var, val) and self._propagate_all(state, constraints):
+                if assign_fn(var, val) and propagate_split(state, cheap, expensive):
                     sol = dfs()
                     if sol is not None:
                         return sol
@@ -328,9 +367,13 @@ class SolverEngine:
         if not unknown_pri and not unknown_sec:
             return self._sort_moves(forced_moves)
 
+        # Rules like [Q] propagate strongly on SAFE and passively on MINE.
+        prefer_safe = any(c.prefer_safe_branching for c in constraints)
+        init_prefer_val = SAFE if prefer_safe else MINE
+
         # Find initial witness solution
         witness0, timed_out = self.solve_feasibility_full(
-            state, constraints, node_limit=node_limit
+            state, constraints, node_limit=node_limit, prefer_val=init_prefer_val
         )
         if timed_out:
             return self._sort_moves(forced_moves)
@@ -343,6 +386,62 @@ class SolverEngine:
         cand_sec_lock = {u for u in unknown_sec if w0_sec[u] == MINE}
         cand_sec_rej = {u for u in unknown_sec if w0_sec[u] == SAFE}
 
+        cheap, expensive = self._split_constraints(constraints)
+
+        def assert_proven_and_harvest(kind: str, var_idx: int, forced_val: int) -> None:
+            """Assert a mathematically proven assignment onto `state` and harvest implied moves."""
+            mark_before = state.mark()
+            ok = (
+                state.assign(var_idx, forced_val)
+                if kind == "pri"
+                else state.assign_sec(var_idx, forced_val)
+            )
+            if ok:
+                ok = self._propagate_split(state, cheap, expensive)
+            if not ok:
+                state.undo_to(mark_before)
+                return
+            for entry in state.trail[mark_before:]:
+                if entry >= 0:
+                    cand_pri_mine.discard(entry)
+                    cand_pri_safe.discard(entry)
+                    if entry not in forced_pri:
+                        r, c = divmod(entry, cols)
+                        if board.cell(r, c).state == CellState.UNREVEALED:
+                            act = Action.FLAG if state.vals[entry] == MINE else Action.REVEAL
+                            forced_moves.append(
+                                Move(
+                                    row=r,
+                                    col=c,
+                                    action=act,
+                                    board_target="primary",
+                                    reason="Proven by refutation",
+                                )
+                            )
+                            forced_pri.add(entry)
+                elif has_sec and sec_board is not None:
+                    se = ~entry
+                    cand_sec_lock.discard(se)
+                    cand_sec_rej.discard(se)
+                    if se not in forced_sec:
+                        r, c = divmod(se, sec_cols)
+                        if sec_board.cell(r, c).state == CellState.SECONDARY_UNDECIDED:
+                            act = (
+                                Action.SECONDARY_LOCK
+                                if state.sec_vals[se] == MINE
+                                else Action.SECONDARY_REJECT
+                            )
+                            forced_moves.append(
+                                Move(
+                                    row=r,
+                                    col=c,
+                                    action=act,
+                                    board_target="secondary",
+                                    reason="Proven by refutation",
+                                )
+                            )
+                            forced_sec.add(se)
+
         def frontier_key(idx: int) -> tuple[int, int]:
             has_revealed = any(
                 board.cell(nb // cols, nb % cols).state != CellState.UNREVEALED
@@ -351,10 +450,12 @@ class SolverEngine:
             return (0 if has_revealed else 1, idx)
 
         for u in sorted(unknown_pri, key=frontier_key):
+            if state.vals[u] != UNKNOWN:
+                continue
             if u in cand_pri_mine:
-                alt_val, action = SAFE, Action.FLAG
+                alt_val, forced_val, action = SAFE, MINE, Action.FLAG
             elif u in cand_pri_safe:
-                alt_val, action = MINE, Action.REVEAL
+                alt_val, forced_val, action = MINE, SAFE, Action.REVEAL
             else:
                 continue
 
@@ -363,7 +464,7 @@ class SolverEngine:
                 constraints,
                 assumptions=[(u, alt_val)],
                 node_limit=node_limit,
-                prefer_val=alt_val,
+                prefer_val=SAFE if prefer_safe else alt_val,
             )
             if alt_to:
                 cand_pri_mine.discard(u)
@@ -392,12 +493,15 @@ class SolverEngine:
                 cand_pri_safe.discard(u)
                 if not find_all:
                     return self._sort_moves(forced_moves)
+                assert_proven_and_harvest("pri", u, forced_val)
 
         for sidx in unknown_sec:
+            if state.sec_vals[sidx] != UNKNOWN:
+                continue
             if sidx in cand_sec_lock:
-                alt_val, action = SAFE, Action.SECONDARY_LOCK
+                alt_val, forced_val, action = SAFE, MINE, Action.SECONDARY_LOCK
             elif sidx in cand_sec_rej:
-                alt_val, action = MINE, Action.SECONDARY_REJECT
+                alt_val, forced_val, action = MINE, SAFE, Action.SECONDARY_REJECT
             else:
                 continue
 
@@ -406,7 +510,7 @@ class SolverEngine:
                 constraints,
                 sec_assumptions=[(sidx, alt_val)],
                 node_limit=node_limit,
-                prefer_val=alt_val,
+                prefer_val=SAFE if prefer_safe else alt_val,
             )
             if alt_to:
                 cand_sec_lock.discard(sidx)
@@ -435,6 +539,7 @@ class SolverEngine:
                 cand_sec_rej.discard(sidx)
                 if not find_all:
                     return self._sort_moves(forced_moves)
+                assert_proven_and_harvest("sec", sidx, forced_val)
 
         return self._sort_moves(forced_moves)
 

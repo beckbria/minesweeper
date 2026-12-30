@@ -149,8 +149,11 @@ class QuadQConstraint(RuleConstraint):
 
     rule_id = RuleId.Q
     is_clue_rule = False
+    prefer_safe_branching = True
 
     def __init__(self, rows: int, cols: int) -> None:
+        self.rows = rows
+        self.cols = cols
         self.blocks: list[tuple[int, int, int, int]] = [
             (
                 r * cols + c,
@@ -161,41 +164,191 @@ class QuadQConstraint(RuleConstraint):
             for r in range(rows - 1)
             for c in range(cols - 1)
         ]
+        valid_tl = 0
+        for r in range(rows - 1):
+            base = r * cols
+            for c in range(cols - 1):
+                valid_tl |= 1 << (base + c)
+        self.valid_tl_mask: int = valid_tl
 
     def propagate(self, state: SolverState) -> bool:
-        vals = state.vals
-        for a, b, c, d in self.blocks:
-            va, vb, vc, vd = vals[a], vals[b], vals[c], vals[d]
-            if va == MINE or vb == MINE or vc == MINE or vd == MINE:
-                continue
-            s = (va == SAFE) + (vb == SAFE) + (vc == SAFE) + (vd == SAFE)
-            if s == 4:
+        valid_tl = self.valid_tl_mask
+        if valid_tl == 0:
+            return True
+        cols = self.cols
+        sm = state.safe_mask
+        s1 = sm >> 1
+        sc = sm >> cols
+        sc1 = sm >> (cols + 1)
+        # Contradiction if any 2x2 block is all SAFE
+        if sm & s1 & sc & sc1 & valid_tl:
+            return False
+        # Unit propagation: any 2x2 block with 3 SAFE + 1 UNKNOWN forces that cell to MINE
+        um = state.all_mask ^ state.mine_mask ^ sm
+        forced = (
+            (um & s1 & sc & sc1 & valid_tl)
+            | ((sm & (um >> 1) & sc & sc1 & valid_tl) << 1)
+            | ((sm & s1 & (um >> cols) & sc1 & valid_tl) << cols)
+            | ((sm & s1 & sc & (um >> (cols + 1)) & valid_tl) << (cols + 1))
+        )
+        while forced:
+            lsb = forced & -forced
+            if not state.assign(lsb.bit_length() - 1, MINE):
                 return False
-            if s == 3:
-                unk = a if va == UNKNOWN else (b if vb == UNKNOWN else (c if vc == UNKNOWN else d))
-                if not state.assign(unk, MINE):
-                    return False
+            forced ^= lsb
         return True
 
     def check_complete(self, state: SolverState) -> bool:
-        vals = state.vals
-        for a, b, c, d in self.blocks:
-            if vals[a] != MINE and vals[b] != MINE and vals[c] != MINE and vals[d] != MINE:
-                return False
-        return True
+        valid_tl = self.valid_tl_mask
+        if valid_tl == 0:
+            return True
+        cols = self.cols
+        mm = state.mine_mask
+        has_mine_tl = (mm | (mm >> 1) | (mm >> cols) | (mm >> (cols + 1))) & valid_tl
+        return has_mine_tl == valid_tl
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
-        vals = state.vals
-        best: list[int] = []
+        valid_tl = self.valid_tl_mask
+        if valid_tl == 0:
+            return []
+        cols = self.cols
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
+        has_mine_tl = (mm | (mm >> 1) | (mm >> cols) | (mm >> (cols + 1))) & valid_tl
+        unsat = valid_tl ^ has_mine_tl
+        best_mask = 0
         best_len = 5
-        for a, b, c, d in self.blocks:
-            if vals[a] == MINE or vals[b] == MINE or vals[c] == MINE or vals[d] == MINE:
-                continue
-            unks = [x for x in (a, b, c, d) if vals[x] == UNKNOWN]
-            if unks and len(unks) < best_len:
-                best_len = len(unks)
-                best = unks
-        return best
+        while unsat:
+            lsb = unsat & -unsat
+            bm = (lsb | (lsb << 1) | (lsb << cols) | (lsb << (cols + 1))) & um
+            cnt = bm.bit_count()
+            if 0 < cnt < best_len:
+                best_len = cnt
+                best_mask = bm
+                if best_len == 2:
+                    break
+            unsat ^= lsb
+        if best_mask == 0:
+            return []
+        out: list[int] = []
+        while best_mask:
+            lsb = best_mask & -best_mask
+            out.append(lsb.bit_length() - 1)
+            best_mask ^= lsb
+        return out
+
+
+class MinePackingBoundConstraint(RuleConstraint):
+    """Joint disjoint lower-bound packing across [Q] 2x2 blocks, [O] interior mines, and [V] clues.
+
+    Finds pairwise-disjoint at-least-k unknown-cell sets; if their combined
+    minimum exceeds `remaining_mines`, prunes immediately. If it equals
+    `remaining_mines`, forces every unknown cell outside the packed sets to SAFE.
+    """
+
+    rule_id = RuleId.Q
+    is_clue_rule = False
+    is_expensive = True
+
+    def __init__(
+        self,
+        rows: int,
+        cols: int,
+        valid_tl_mask: int,
+        border_mask: int = 0,
+        vanilla_clues: list[tuple[int, int]] | None = None,
+    ) -> None:
+        self.rows = rows
+        self.cols = cols
+        self.valid_tl_mask = valid_tl_mask
+        self.border_mask = border_mask
+        self._raw_clues = vanilla_clues or []
+        self._clue_masks: list[tuple[int, int]] | None = None
+
+    def propagate(self, state: SolverState) -> bool:
+        if state.total_mines is None:
+            return True
+        rem_m = state.total_mines - state.mine_count
+        if rem_m < 0:
+            return False
+        cols = self.cols
+        mm = state.mine_mask
+        sm = state.safe_mask
+        um = state.all_mask ^ mm ^ sm
+        if um == 0:
+            return True
+
+        clauses: list[tuple[int, int, int, int]] = []
+
+        # 1. Unsatisfied [Q] 2x2 blocks (each requires >= 1 mine)
+        valid_tl = self.valid_tl_mask
+        if valid_tl:
+            has_mine_tl = (mm | (mm >> 1) | (mm >> cols) | (mm >> (cols + 1))) & valid_tl
+            unsat = valid_tl ^ has_mine_tl
+            while unsat:
+                lsb = unsat & -unsat
+                bm = (lsb | (lsb << 1) | (lsb << cols) | (lsb << (cols + 1))) & um
+                cnt = bm.bit_count()
+                if cnt == 0:
+                    return False
+                clauses.append((cnt - 1, cnt, bm, 1))
+                unsat ^= lsb
+
+        # 2. Interior [O] MINE components not yet touching border (each exit set needs >= 1 mine)
+        b_mask = self.border_mask
+        if b_mask and mm:
+            rem_int = mm & ~state.flood4(b_mask, mm)
+            while rem_int:
+                seed = rem_int & -rem_int
+                comp = state.flood4(seed, rem_int)
+                rem_int ^= comp
+                exits = state.expand4(comp) & um
+                ec = exits.bit_count()
+                if ec == 0:
+                    return False
+                clauses.append((ec - 1, ec, exits, 1))
+
+        # 3. Unfinished [V] clues (each requires `need` mines among its unknown 8-neighbors)
+        if self._raw_clues:
+            if self._clue_masks is None:
+                neigh8 = state.neigh8
+                self._clue_masks = [
+                    (target, sum(1 << nb for nb in neigh8[idx]))
+                    for idx, target in self._raw_clues
+                ]
+            for target, nb_mask in self._clue_masks:
+                need = target - (nb_mask & mm).bit_count()
+                if need > 0:
+                    cm = nb_mask & um
+                    cnt = cm.bit_count()
+                    if cnt < need:
+                        return False
+                    clauses.append((cnt - need, cnt, cm, need))
+
+        if not clauses:
+            return True
+
+        clauses.sort()
+        used = 0
+        lb = 0
+        for _, _, mask, need in clauses:
+            if (mask & used) == 0:
+                used |= mask
+                lb += need
+                if lb > rem_m:
+                    return False
+
+        if lb == rem_m:
+            rem_free = um & ~used
+            while rem_free:
+                lsb = rem_free & -rem_free
+                if not state.assign(lsb.bit_length() - 1, SAFE):
+                    return False
+                rem_free ^= lsb
+        return True
+
+    def check_complete(self, state: SolverState) -> bool:
+        return True
 
 
 def _all_triples(rows: int, cols: int) -> list[tuple[int, int, int]]:

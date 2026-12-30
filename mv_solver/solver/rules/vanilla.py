@@ -51,33 +51,124 @@ class VanillaClueConstraint(RuleConstraint):
     def __init__(self, clues: list[tuple[int, int]]) -> None:
         # list of (cell_idx, clue_val)
         self.clues = clues
+        self._nb_masks: list[int] | None = None
+        self._overlap_pairs: list[tuple[int, int]] | None = None
+
+    def _init_masks(self, state: SolverState) -> None:
+        neigh8 = state.neigh8
+        nb_masks = [sum(1 << nb for nb in neigh8[idx]) for idx, _ in self.clues]
+        pairs: list[tuple[int, int]] = []
+        m = len(nb_masks)
+        for i in range(m):
+            mi = nb_masks[i]
+            for j in range(i + 1, m):
+                if mi & nb_masks[j]:
+                    pairs.append((i, j))
+        self._nb_masks = nb_masks
+        self._overlap_pairs = pairs
 
     def propagate(self, state: SolverState) -> bool:
-        vals = state.vals
-        neigh8 = state.neigh8
-        for idx, target in self.clues:
-            mines = 0
-            unknowns = 0
-            for nb in neigh8[idx]:
-                v = vals[nb]
-                if v == MINE:
-                    mines += 1
-                elif v == UNKNOWN:
-                    unknowns += 1
-            if mines > target or mines + unknowns < target:
+        if not self.clues:
+            return True
+        if self._nb_masks is None:
+            self._init_masks(state)
+        nb_masks = self._nb_masks
+        assert nb_masks is not None
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
+
+        u_masks: list[int] = []
+        rems: list[int] = []
+        for k, (_, target) in enumerate(self.clues):
+            nb_m = nb_masks[k]
+            mines = (nb_m & mm).bit_count()
+            u_m = nb_m & um
+            rem = target - mines
+            cnt = u_m.bit_count()
+            if rem < 0 or rem > cnt:
                 return False
-            if unknowns == 0:
+            if cnt > 0:
+                if rem == 0:
+                    m_bits = u_m
+                    while m_bits:
+                        lsb = m_bits & -m_bits
+                        if not state.assign(lsb.bit_length() - 1, SAFE):
+                            return False
+                        m_bits ^= lsb
+                    u_m = 0
+                elif rem == cnt:
+                    m_bits = u_m
+                    while m_bits:
+                        lsb = m_bits & -m_bits
+                        if not state.assign(lsb.bit_length() - 1, MINE):
+                            return False
+                        m_bits ^= lsb
+                    u_m = 0
+                    rem = 0
+            u_masks.append(u_m)
+            rems.append(rem)
+
+        # Pairwise subset / difference propagation across overlapping clues
+        pairs = self._overlap_pairs
+        assert pairs is not None
+        for i, j in pairs:
+            mi = u_masks[i]
+            mj = u_masks[j]
+            if mi == 0 or mj == 0 or (mi & mj) == 0:
                 continue
-            if mines == target:
-                for nb in neigh8[idx]:
-                    if vals[nb] == UNKNOWN:
-                        if not state.assign(nb, SAFE):
+            ri = rems[i]
+            rj = rems[j]
+            diff_ij = mi & ~mj
+            diff_ji = mj & ~mi
+            if ri > rj:
+                c_ij = diff_ij.bit_count()
+                if ri - rj > c_ij:
+                    return False
+                if ri - rj == c_ij:
+                    m_bits = diff_ij
+                    while m_bits:
+                        lsb = m_bits & -m_bits
+                        if not state.assign(lsb.bit_length() - 1, MINE):
                             return False
-            elif mines + unknowns == target:
-                for nb in neigh8[idx]:
-                    if vals[nb] == UNKNOWN:
-                        if not state.assign(nb, MINE):
+                        m_bits ^= lsb
+                    m_bits = diff_ji
+                    while m_bits:
+                        lsb = m_bits & -m_bits
+                        if not state.assign(lsb.bit_length() - 1, SAFE):
                             return False
+                        m_bits ^= lsb
+            elif rj > ri:
+                c_ji = diff_ji.bit_count()
+                if rj - ri > c_ji:
+                    return False
+                if rj - ri == c_ji:
+                    m_bits = diff_ji
+                    while m_bits:
+                        lsb = m_bits & -m_bits
+                        if not state.assign(lsb.bit_length() - 1, MINE):
+                            return False
+                        m_bits ^= lsb
+                    m_bits = diff_ij
+                    while m_bits:
+                        lsb = m_bits & -m_bits
+                        if not state.assign(lsb.bit_length() - 1, SAFE):
+                            return False
+                        m_bits ^= lsb
+            else:
+                if diff_ij == 0 and diff_ji != 0:
+                    m_bits = diff_ji
+                    while m_bits:
+                        lsb = m_bits & -m_bits
+                        if not state.assign(lsb.bit_length() - 1, SAFE):
+                            return False
+                        m_bits ^= lsb
+                elif diff_ji == 0 and diff_ij != 0:
+                    m_bits = diff_ij
+                    while m_bits:
+                        lsb = m_bits & -m_bits
+                        if not state.assign(lsb.bit_length() - 1, SAFE):
+                            return False
+                        m_bits ^= lsb
         return True
 
     def check_complete(self, state: SolverState) -> bool:

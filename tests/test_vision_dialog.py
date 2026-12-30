@@ -7,8 +7,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from mv2_solver.models import DialogKind, GameStatus
-from mv2_solver.vision.reader import ScreenReader
+from mv_solver.models import DialogKind, GameStatus
+from mv_solver.vision.reader import ScreenReader
 
 RULES2 = Path(__file__).resolve().parent.parent / "rules2"
 UX = Path(__file__).resolve().parent.parent / "ux"

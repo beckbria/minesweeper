@@ -1,0 +1,1495 @@
+"""Main automation controller coordinating capture, vision, solver, and clicks."""
+
+from __future__ import annotations
+
+import logging
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Protocol
+
+from PIL import Image, ImageChops
+
+from mv_solver.models import (
+    Action,
+    Board,
+    Cell,
+    CellState,
+    GameState,
+    GameStatus,
+    MenuEntry,
+    MenuEntryStatus,
+    MenuScreenKind,
+    MenuState,
+    Move,
+    Rect,
+)
+from mv_solver.solver.base import SolverError
+from mv_solver.solver.engine import SolverEngine
+from mv_solver.vision.board_detector import normalize_canvas
+from mv_solver.vision.dialog import has_modal_dialog
+from mv_solver.vision.menu import detect_exit_button, detect_menu, entries_match
+from mv_solver.vision.reader import ScreenReader
+
+logger = logging.getLogger(__name__)
+
+FAILURE_REPORT_START = ">" * 60
+FAILURE_REPORT_END = "<" * 60
+
+
+class GameBackend(Protocol):
+    """Abstraction over Win32 capture/input for easy offline testing."""
+
+    def capture(self) -> Image.Image: ...
+    def click(self, x: int, y: int, button: str) -> None: ...
+    def should_abort(self) -> bool: ...
+
+
+class Win32Backend:
+    """Live Windows backend targeting `Minesweeper Variants` (MV1) or `Minesweeper Variants 2` (MV2)."""
+
+    def __init__(
+        self,
+        class_name: str = "Engine",
+        caption: str | None = None,
+        game: int | None = None,
+    ) -> None:
+        from mv_solver.win32.window import (
+            bring_to_foreground,
+            enable_dpi_awareness,
+            find_game_window,
+        )
+
+        enable_dpi_awareness()
+        self.window = find_game_window(class_name=class_name, caption=caption, game=game)
+        bring_to_foreground(self.window.hwnd)
+        time.sleep(0.1)
+
+    def capture(self) -> Image.Image:
+        from mv_solver.win32.capture import capture_client_area
+
+        return capture_client_area(self.window.hwnd)
+
+    def click(self, x: int, y: int, button: str) -> None:
+        from mv_solver.win32.input_driver import click_client
+
+        click_client(self.window.hwnd, x, y, button=button)
+
+    def should_abort(self) -> bool:
+        from mv_solver.win32.input_driver import is_escape_pressed
+
+        return is_escape_pressed()
+
+
+@dataclass
+class RunResult:
+    outcome: str  # PERFECT_CLEAR, SOLVED, FAILURE, DRY_RUN, STUCK, ABORTED, ERROR, MAX_STEPS, AUTOCOMPLETE_DONE
+    steps: int = 0
+    puzzles_cleared: int = 0
+    sections_attempted: int = 0
+    sections_completed: int = 0
+    sections_failed: int = 0
+    moves_executed: list[Move] = field(default_factory=list)
+    last_state: GameState | None = None
+    message: str = ""
+    failure_report: str | None = None
+
+
+def _images_differ(a: Image.Image, b: Image.Image) -> bool:
+    if a.size != b.size:
+        return True
+    diff = ImageChops.difference(a.convert("RGB"), b.convert("RGB"))
+    return diff.getbbox() is not None
+
+
+def _cell_symbol(cell: Cell) -> str:
+    if cell.state == CellState.UNREVEALED:
+        return "."
+    if cell.state == CellState.FLAG:
+        return "F"
+    if cell.state == CellState.HIDDEN_CLUE:
+        return "?"
+    if cell.state == CellState.SECONDARY_UNDECIDED:
+        return "."
+    if cell.state == CellState.SECONDARY_REJECTED:
+        return "X"
+    if cell.state == CellState.SECONDARY_LOCKED:
+        return "O"
+    if cell.state == CellState.CLUE:
+        if cell.wall_lengths is not None:
+            base = "/".join(str(x) for x in cell.wall_lengths)
+        elif cell.clue_dir == "V" and cell.clue_value is not None:
+            base = f"↕{cell.clue_value}"
+        elif cell.clue_dir == "H" and cell.clue_value is not None:
+            base = f"↔{cell.clue_value}"
+        elif cell.clue_pair_tokens is not None:
+            base = "".join(cell.clue_pair_tokens)
+        elif cell.clue_pair is not None:
+            pair_str = f"{cell.clue_pair[0]}{cell.clue_pair[1]}"
+            if cell.liar_marked:
+                base = f"{pair_str}±"
+            elif cell.raw_text.endswith("?"):
+                base = f"{pair_str}?"
+            else:
+                base = pair_str
+        elif cell.liar_marked and cell.clue_value is not None:
+            base = f"{cell.clue_value}±"
+        elif cell.clue_letter:
+            base = cell.clue_letter
+        elif cell.clue_value is not None:
+            base = (
+                f"{cell.clue_value}?"
+                if cell.raw_text.endswith("?")
+                else str(cell.clue_value)
+            )
+        else:
+            base = cell.raw_text or "C"
+        eff_rules = cell.effective_cell_rules
+        if eff_rules:
+            suffix = "".join(r.value for r in eff_rules)
+            return f"{base}_{suffix}"
+        return base
+    return f"UNKNOWN({cell.raw_text!r})"
+
+
+def _diff_boards(prev: Board, curr: Board) -> list[str]:
+    if (prev.rows, prev.cols) != (curr.rows, curr.cols):
+        return [f"board size changed {prev.rows}x{prev.cols} -> {curr.rows}x{curr.cols}"]
+    changes: list[str] = []
+    for r in range(curr.rows):
+        for c in range(curr.cols):
+            old = prev.cell(r, c)
+            new = curr.cell(r, c)
+            if (
+                old.state != new.state
+                or old.clue_value != new.clue_value
+                or old.clue_pair != new.clue_pair
+                or old.clue_pair_tokens != new.clue_pair_tokens
+                or old.product_sq != new.product_sq
+                or old.clue_letter != new.clue_letter
+                or old.liar_marked != new.liar_marked
+                or old.wall_lengths != new.wall_lengths
+                or old.clue_dir != new.clue_dir
+                or old.cell_rule != new.cell_rule
+                or old.cell_rules != new.cell_rules
+                or old.raw_text != new.raw_text
+            ):
+                new_sym = _cell_symbol(new)
+                if old.state in (CellState.UNREVEALED, CellState.SECONDARY_UNDECIDED):
+                    changes.append(f"({r}, {c})={new_sym}")
+                else:
+                    changes.append(f"({r}, {c}): {_cell_symbol(old)}->{new_sym}")
+    return changes
+
+
+def _is_hud_consistent(state: GameState) -> bool:
+    if state.board is None:
+        return True
+    hud = state.hud
+    board = state.board
+    if board.count_state(CellState.UNKNOWN) > 0:
+        return False
+    if state.secondary_board is not None and state.secondary_board.count_state(CellState.UNKNOWN) > 0:
+        return False
+    if hud.remaining_cells is not None:
+        unrev = board.count_state(CellState.UNREVEALED)
+        if unrev != hud.remaining_cells:
+            return False
+    if hud.total_mines is not None and hud.remaining_mines is not None:
+        flags = board.count_state(CellState.FLAG)
+        if hud.remaining_mines + flags != hud.total_mines:
+            return False
+    return True
+
+
+def _button_for_action(action: Action) -> str:
+    if action in (Action.FLAG, Action.SECONDARY_LOCK):
+        return "right"
+    return "left"
+
+
+def _move_belief(action: Action) -> str:
+    if action == Action.REVEAL:
+        return "EMPTY (safe)"
+    if action == Action.FLAG:
+        return "MINE"
+    if action == Action.SECONDARY_LOCK:
+        return "SECONDARY LOCK (match)"
+    if action == Action.SECONDARY_REJECT:
+        return "SECONDARY REJECT (non-match)"
+    return action.value
+
+
+def _format_move_detail(mv: Move) -> str:
+    return (
+        f"({mv.row}, {mv.col}) on {mv.board_target} board — "
+        f"believed {_move_belief(mv.action)} "
+        f"[action={mv.action.value}, button={_button_for_action(mv.action)}, reason={mv.reason!r}]"
+    )
+
+
+def _format_coloring(board: Board) -> list[str]:
+    if not any(cell.colored for row in board.cells for cell in row):
+        return []
+    for p in (0, 1):
+        if all(
+            cell.colored == ((r + c) % 2 == p)
+            for r, row in enumerate(board.cells)
+            for c, cell in enumerate(row)
+        ):
+            parity_label = "colored" if p == 0 else "uncolored"
+            return [f"Coloring: checkerboard ((0, 0) is {parity_label})"]
+    lines = ["Coloring ('#'=colored, '.'=uncolored):"]
+    for row in board.cells:
+        lines.append("".join("#" if cell.colored else "." for cell in row))
+    return lines
+
+
+def _format_board_section(label: str, state: GameState | None) -> list[str]:
+    if state is None or state.board is None:
+        return [f"{label}: <unavailable>"]
+    b = state.board
+    hud = state.hud
+    lines = [
+        f"{label} ({b.rows}x{b.cols}, rem_mines={hud.remaining_mines}/{hud.total_mines}, rem_cells={hud.remaining_cells}):",
+        b.to_ascii(),
+    ]
+    lines.extend(_format_coloring(b))
+    if state.secondary_board is not None:
+        sb = state.secondary_board
+        lines.append(f"{label} secondary ({sb.rows}x{sb.cols}):")
+        lines.append(sb.to_ascii())
+    return lines
+
+
+def format_failure_report(
+    *,
+    outcome: str,
+    message: str,
+    mode: str,
+    puzzle_steps: int,
+    current_state: GameState | None,
+    initial_state: GameState | None,
+    final_board_state: GameState | None,
+    clicked_moves: list[Move],
+    puzzle_moves: list[tuple[int, Move]],
+) -> str:
+    """Format a delimited diagnostic report for puzzle failures or stalls."""
+    puzzle_id = "<unknown>"
+    for st in (current_state, final_board_state, initial_state):
+        if st is not None and st.hud.puzzle_id:
+            puzzle_id = st.hud.puzzle_id
+            break
+
+    hud = None
+    for st in (final_board_state, current_state, initial_state):
+        if st is not None and st.hud.rules:
+            hud = st.hud
+            break
+    if hud is None:
+        for st in (current_state, final_board_state, initial_state):
+            if st is not None:
+                hud = st.hud
+                break
+
+    lines = [
+        FAILURE_REPORT_START,
+        f"FAILURE REPORT ({outcome})",
+        f"Message:    {message}",
+    ]
+    if current_state is not None and current_state.dialog.header_text:
+        lines.append(f"Dialog:     {current_state.dialog.header_text}")
+    lines.append(f"Puzzle ID:  {puzzle_id}")
+    if hud is not None:
+        lines.append(
+            f"Rules:      {[r.value for r in hud.rules]} (coloring={hud.has_coloring})"
+        )
+        lines.append(
+            f"Mines/Grid: total={hud.total_mines} grid_spec={hud.grid_spec} "
+            f"mode={mode} puzzle_steps={puzzle_steps}"
+        )
+    else:
+        lines.append(f"Mines/Grid: total=None grid_spec=None mode={mode} puzzle_steps={puzzle_steps}")
+
+    if len(clicked_moves) == 1:
+        lines.append("Clicked space:")
+        lines.append(f"  {_format_move_detail(clicked_moves[0])}")
+    elif len(clicked_moves) > 1:
+        lines.append("Clicked spaces (batch step — one of these triggered the error):")
+        for idx, mv in enumerate(clicked_moves, start=1):
+            lines.append(f"  {idx}. {_format_move_detail(mv)}")
+    else:
+        lines.append("Clicked space: <none>")
+
+    lines.extend(_format_board_section("Initial board", initial_state))
+    final_label = (
+        "Final board (last observed before failure)"
+        if current_state is not None and current_state.board is None and final_board_state is not None
+        else "Final board"
+    )
+    lines.extend(_format_board_section(final_label, final_board_state))
+
+    if puzzle_moves:
+        lines.append(f"Puzzle move history ({len(puzzle_moves)} move(s)):")
+        for step_no, mv in puzzle_moves:
+            lines.append(f"  Step {step_no}: {_format_move_detail(mv)}")
+
+    lines.append(FAILURE_REPORT_END)
+    return "\n".join(lines)
+
+
+class SolverController:
+    """Runs the capture -> parse -> solve -> click -> verify loop."""
+
+    def __init__(
+        self,
+        backend: GameBackend,
+        reader: ScreenReader | None = None,
+        solver: SolverEngine | None = None,
+        menu_reader: Callable[[Image.Image], MenuState] | None = None,
+        exit_button_detector: Callable[[Image.Image], Rect | None] | None = None,
+    ) -> None:
+        self.backend = backend
+        self.reader = reader if reader is not None else ScreenReader()
+        self.solver = solver if solver is not None else SolverEngine()
+        self.menu_reader = menu_reader if menu_reader is not None else detect_menu
+        self.exit_button_detector = (
+            exit_button_detector if exit_button_detector is not None else detect_exit_button
+        )
+
+    def _sleep_abortable(self, seconds: float) -> bool:
+        """Sleep for `seconds` in small slices; return True if aborted via ESC."""
+        if seconds <= 0:
+            return self.backend.should_abort()
+        deadline = time.monotonic() + seconds
+        while True:
+            if self.backend.should_abort():
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            time.sleep(min(0.1, remaining))
+
+    def _capture_consistent_state(
+        self,
+        retries: int = 3,
+        retry_delay: float = 0.15,
+        require_perfect_counter: bool = False,
+    ) -> tuple[Image.Image, GameState]:
+        im = self.backend.capture()
+        state = self.reader.read(im)
+        for _ in range(retries):
+            board_ready = (state.status != GameStatus.PLAYING) or (
+                state.board is not None and _is_hud_consistent(state)
+            )
+            counter_ok = (
+                (not require_perfect_counter)
+                or (state.status == GameStatus.RULES_START)
+                or (state.hud.perfect_clears is not None)
+            )
+            if board_ready and counter_ok:
+                break
+            time.sleep(retry_delay)
+            im = self.backend.capture()
+            state = self.reader.read(im)
+        if state.status == GameStatus.PLAYING and state.board is not None and not _is_hud_consistent(state):
+            logger.warning(
+                "HUD/board mismatch after %d retries: unrev=%d (hud=%s), flags=%d, rem_mines=%s, total=%s, unknown=%d",
+                retries,
+                state.board.count_state(CellState.UNREVEALED),
+                state.hud.remaining_cells,
+                state.board.count_state(CellState.FLAG),
+                state.hud.remaining_mines,
+                state.hud.total_mines,
+                state.board.count_state(CellState.UNKNOWN),
+            )
+        return im, state
+
+    def _save_debug(self, debug_dir: Path | None, im: Image.Image, label: str) -> None:
+        if debug_dir is None:
+            return
+        debug_dir.mkdir(parents=True, exist_ok=True)
+        out = debug_dir / f"{int(time.time() * 1000)}_{label}.png"
+        im.save(out)
+        logger.info("Saved debug screenshot to %s", out)
+
+    def _emit_failure_report(
+        self,
+        *,
+        outcome: str,
+        message: str,
+        mode: str,
+        puzzle_steps: int,
+        current_state: GameState | None,
+        initial_state: GameState | None,
+        final_board_state: GameState | None,
+        clicked_moves: list[Move],
+        puzzle_moves: list[tuple[int, Move]],
+    ) -> str:
+        report = format_failure_report(
+            outcome=outcome,
+            message=message,
+            mode=mode,
+            puzzle_steps=puzzle_steps,
+            current_state=current_state,
+            initial_state=initial_state,
+            final_board_state=final_board_state,
+            clicked_moves=clicked_moves,
+            puzzle_moves=puzzle_moves,
+        )
+        logger.error("\n%s", report)
+        return report
+
+    def run(
+        self,
+        mode: str = "batch",
+        dry_run: bool = False,
+        click_delay: float = 0.15,
+        max_steps: int = 200,
+        debug_dir: Path | None = None,
+        frame_wait_timeout: float = 1.0,
+        solve_count: int | None = None,
+        solve_to: int | None = None,
+        next_level_delay: float = 2.0,
+        rules_start_delay: float = 2.0,
+        modal_wait_timeout: float = 1.5,
+    ) -> RunResult:
+        if mode not in ("single", "batch"):
+            raise ValueError(f"Unsupported mode: {mode!r}")
+        if solve_count is not None and solve_to is not None:
+            raise ValueError("solve_count and solve_to are mutually exclusive.")
+        for name, val in (("solve_count", solve_count), ("solve_to", solve_to)):
+            if val is not None:
+                if isinstance(val, bool) or not isinstance(val, int) or not (1 <= val <= 20):
+                    raise ValueError(f"{name} must be an integer between 1 and 20, got {val!r}.")
+
+        multi_mode = (solve_count is not None) or (solve_to is not None)
+        executed: list[Move] = []
+        last_state: GameState | None = None
+        total_steps = 0
+        puzzles_cleared = 0
+        stalled_clears = 0
+        consecutive_next_clicks = 0
+        consecutive_start_clicks = 0
+
+        while True:
+            prev_board: Board | None = None
+            prev_sec_board: Board | None = None
+            initial_state: GameState | None = None
+            prev_board_state: GameState | None = None
+            puzzle_moves: list[tuple[int, Move]] = []
+            last_step_moves: list[Move] = []
+            puzzle_steps = 0
+            puzzle_start_perfect_clears: int | None = None
+
+            for _ in range(1, max_steps + 1):
+                if self.backend.should_abort():
+                    return RunResult(
+                        outcome="ABORTED",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=executed,
+                        last_state=last_state,
+                        message="Aborted by user (ESC pressed).",
+                    )
+
+                im, state = self._capture_consistent_state(
+                    require_perfect_counter=(solve_to is not None)
+                )
+                last_state = state
+
+                while state.status == GameStatus.RULES_START:
+                    if dry_run:
+                        return RunResult(
+                            outcome="DRY_RUN",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Dry-run stopped on intro rules dialog (would click Start).",
+                        )
+
+                    consecutive_start_clicks += 1
+                    if consecutive_start_clicks > 2:
+                        self._save_debug(debug_dir, im, "rules_start_stuck")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Failed to dismiss intro rules dialog after clicking Start.",
+                        )
+
+                    start_btn = state.dialog.buttons.get("Start")
+                    if start_btn is None:
+                        self._save_debug(debug_dir, im, "no_start_button")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Could not locate 'Start' button on intro rules dialog.",
+                        )
+
+                    if self.backend.should_abort():
+                        return RunResult(
+                            outcome="ABORTED",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Aborted by user (ESC pressed).",
+                        )
+
+                    sx, sy = start_btn.center
+                    logger.info(
+                        "Intro rules dialog detected; clicking 'Start' at (%d, %d) and waiting %.1fs.",
+                        sx,
+                        sy,
+                        rules_start_delay,
+                    )
+                    self.backend.click(sx, sy, "left")
+                    if self._sleep_abortable(rules_start_delay):
+                        return RunResult(
+                            outcome="ABORTED",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Aborted by user (ESC pressed).",
+                        )
+
+                    im, state = self._capture_consistent_state(
+                        require_perfect_counter=(solve_to is not None)
+                    )
+                    last_state = state
+
+                consecutive_start_clicks = 0
+
+                if state.status == GameStatus.SOLVED and not dry_run and puzzle_steps > 0 and modal_wait_timeout > 0:
+                    deadline = time.monotonic() + modal_wait_timeout
+                    while state.status == GameStatus.SOLVED and time.monotonic() < deadline:
+                        if self.backend.should_abort():
+                            return RunResult(
+                                outcome="ABORTED",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Aborted by user (ESC pressed).",
+                            )
+                        time.sleep(0.1)
+                        im, state = self._capture_consistent_state(
+                            require_perfect_counter=(solve_to is not None)
+                        )
+                        last_state = state
+
+                if state.status == GameStatus.PERFECT_CLEAR:
+                    if not multi_mode:
+                        return RunResult(
+                            outcome="PERFECT_CLEAR",
+                            steps=total_steps,
+                            puzzles_cleared=1 if puzzle_steps > 0 else 0,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Perfect clear detected!",
+                        )
+
+                    if puzzle_steps > 0:
+                        puzzles_cleared += 1
+
+                    if solve_count is not None:
+                        logger.info(
+                            "Perfect clear %d/%d completed.", puzzles_cleared, solve_count
+                        )
+                        if puzzles_cleared >= solve_count:
+                            return RunResult(
+                                outcome="PERFECT_CLEAR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message=f"Perfect-cleared {puzzles_cleared}/{solve_count} puzzle(s)!",
+                            )
+
+                    if solve_to is not None:
+                        curr_pc = state.hud.perfect_clears
+                        if curr_pc is None:
+                            self._save_debug(debug_dir, im, "missing_counter")
+                            return RunResult(
+                                outcome="ERROR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Could not read lower-right perfect-solve counter.",
+                            )
+                        if puzzle_steps > 0:
+                            if puzzle_start_perfect_clears is not None and curr_pc <= puzzle_start_perfect_clears:
+                                stalled_clears += 1
+                            else:
+                                stalled_clears = 0
+                        logger.info(
+                            "Perfect clear counter at %d (target: %d, cleared this run: %d).",
+                            curr_pc,
+                            solve_to,
+                            puzzles_cleared,
+                        )
+                        if curr_pc >= solve_to:
+                            return RunResult(
+                                outcome="PERFECT_CLEAR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message=(
+                                    f"Reached perfect-solve counter {curr_pc} "
+                                    f"(target: {solve_to}) after clearing {puzzles_cleared} puzzle(s)."
+                                ),
+                            )
+                        if stalled_clears >= 2:
+                            self._save_debug(debug_dir, im, "counter_stalled")
+                            return RunResult(
+                                outcome="ERROR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message=(
+                                    f"Perfect-solve counter stalled at {curr_pc} after "
+                                    f"{stalled_clears} consecutive clears."
+                                ),
+                            )
+
+                    if dry_run:
+                        return RunResult(
+                            outcome="DRY_RUN",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Dry-run stopped on Perfect clear dialog (would click Next Level).",
+                        )
+
+                    consecutive_next_clicks += 1
+                    if consecutive_next_clicks > 2:
+                        self._save_debug(debug_dir, im, "next_level_stuck")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Failed to advance past Perfect clear dialog after clicking Next Level.",
+                        )
+
+                    next_btn = state.dialog.buttons.get("Next Level")
+                    if next_btn is None:
+                        self._save_debug(debug_dir, im, "no_next_level_button")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Could not locate 'Next Level' button on Perfect clear dialog.",
+                        )
+
+                    if self.backend.should_abort():
+                        return RunResult(
+                            outcome="ABORTED",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Aborted by user (ESC pressed).",
+                        )
+
+                    nx, ny = next_btn.center
+                    logger.info(
+                        "Clicking 'Next Level' at (%d, %d) and waiting %.1fs before next puzzle.",
+                        nx,
+                        ny,
+                        next_level_delay,
+                    )
+                    self.backend.click(nx, ny, "left")
+                    if self._sleep_abortable(next_level_delay):
+                        return RunResult(
+                            outcome="ABORTED",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Aborted by user (ESC pressed).",
+                        )
+                    break
+
+                if state.status == GameStatus.SOLVED:
+                    if multi_mode and puzzle_steps == 0:
+                        if solve_to is not None:
+                            curr_pc = state.hud.perfect_clears
+                            if curr_pc is None:
+                                self._save_debug(debug_dir, im, "missing_counter")
+                                return RunResult(
+                                    outcome="ERROR",
+                                    steps=total_steps,
+                                    puzzles_cleared=puzzles_cleared,
+                                    moves_executed=executed,
+                                    last_state=state,
+                                    message="Could not read lower-right perfect-solve counter.",
+                                )
+                            if curr_pc >= solve_to:
+                                return RunResult(
+                                    outcome="PERFECT_CLEAR",
+                                    steps=total_steps,
+                                    puzzles_cleared=puzzles_cleared,
+                                    moves_executed=executed,
+                                    last_state=state,
+                                    message=(
+                                        f"Perfect-solve counter already at {curr_pc} "
+                                        f"(target: {solve_to})."
+                                    ),
+                                )
+                        if dry_run:
+                            return RunResult(
+                                outcome="DRY_RUN",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Dry-run stopped on already-solved puzzle (would click top-right Next button).",
+                            )
+                        consecutive_next_clicks += 1
+                        if consecutive_next_clicks > 2:
+                            self._save_debug(debug_dir, im, "next_level_stuck")
+                            return RunResult(
+                                outcome="ERROR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Failed to advance past already-solved puzzle after clicking top-right Next button.",
+                            )
+                        next_btn = state.next_button
+                        if next_btn is None:
+                            self._save_debug(debug_dir, im, "no_next_button")
+                            return RunResult(
+                                outcome="ERROR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Could not locate top-right Next button on solved puzzle.",
+                            )
+                        if self.backend.should_abort():
+                            return RunResult(
+                                outcome="ABORTED",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Aborted by user (ESC pressed).",
+                            )
+                        nx, ny = next_btn.center
+                        logger.info(
+                            "Already-solved puzzle detected; clicking top-right Next button at (%d, %d) and waiting %.1fs.",
+                            nx,
+                            ny,
+                            next_level_delay,
+                        )
+                        self.backend.click(nx, ny, "left")
+                        if self._sleep_abortable(next_level_delay):
+                            return RunResult(
+                                outcome="ABORTED",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Aborted by user (ESC pressed).",
+                            )
+                        break
+
+                    if not dry_run and prev_board is not None and state.board is not None:
+                        changes = _diff_boards(prev_board, state.board)
+                        if changes:
+                            logger.info(
+                                "Board update (rem mines=%s, cells=%s): %s",
+                                state.hud.remaining_mines,
+                                state.hud.remaining_cells,
+                                ", ".join(changes),
+                            )
+                    return RunResult(
+                        outcome="SOLVED",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=executed,
+                        last_state=state,
+                        message="Level solved (0/0 remaining, Next button highlighted).",
+                    )
+                if state.status == GameStatus.FAILURE:
+                    msg = (
+                        f"Failure dialog detected ({state.dialog.header_text})."
+                        if state.dialog.header_text
+                        else "Failure dialog detected (clicked a mine)."
+                    )
+                    report = self._emit_failure_report(
+                        outcome="FAILURE",
+                        message=msg,
+                        mode=mode,
+                        puzzle_steps=puzzle_steps,
+                        current_state=state,
+                        initial_state=initial_state,
+                        final_board_state=prev_board_state,
+                        clicked_moves=last_step_moves,
+                        puzzle_moves=puzzle_moves,
+                    )
+                    self._save_debug(debug_dir, im, "failure")
+                    return RunResult(
+                        outcome="FAILURE",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=executed,
+                        last_state=state,
+                        message=msg,
+                        failure_report=report,
+                    )
+
+                if state.board is None or state.board.geometry is None:
+                    msg = "Could not detect game board in screenshot."
+                    report = self._emit_failure_report(
+                        outcome="ERROR",
+                        message=msg,
+                        mode=mode,
+                        puzzle_steps=puzzle_steps,
+                        current_state=state,
+                        initial_state=initial_state,
+                        final_board_state=prev_board_state,
+                        clicked_moves=[],
+                        puzzle_moves=puzzle_moves,
+                    )
+                    self._save_debug(debug_dir, im, "no_board")
+                    return RunResult(
+                        outcome="ERROR",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=executed,
+                        last_state=state,
+                        message=msg,
+                        failure_report=report,
+                    )
+
+                consecutive_next_clicks = 0
+
+                if solve_to is not None and puzzle_steps == 0:
+                    curr_pc = state.hud.perfect_clears
+                    if curr_pc is None:
+                        self._save_debug(debug_dir, im, "missing_counter")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Could not read lower-right perfect-solve counter.",
+                        )
+                    puzzle_start_perfect_clears = curr_pc
+                    if curr_pc >= solve_to:
+                        return RunResult(
+                            outcome="PERFECT_CLEAR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message=(
+                                f"Perfect-solve counter already at {curr_pc} "
+                                f"(target: {solve_to})."
+                            ),
+                        )
+
+                if not dry_run:
+                    if prev_board is None:
+                        logger.info(
+                            "Initial board: %s rules=%s mines=%s/%s cells=%s (%dx%d)\n%s",
+                            state.hud.puzzle_id or "<unknown>",
+                            [r.value for r in state.hud.rules],
+                            state.hud.remaining_mines,
+                            state.hud.total_mines,
+                            state.hud.remaining_cells,
+                            state.board.rows,
+                            state.board.cols,
+                            state.board.to_ascii(),
+                        )
+                        if state.secondary_board is not None:
+                            logger.info(
+                                "Initial secondary board (%dx%d):\n%s",
+                                state.secondary_board.rows,
+                                state.secondary_board.cols,
+                                state.secondary_board.to_ascii(),
+                            )
+                    else:
+                        changes = _diff_boards(prev_board, state.board)
+                        sec_changes: list[str] = []
+                        if prev_sec_board is not None and state.secondary_board is not None:
+                            sec_changes = _diff_boards(prev_sec_board, state.secondary_board)
+                        if changes:
+                            logger.info(
+                                "Board update (rem mines=%s, cells=%s): %s",
+                                state.hud.remaining_mines,
+                                state.hud.remaining_cells,
+                                ", ".join(changes),
+                            )
+                        if sec_changes:
+                            logger.info(
+                                "Secondary board update: %s",
+                                ", ".join(sec_changes),
+                            )
+                        if not changes and not sec_changes:
+                            logger.warning(
+                                "No board cell changes detected after previous step (rem mines=%s, cells=%s)",
+                                state.hud.remaining_mines,
+                                state.hud.remaining_cells,
+                            )
+                if initial_state is None:
+                    initial_state = state
+                prev_board = state.board
+                prev_sec_board = state.secondary_board
+                prev_board_state = state
+
+                try:
+                    moves = self.solver.find_forced_moves(state, find_all=True)
+                except SolverError as exc:
+                    msg = str(exc)
+                    report = self._emit_failure_report(
+                        outcome="ERROR",
+                        message=msg,
+                        mode=mode,
+                        puzzle_steps=puzzle_steps,
+                        current_state=state,
+                        initial_state=initial_state,
+                        final_board_state=state,
+                        clicked_moves=[],
+                        puzzle_moves=puzzle_moves,
+                    )
+                    self._save_debug(debug_dir, im, "solver_error")
+                    return RunResult(
+                        outcome="ERROR",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=executed,
+                        last_state=state,
+                        message=msg,
+                        failure_report=report,
+                    )
+
+                if not moves:
+                    msg = "No deterministically forced moves found (refusing to guess)."
+                    report = self._emit_failure_report(
+                        outcome="STUCK",
+                        message=msg,
+                        mode=mode,
+                        puzzle_steps=puzzle_steps,
+                        current_state=state,
+                        initial_state=initial_state,
+                        final_board_state=state,
+                        clicked_moves=[],
+                        puzzle_moves=puzzle_moves,
+                    )
+                    self._save_debug(debug_dir, im, "stuck")
+                    return RunResult(
+                        outcome="STUCK",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=executed,
+                        last_state=state,
+                        message=msg,
+                        failure_report=report,
+                    )
+
+                total_steps += 1
+                puzzle_steps += 1
+
+                if dry_run:
+                    return RunResult(
+                        outcome="DRY_RUN",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=moves,
+                        last_state=state,
+                        message=f"Dry-run found {len(moves)} forced move(s).",
+                    )
+
+                to_run = moves[:1] if mode == "single" else moves
+                last_step_moves = []
+                prev_im = im
+                for move_idx, mv in enumerate(to_run):
+                    if self.backend.should_abort():
+                        return RunResult(
+                            outcome="ABORTED",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Aborted by user (ESC pressed).",
+                        )
+                    target_board = (
+                        state.secondary_board
+                        if mv.board_target == "secondary"
+                        else state.board
+                    )
+                    if target_board is None or target_board.geometry is None:
+                        msg = f"Missing geometry for target board {mv.board_target!r}."
+                        report = self._emit_failure_report(
+                            outcome="ERROR",
+                            message=msg,
+                            mode=mode,
+                            puzzle_steps=puzzle_steps,
+                            current_state=state,
+                            initial_state=initial_state,
+                            final_board_state=state,
+                            clicked_moves=[mv],
+                            puzzle_moves=puzzle_moves,
+                        )
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message=msg,
+                            failure_report=report,
+                        )
+                    cx, cy = target_board.geometry.cell_center(mv.row, mv.col)
+                    btn = _button_for_action(mv.action)
+                    logger.info(
+                        "Step %d: %s (%d, %d) via %s click at (%d, %d) [%s]",
+                        total_steps,
+                        mv.action.value,
+                        mv.row,
+                        mv.col,
+                        btn,
+                        cx,
+                        cy,
+                        mv.reason,
+                    )
+                    self.backend.click(cx, cy, btn)
+                    executed.append(mv)
+                    last_step_moves.append(mv)
+                    puzzle_moves.append((puzzle_steps, mv))
+
+                    # Wait briefly for visual frame update after each click
+                    if frame_wait_timeout > 0:
+                        deadline = time.monotonic() + frame_wait_timeout
+                        frame_changed = False
+                        while time.monotonic() < deadline:
+                            if self.backend.should_abort():
+                                return RunResult(
+                                    outcome="ABORTED",
+                                    steps=total_steps,
+                                    puzzles_cleared=puzzles_cleared,
+                                    moves_executed=executed,
+                                    last_state=state,
+                                    message="Aborted by user (ESC pressed).",
+                                )
+                            next_im = self.backend.capture()
+                            if _images_differ(prev_im, next_im):
+                                prev_im = next_im
+                                frame_changed = True
+                                break
+                            time.sleep(0.03)
+                        if move_idx + 1 < len(to_run):
+                            if not frame_changed:
+                                logger.warning(
+                                    "No visual change detected after %s (%d, %d); "
+                                    "stopping batch early to re-sync board state.",
+                                    mv.action.value,
+                                    mv.row,
+                                    mv.col,
+                                )
+                                break
+                            if has_modal_dialog(normalize_canvas(prev_im)[0]):
+                                logger.info(
+                                    "Modal dialog detected mid-batch after %s (%d, %d); "
+                                    "stopping batch early.",
+                                    mv.action.value,
+                                    mv.row,
+                                    mv.col,
+                                )
+                                break
+
+                    if click_delay > 0:
+                        time.sleep(click_delay)
+            else:
+                msg = f"Reached max_steps={max_steps}."
+                report = self._emit_failure_report(
+                    outcome="MAX_STEPS",
+                    message=msg,
+                    mode=mode,
+                    puzzle_steps=puzzle_steps,
+                    current_state=last_state,
+                    initial_state=initial_state,
+                    final_board_state=prev_board_state,
+                    clicked_moves=[],
+                    puzzle_moves=puzzle_moves,
+                )
+                return RunResult(
+                    outcome="MAX_STEPS",
+                    steps=total_steps,
+                    puzzles_cleared=puzzles_cleared,
+                    moves_executed=executed,
+                    last_state=last_state,
+                    message=msg,
+                    failure_report=report,
+                )
+
+    def _capture_menu_state(
+        self,
+        expected_kind: MenuScreenKind | None = None,
+        retries: int = 4,
+        retry_delay: float = 0.25,
+    ) -> tuple[Image.Image, MenuState, bool]:
+        """Capture and classify menu screen, retrying briefly while transitions settle.
+
+        Returns `(image, menu_state, aborted)`.
+        """
+        im = self.backend.capture()
+        menu = self.menu_reader(im)
+        for _ in range(retries):
+            if self.backend.should_abort():
+                return im, menu, True
+            if expected_kind is None and menu.kind != MenuScreenKind.UNKNOWN:
+                break
+            if expected_kind is not None and menu.kind == expected_kind:
+                break
+            if self._sleep_abortable(retry_delay):
+                return im, menu, True
+            im = self.backend.capture()
+            menu = self.menu_reader(im)
+        return im, menu, False
+
+    def _exit_to_menu(
+        self,
+        expected_kind: MenuScreenKind,
+        menu_transition_delay: float = 1.5,
+        debug_dir: Path | None = None,
+    ) -> str:
+        """Navigate back from a puzzle or dialog screen to the expected menu screen.
+
+        Returns `"OK"`, `"ABORTED"`, or `"ERROR"`.
+        """
+        for _ in range(6):
+            if self.backend.should_abort():
+                return "ABORTED"
+            im = self.backend.capture()
+            if self.menu_reader(im).kind == expected_kind:
+                return "OK"
+            state = self.reader.read(im)
+            if state.status == GameStatus.PERFECT_CLEAR:
+                back_btn = state.dialog.buttons.get("Back")
+                if back_btn is not None:
+                    bx, by = back_btn.center
+                    logger.info("Clicking 'Back' on Perfect clear dialog at (%d, %d).", bx, by)
+                    self.backend.click(bx, by, "left")
+                else:
+                    exit_btn = self.exit_button_detector(im)
+                    if exit_btn is None:
+                        self._save_debug(debug_dir, im, "autocomplete_no_back_or_exit")
+                        return "ERROR"
+                    ex, ey = exit_btn.center
+                    logger.info(
+                        "No 'Back' button on Perfect clear dialog; clicking top-right X at (%d, %d).",
+                        ex,
+                        ey,
+                    )
+                    self.backend.click(ex, ey, "left")
+            elif state.status == GameStatus.FAILURE:
+                restart_btn = state.dialog.buttons.get("Restart")
+                if restart_btn is None:
+                    self._save_debug(debug_dir, im, "autocomplete_no_restart_button")
+                    return "ERROR"
+                rx, ry = restart_btn.center
+                logger.info(
+                    "Failure dialog detected; clicking 'Restart' at (%d, %d) before exiting.",
+                    rx,
+                    ry,
+                )
+                self.backend.click(rx, ry, "left")
+            elif state.status == GameStatus.RULES_START:
+                modal = state.dialog.modal_rect
+                if modal is None:
+                    self._save_debug(debug_dir, im, "autocomplete_no_rules_modal")
+                    return "ERROR"
+                cx = int(modal.x + modal.w * 0.963)
+                cy = int(modal.y + modal.h * 0.084)
+                logger.info(
+                    "Intro rules dialog detected while exiting; clicking close 'x' at (%d, %d).",
+                    cx,
+                    cy,
+                )
+                self.backend.click(cx, cy, "left")
+            else:
+                exit_btn = self.exit_button_detector(im)
+                if exit_btn is None:
+                    self._save_debug(debug_dir, im, "autocomplete_no_exit_button")
+                    return "ERROR"
+                ex, ey = exit_btn.center
+                logger.info("Clicking top-right X exit button at (%d, %d).", ex, ey)
+                self.backend.click(ex, ey, "left")
+
+            if self._sleep_abortable(menu_transition_delay):
+                return "ABORTED"
+
+        im = self.backend.capture()
+        if self.menu_reader(im).kind == expected_kind:
+            return "OK"
+        self._save_debug(debug_dir, im, "autocomplete_exit_failed")
+        return "ERROR"
+
+    def run_autocomplete(
+        self,
+        mode: str = "batch",
+        dry_run: bool = False,
+        click_delay: float = 0.15,
+        max_steps: int = 200,
+        debug_dir: Path | None = None,
+        frame_wait_timeout: float = 1.0,
+        next_level_delay: float = 2.0,
+        rules_start_delay: float = 2.0,
+        modal_wait_timeout: float = 1.5,
+        menu_transition_delay: float = 1.5,
+        level_list_target: int = 10,
+    ) -> RunResult:
+        """Autocomplete all eligible sections/squares from a Level List or Grid menu screen."""
+        if mode not in ("single", "batch"):
+            raise ValueError(f"Unsupported mode: {mode!r}")
+
+        if self.backend.should_abort():
+            return RunResult(
+                outcome="ABORTED",
+                message="Aborted by user (ESC pressed).",
+            )
+
+        im, menu, aborted = self._capture_menu_state(expected_kind=None, retries=1, retry_delay=0.15)
+        if aborted:
+            return RunResult(
+                outcome="ABORTED",
+                message="Aborted by user (ESC pressed).",
+            )
+        if menu.kind == MenuScreenKind.UNKNOWN:
+            self._save_debug(debug_dir, im, "autocomplete_unknown_screen")
+            return RunResult(
+                outcome="ERROR",
+                message="Could not identify current screen as Level List or Grid.",
+            )
+
+        expected_kind = menu.kind
+        initial_eligible = sum(1 for e in menu.entries if e.status == MenuEntryStatus.ELIGIBLE)
+        if dry_run:
+            return RunResult(
+                outcome="DRY_RUN",
+                message=(
+                    f"Dry-run detected {expected_kind.value} menu with "
+                    f"{initial_eligible} eligible section(s)."
+                ),
+            )
+
+        visited: list[MenuEntry] = []
+        sections_attempted = 0
+        sections_completed = 0
+        sections_failed = 0
+        total_steps = 0
+        total_puzzles_cleared = 0
+        last_state: GameState | None = None
+
+        while True:
+            if self.backend.should_abort():
+                return RunResult(
+                    outcome="ABORTED",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message="Aborted by user (ESC pressed).",
+                )
+
+            im, menu, aborted = self._capture_menu_state(expected_kind=expected_kind)
+            if aborted:
+                return RunResult(
+                    outcome="ABORTED",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message="Aborted by user (ESC pressed).",
+                )
+            if menu.kind != expected_kind:
+                self._save_debug(debug_dir, im, "autocomplete_lost_menu")
+                return RunResult(
+                    outcome="ERROR",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message=(
+                        f"Expected {expected_kind.value} menu screen, "
+                        f"but detected {menu.kind.value}."
+                    ),
+                )
+
+            eligible = [
+                e
+                for e in menu.entries
+                if e.status == MenuEntryStatus.ELIGIBLE
+                and not any(entries_match(e, v) for v in visited)
+            ]
+            if not eligible:
+                return RunResult(
+                    outcome="AUTOCOMPLETE_DONE",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message=(
+                        f"Autocomplete finished on {expected_kind.value}: "
+                        f"{sections_attempted} attempted, {sections_completed} completed, "
+                        f"{sections_failed} failed ({total_puzzles_cleared} puzzle(s) cleared)."
+                    ),
+                )
+
+            target = eligible[0]
+            visited.append(target)
+            sections_attempted += 1
+            tx, ty = target.rect.center
+            logger.info(
+                "Autocomplete [%s] section #%d: clicking (%d, %d) (grid_pos=%s, remaining_unvisited=%d).",
+                expected_kind.value,
+                sections_attempted,
+                tx,
+                ty,
+                target.grid_pos,
+                len(eligible),
+            )
+            self.backend.click(tx, ty, "left")
+            if self._sleep_abortable(menu_transition_delay):
+                return RunResult(
+                    outcome="ABORTED",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message="Aborted by user (ESC pressed).",
+                )
+
+            # Verify we actually left the menu before invoking the puzzle solver
+            chk_im = self.backend.capture()
+            if self.menu_reader(chk_im).kind == expected_kind:
+                if self._sleep_abortable(0.5):
+                    return RunResult(
+                        outcome="ABORTED",
+                        steps=total_steps,
+                        puzzles_cleared=total_puzzles_cleared,
+                        sections_attempted=sections_attempted,
+                        sections_completed=sections_completed,
+                        sections_failed=sections_failed,
+                        last_state=last_state,
+                        message="Aborted by user (ESC pressed).",
+                    )
+                chk_im = self.backend.capture()
+                if self.menu_reader(chk_im).kind == expected_kind:
+                    logger.warning(
+                        "Section #%d at (%d, %d) did not open after clicking; skipping without retry.",
+                        sections_attempted,
+                        tx,
+                        ty,
+                    )
+                    sections_failed += 1
+                    continue
+
+            solve_kwargs: dict[str, object] = (
+                {"solve_to": level_list_target, "solve_count": None}
+                if expected_kind == MenuScreenKind.LEVEL_LIST
+                else {"solve_count": 1, "solve_to": None}
+            )
+            res = self.run(
+                mode=mode,
+                dry_run=False,
+                click_delay=click_delay,
+                max_steps=max_steps,
+                debug_dir=debug_dir,
+                frame_wait_timeout=frame_wait_timeout,
+                next_level_delay=next_level_delay,
+                rules_start_delay=rules_start_delay,
+                modal_wait_timeout=modal_wait_timeout,
+                **solve_kwargs,  # type: ignore[arg-type]
+            )
+            total_steps += res.steps
+            total_puzzles_cleared += res.puzzles_cleared
+            last_state = res.last_state
+
+            if res.outcome == "ABORTED":
+                return RunResult(
+                    outcome="ABORTED",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message="Aborted by user (ESC pressed).",
+                )
+
+            if res.outcome == "PERFECT_CLEAR":
+                sections_completed += 1
+                logger.info(
+                    "Section #%d completed (%s): %s",
+                    sections_attempted,
+                    res.outcome,
+                    res.message,
+                )
+            else:
+                sections_failed += 1
+                logger.warning(
+                    "Section #%d failed (%s): %s",
+                    sections_attempted,
+                    res.outcome,
+                    res.message,
+                )
+
+            exit_status = self._exit_to_menu(
+                expected_kind,
+                menu_transition_delay=menu_transition_delay,
+                debug_dir=debug_dir,
+            )
+            if exit_status == "ABORTED":
+                return RunResult(
+                    outcome="ABORTED",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message="Aborted by user (ESC pressed).",
+                )
+            if exit_status != "OK":
+                return RunResult(
+                    outcome="ERROR",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message=f"Failed to return to {expected_kind.value} menu after section #{sections_attempted}.",
+                )

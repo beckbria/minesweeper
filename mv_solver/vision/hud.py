@@ -1,0 +1,304 @@
+"""Upper-left HUD and lower-left puzzle tag parser."""
+
+from __future__ import annotations
+
+import re
+
+from PIL import Image
+
+from mv_solver.models import HudInfo, RuleId, VALID_RULE_CODES
+from mv_solver.vision.glyphs import find_text_lines, recognize_hud_line
+
+_BRACKET_RE = re.compile(r"\[([^\]]+)\]")
+_MINE_COUNT_RE = re.compile(r"(?:M[i\-]n[eQ]|Mine)\s*[Cc][oQ]unt\s*[:;]?\s*(\d+)", re.IGNORECASE)
+_REMAINING_RE = re.compile(r"(\d+)\s*/\s*(\d+)\s*\)?")
+_PERFECT_CLEAR_COUNTER_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
+_TAG_SPEC_RE = re.compile(r"(\d+)\s*[xX]\s*(\d+)\s*[-.l]\s*(\d+)\s*[-.l]\s*(\d+)")
+
+
+_RULE_NAME_PREFIXES: tuple[tuple[str, RuleId], ...] = (
+    ("longest wall", RuleId.W_PRIME),
+    ("mini cross", RuleId.X_PRIME),
+    ("anti-knight", RuleId.A),
+    ("antiknight", RuleId.A),
+    ("anti.knight", RuleId.A),
+    ("battleship", RuleId.D_PRIME),
+    ("eyesight'", RuleId.E_PRIME),
+    ("eyesightt", RuleId.E_PRIME),
+    ("eyesight", RuleId.E),
+    ("horizontal", RuleId.H),
+    ("connected", RuleId.C),
+    ("partition", RuleId.P),
+    ("negation", RuleId.N),
+    ("multiple", RuleId.M),
+    ("triplet'", RuleId.T_PRIME),
+    ("tripletl", RuleId.T_PRIME),
+    ("triplet", RuleId.T),
+    ("balance", RuleId.B),
+    ("vanilla", RuleId.V),
+    ("hashtag", RuleId.HASH),
+    ("outside", RuleId.O),
+    ("knight", RuleId.K),
+    ("rnight", RuleId.K),
+    ("snake", RuleId.S),
+    ("unary", RuleId.U),
+    ("cross", RuleId.X),
+    ("dual", RuleId.D),
+    ("liar", RuleId.L),
+    ("quad", RuleId.Q),
+    ("ouad", RuleId.Q),
+    ("wall", RuleId.W),
+)
+
+
+def _normalize_rule_token(tok: str) -> str:
+    """Fix minor OCR confusions inside rule code brackets like `[2l]` -> `2L`, `[Df]` -> `D'`."""
+    t = tok.strip()
+    if t.lower() == "@c":
+        return "@c"
+    if t in ("#",) or (len(t) == 2 and t[0] == "#" and t[1] in ("'", "`", "’", ".", ",", "l", "1", "I", "f", "!")):
+        return "#"
+    t_up = t.upper()
+    if t_up in VALID_RULE_CODES:
+        return t_up
+    # Common MV2 substitutions
+    if len(t_up) == 2 and t_up[0] == "Z":
+        t_up = "2" + t_up[1]
+    if len(t_up) == 2 and t_up[0] == "2":
+        if t_up[1] in ("I", "1"):
+            t_up = "2L"
+        elif t_up[1] == "8":
+            t_up = "2B"
+        elif t_up[1] == "O":
+            t_up = "2D"
+        return t_up
+    # Common MV1 prime substitutions (`D'`, `E'`, `T'`, `W'`, `X'`)
+    if len(t) == 2 and t[0].upper() in ("D", "E", "T", "W", "X"):
+        if t[1] in ("'", "`", "’", ",", "l", "1", "I", "f", "!"):
+            return f"{t[0].upper()}'"
+    # Common MV1 single-letter substitutions
+    if t_up == "R":
+        return "R"
+    return t_up
+
+
+def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
+    """Extract rule code from an upper-left HUD definition line `[CODE] RuleName: ...`."""
+    low = line.lower()
+    m = _BRACKET_RE.search(line)
+    # Treat overly long bracket captures (e.g. `[M) Mu]tip]e`) as broken punctuation
+    if m is not None and len(m.group(1).strip()) > 3:
+        m = None
+    if m is not None:
+        raw_tok = m.group(1).strip()
+        tok = _normalize_rule_token(raw_tok)
+        if tok == "@c":
+            return True
+        # Trust exact MV2 2-prefixed tokens directly (do not confuse with MV1 rule names).
+        if tok.startswith("2") and tok in VALID_RULE_CODES:
+            rid = VALID_RULE_CODES[tok]
+            if rid not in out_rules:
+                out_rules.append(rid)
+            return False
+        if tok == "R":
+            return False
+        after = line[m.end() :].lstrip().lower()
+    else:
+        # Fallback when bracket punctuation is garbled at lower resolutions (e.g. `[M)` or `m Hashtag:`).
+        if "counts as two" in low or "mu]tip" in low or "mu[tip" in low:
+            if RuleId.M not in out_rules:
+                out_rules.append(RuleId.M)
+            return False
+        if "mine" in low or "count" in low or "remaining" in low:
+            return False
+        tok = ""
+        parts = line.split(" ", 1)
+        after = parts[1].lstrip().lower() if len(parts) == 2 else ""
+
+    if after:
+        # Check distinctive MV1 descriptions when OCR garbles short rule names (e.g. `[Q] Qua-` vs `[D] Dual`, `[E']` vs `[E]`).
+        name_part = after.split(":", 1)[0].strip()
+        if "battleship" in name_part or "1x1" in after or "1x3" in after or "1x4" in after:
+            if RuleId.D_PRIME not in out_rules:
+                out_rules.append(RuleId.D_PRIME)
+            return False
+        if "1x2" in after or "2x1" in after:
+            if RuleId.D not in out_rules:
+                out_rules.append(RuleId.D)
+            return False
+        if "eyesight" in name_part:
+            rid = (
+                RuleId.E_PRIME
+                if (
+                    tok == "E'"
+                    or (m is not None and len(m.group(1).strip()) >= 2)
+                    or "vertically" in after
+                    or "arrow" in after
+                    or "difference" in after
+                    or "dirence" in after
+                    or "dixerence" in after
+                )
+                else RuleId.E
+            )
+            if rid not in out_rules:
+                out_rules.append(rid)
+            return False
+        if "hashtag" in name_part:
+            if RuleId.HASH not in out_rules:
+                out_rules.append(RuleId.HASH)
+            return False
+        if ("mu]tip]e" in name_part or "mu[tip[e" in name_part or "colored" in after) and "counts as two" in after:
+            if RuleId.M not in out_rules:
+                out_rules.append(RuleId.M)
+            return False
+        for prefix, rid in _RULE_NAME_PREFIXES:
+            if name_part.startswith(prefix):
+                if rid != RuleId.R and rid not in out_rules:
+                    out_rules.append(rid)
+                return False
+    if tok in VALID_RULE_CODES:
+        rid = VALID_RULE_CODES[tok]
+        if rid != RuleId.R and rid not in out_rules:
+            out_rules.append(rid)
+    return False
+
+
+def _extract_rules(text: str, out_rules: list[RuleId]) -> bool:
+    has_coloring = False
+    for m in _BRACKET_RE.finditer(text):
+        tok = _normalize_rule_token(m.group(1))
+        if tok == "@c":
+            has_coloring = True
+            continue
+        if tok in VALID_RULE_CODES:
+            rid = VALID_RULE_CODES[tok]
+            if rid != RuleId.R and rid not in out_rules:
+                out_rules.append(rid)
+    return has_coloring
+
+
+def _read_region_lines(
+    im: Image.Image,
+    x0_frac: float,
+    y0_frac: float,
+    x1_frac: float,
+    y1_frac: float,
+    thresh: int = 140,
+    do_strip: bool = True,
+) -> list[str]:
+    w, h = im.size
+    crop = im.crop(
+        (int(w * x0_frac), int(h * y0_frac), int(w * x1_frac), int(h * y1_frac))
+    ).convert("L")
+    lines = find_text_lines(crop, thresh=thresh)
+    texts: list[str] = []
+    for ly0, ly1 in lines:
+        line_im = crop.crop((0, ly0, crop.size[0], ly1))
+        txt = recognize_hud_line(line_im, do_strip=do_strip, thresh=80)
+        if txt:
+            texts.append(txt)
+    return texts
+
+
+def _read_perfect_clear_counter(im: Image.Image) -> tuple[int | None, int | None, list[str]]:
+    """Read the lower-right perfect-solve counter (e.g. `3/10`, `10/10`)."""
+    w, h = im.size
+    crop = im.crop(
+        (int(w * 0.78), int(h * 0.90), int(w * 0.995), int(h * 0.99))
+    ).convert("L")
+    peak = max(crop.tobytes(), default=0)
+    if 50 < peak < 245:
+        scale = 255.0 / peak
+        crop = crop.point(lambda p: min(255, int(p * scale)))
+    lines = find_text_lines(crop, thresh=110)
+    texts: list[str] = []
+    for ly0, ly1 in lines:
+        line_im = crop.crop((0, ly0, crop.size[0], ly1))
+        txt = recognize_hud_line(line_im, do_strip=False, thresh=80)
+        if txt:
+            texts.append(txt)
+    m = _PERFECT_CLEAR_COUNTER_RE.search(" ".join(texts))
+    if m:
+        return int(m.group(1)), int(m.group(2)), texts
+    return None, None, texts
+
+
+def parse_hud(im: Image.Image) -> HudInfo:
+    """Parse active rules, mine counts, coloring flag, and puzzle ID from HUD."""
+    raw_lines = _read_region_lines(im, 0.01, 0.01, 0.67, 0.21, thresh=140, do_strip=True)
+    tag_lines = _read_region_lines(im, 0.048, 0.914, 0.55, 0.99, thresh=160, do_strip=True)
+    perfect_clears, perfect_clears_target, counter_lines = _read_perfect_clear_counter(im)
+
+    rules: list[RuleId] = []
+    has_coloring = False
+    total_mines: int | None = None
+    remaining_mines: int | None = None
+    remaining_cells: int | None = None
+    puzzle_id: str | None = None
+    grid_spec: tuple[int, int] | None = None
+
+    # Parse upper-left HUD lines (use rule-name cross-check for rock-solid MV1 disambiguation)
+    for i, line in enumerate(raw_lines):
+        if _extract_hud_line_rule(line, rules):
+            has_coloring = True
+        if i == 0 or "mine" in line.lower() or "count" in line.lower():
+            mc = _MINE_COUNT_RE.search(line)
+            if mc:
+                total_mines = int(mc.group(1))
+            # Parse Remaining mines/cells: m/c (usually the last `m/c` pair on line 0)
+            pairs = _REMAINING_RE.findall(line)
+            if pairs:
+                rm, rc = pairs[-1]
+                remaining_mines = int(rm)
+                remaining_cells = int(rc)
+
+    # Parse bottom-left puzzle tag line (e.g. `[2G][2X][@c]6x6-12-819 (Expert Mode)`)
+    tag = ""
+    for cand in tag_lines:
+        if "[" in cand:
+            tag = cand
+            break
+    if not tag and tag_lines:
+        tag = tag_lines[0]
+    if tag:
+        if tag.startswith("]") or (len(tag) > 1 and tag[0] not in "["):
+            # Strip occasional partial star glyph at far left edge
+            bracket_pos = tag.find("[")
+            if bracket_pos > 0:
+                tag = tag[bracket_pos:]
+        # Always check for `[@c]` coloring in tag; only extract rules from tag
+        # if none were found in the upper-left HUD (prevents OCR confusion like `[K]`->`[R]` or `[O]`->`[o]`).
+        tag_rules: list[RuleId] = []
+        if _extract_rules(tag, tag_rules):
+            has_coloring = True
+        if not rules:
+            rules.extend(tag_rules)
+        else:
+            # Merge any 2-prefixed MV2 rules from the bottom-left tag so 3+ rule
+            # HUDs (e.g. +&) that wrap below y=0.21h never drop a rule.
+            for tr in tag_rules:
+                if tr.value.startswith("2") and tr not in rules:
+                    rules.append(tr)
+        puzzle_id = tag.split(" ")[0]
+        sm = _TAG_SPEC_RE.search(tag)
+        if sm:
+            r_spec, c_spec, t_spec, _seed = (int(g) for g in sm.groups())
+            grid_spec = (r_spec, c_spec)
+            if total_mines is None:
+                total_mines = t_spec
+
+    if any(r in (RuleId.R2F, RuleId.R2X, RuleId.M, RuleId.N, RuleId.HASH) for r in rules):
+        has_coloring = True
+
+    return HudInfo(
+        rules=rules,
+        has_coloring=has_coloring,
+        total_mines=total_mines,
+        remaining_mines=remaining_mines,
+        remaining_cells=remaining_cells,
+        perfect_clears=perfect_clears,
+        perfect_clears_target=perfect_clears_target,
+        puzzle_id=puzzle_id,
+        grid_spec=grid_spec,
+        raw_lines=raw_lines + tag_lines + counter_lines,
+    )

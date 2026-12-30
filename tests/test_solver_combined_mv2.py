@@ -8,7 +8,7 @@ import unittest
 
 from PIL import Image, ImageDraw
 
-from mv2_solver.models import (
+from mv_solver.models import (
     Action,
     Board,
     Cell,
@@ -20,18 +20,18 @@ from mv2_solver.models import (
     HudInfo,
     RuleId,
 )
-from mv2_solver.solver.base import (
+from mv_solver.solver.base import (
     MINE,
     SAFE,
     UNKNOWN,
     SolverState,
     UnsupportedRuleError,
 )
-from mv2_solver.solver.engine import SolverEngine
-from mv2_solver.solver.rules import build_constraints
-from mv2_solver.vision.board_detector import detect_grids
-from mv2_solver.vision.cell_classifier import classify_board
-from mv2_solver.vision.glyphs import get_glyph_bank
+from mv_solver.solver.engine import SolverEngine
+from mv_solver.solver.rules import build_constraints
+from mv_solver.vision.board_detector import detect_grids
+from mv_solver.vision.cell_classifier import classify_board
+from mv_solver.vision.glyphs import get_glyph_bank
 
 
 def _neigh8(rows: int, cols: int, r: int, c: int) -> list[tuple[int, int]]:
@@ -985,11 +985,11 @@ class TestCombinedMV2Vision(unittest.TestCase):
     def test_hud_merges_mv2_rules_from_bottom_left_tag(self) -> None:
         """Verify 3-rule +& bottom-left tags merge missing 2* MV2 rules cleanly."""
         from unittest.mock import patch
-        from mv2_solver.vision.hud import parse_hud
+        from mv_solver.vision.hud import parse_hud
 
         im = Image.new("RGB", (1920, 1080), (0, 0, 0))
-        with patch("mv2_solver.vision.hud._read_region_lines") as mock_read, patch(
-            "mv2_solver.vision.hud._read_perfect_clear_counter", return_value=(0, 10, [])
+        with patch("mv_solver.vision.hud._read_region_lines") as mock_read, patch(
+            "mv_solver.vision.hud._read_perfect_clear_counter", return_value=(0, 10, [])
         ):
             # Simulate upper-left HUD clipping the 3rd rule ([2E]) while bottom-left tag has all 3
             mock_read.side_effect = [

@@ -7,8 +7,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from mv2_solver.models import CellState, GameStatus, RuleId
-from mv2_solver.vision.reader import ScreenReader
+from mv_solver.models import CellState, GameStatus, RuleId
+from mv_solver.vision.reader import ScreenReader
 
 RULES1 = Path(__file__).resolve().parent.parent / "rules1"
 
@@ -150,10 +150,10 @@ class TestVisionMV1(unittest.TestCase):
     def test_hash_prime_multi_rule_and_prime_subscripts(self) -> None:
         """Verify `[#']` parser recognizes single, prime (`X'`, `W'`, `E'`), `K`, and multi-rule (`MX`, `LX'`, `MK`) cell subscripts."""
         from PIL import ImageDraw
-        from mv2_solver.models import GridGeometry
-        from mv2_solver.vision.cell_classifier import classify_board
-        from mv2_solver.vision.glyphs import get_glyph_bank
-        from mv2_solver.vision.hud import _normalize_rule_token
+        from mv_solver.models import GridGeometry
+        from mv_solver.vision.cell_classifier import classify_board
+        from mv_solver.vision.glyphs import get_glyph_bank
+        from mv_solver.vision.hud import _normalize_rule_token
 
         self.assertEqual(_normalize_rule_token("#'"), "#")
         self.assertEqual(_normalize_rule_token("#."), "#")

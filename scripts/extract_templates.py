@@ -15,10 +15,10 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parent.parent
 RULES1 = ROOT / "rules1"
 RULES2 = ROOT / "rules2"
-OUT_PATH = ROOT / "mv2_solver" / "vision" / "glyph_templates.json"
+OUT_PATH = ROOT / "mv_solver" / "vision" / "glyph_templates.json"
 
 sys.path.insert(0, str(ROOT))
-from mv2_solver.vision.board_detector import detect_grids as mv_detect_grids
+from mv_solver.vision.board_detector import detect_grids as mv_detect_grids
 
 TEMPLATE_SIZE = 16
 

@@ -1,0 +1,584 @@
+"""Menu screen detection (Level List / Grid), entry classification, and exit button finder."""
+
+from __future__ import annotations
+
+from PIL import Image
+
+from mv_solver.models import (
+    DialogKind,
+    MenuEntry,
+    MenuEntryStatus,
+    MenuScreenKind,
+    MenuState,
+    Rect,
+)
+from mv_solver.vision.board_detector import _group_centers, normalize_canvas
+from mv_solver.vision.dialog import detect_dialog
+
+
+def _has_hamburger_icon(canvas: Image.Image) -> bool:
+    """Detect the three-bar hamburger icon in the top-left corner of menu screens."""
+    w, h = canvas.size
+    g = canvas.convert("L")
+    data = g.tobytes()
+    x0, x1 = int(w * 0.015), int(w * 0.055)
+    y0, y1 = int(h * 0.03), int(h * 0.11)
+    span_x = max(1, x1 - x0)
+    bars: list[int] = []
+    in_bar = False
+    bs = 0
+    for y in range(y0, y1):
+        roff = y * w
+        cnt = sum(1 for x in range(x0, x1) if data[roff + x] > 180)
+        if cnt > span_x * 0.50:
+            if not in_bar:
+                bs = y
+                in_bar = True
+        else:
+            if in_bar:
+                bars.append(y - bs)
+                in_bar = False
+    if in_bar:
+        bars.append(y1 - bs)
+    if len(bars) != 3:
+        return False
+    min_h = max(2, int(h * 0.005))
+    return all(b >= min_h for b in bars) and max(bars) - min(bars) <= max(3, int(h * 0.004))
+
+
+def _has_top_right_toolbar(canvas: Image.Image) -> bool:
+    """Detect the bright top-right X button toolbar present on puzzle screens."""
+    w, h = canvas.size
+    g = canvas.convert("L")
+    data = g.tobytes()
+    x0, x1 = int(w * 0.92), int(w * 0.995)
+    y0, y1 = int(h * 0.01), int(h * 0.15)
+    cnt = sum(
+        1
+        for y in range(y0, y1)
+        for x in range(x0, x1)
+        if data[y * w + x] > 160
+    )
+    return cnt > max(50, int(w * h * 0.0004))
+
+
+def _extract_interior_features(
+    rgb: Image.Image,
+    rect: Rect,
+    pad_frac: float,
+    bright_thresh: int,
+) -> tuple[float, float, int, int, list[list[int]]]:
+    """Compute (bright_frac, yellow_frac, cw, ch, mask) inside a padded cell crop."""
+    pad = max(3, int(min(rect.w, rect.h) * pad_frac))
+    x0 = rect.x + pad
+    y0 = rect.y + pad
+    x1 = rect.x + rect.w - pad
+    y1 = rect.y + rect.h - pad
+    if x1 <= x0 or y1 <= y0:
+        return 0.0, 0.0, 0, 0, []
+    crop = rgb.crop((x0, y0, x1, y1))
+    cw, ch = crop.size
+    raw = crop.tobytes()
+    total = cw * ch
+    yellow = 0
+    bright = 0
+    mask = [[0] * cw for _ in range(ch)]
+    for py in range(ch):
+        row = mask[py]
+        base = py * cw * 3
+        for px in range(cw):
+            idx = base + px * 3
+            r, g, b = raw[idx], raw[idx + 1], raw[idx + 2]
+            if r > 170 and g > 170 and b < 80:
+                yellow += 1
+            if max(r, g, b) > bright_thresh:
+                bright += 1
+                row[px] = 1
+    return bright / max(1, total), yellow / max(1, total), cw, ch, mask
+
+
+def _is_lock_shape(mask: list[list[int]], cw: int, ch: int, bright_count: int) -> bool:
+    """Return True if the binary interior mask has the solid lower body and tall aspect of a lock icon."""
+    if not mask or cw <= 0 or ch <= 0 or bright_count <= 0:
+        return False
+    mx0, my0 = cw, ch
+    mx1, my1 = -1, -1
+    for py in range(ch):
+        row = mask[py]
+        for px in range(cw):
+            if row[px]:
+                if px < mx0:
+                    mx0 = px
+                if px > mx1:
+                    mx1 = px
+                if py < my0:
+                    my0 = py
+                if py > my1:
+                    my1 = py
+    if mx1 < mx0 or my1 < my0:
+        return False
+    mw = mx1 - mx0 + 1
+    mh = my1 - my0 + 1
+    fill = bright_count / max(1, mw * mh)
+    mid_y = my0 + mh // 2
+    lower_on = 0
+    for py in range(mid_y, my1 + 1):
+        row = mask[py]
+        for px in range(mx0, mx1 + 1):
+            lower_on += row[px]
+    lower_fill = lower_on / max(1, (my1 - mid_y + 1) * mw)
+    aspect = mw / max(1, mh)
+    return fill > 0.50 and lower_fill > 0.60 and aspect < 1.0
+
+
+def _compute_glyph_fingerprint(mask: list[list[int]], cw: int, ch: int, size: int = 16) -> tuple[int, ...]:
+    """Resample the binary glyph bounding box to a flat size x size binary tuple."""
+    if not mask or cw <= 0 or ch <= 0:
+        return ()
+    mx0, my0 = cw, ch
+    mx1, my1 = -1, -1
+    for py in range(ch):
+        row = mask[py]
+        for px in range(cw):
+            if row[px]:
+                if px < mx0:
+                    mx0 = px
+                if px > mx1:
+                    mx1 = px
+                if py < my0:
+                    my0 = py
+                if py > my1:
+                    my1 = py
+    if mx1 < mx0 or my1 < my0:
+        return ()
+    mw = mx1 - mx0 + 1
+    mh = my1 - my0 + 1
+    out: list[int] = []
+    for sy in range(size):
+        src_y = my0 + min(mh - 1, (sy * mh) // size)
+        row = mask[src_y]
+        for sx in range(size):
+            src_x = mx0 + min(mw - 1, (sx * mw) // size)
+            out.append(row[src_x])
+    return tuple(out)
+
+
+def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEntry]] | None:
+    """Detect the left-most large roughly-square grid on Grid menu screens."""
+    w, h = canvas.size
+    rgb = canvas.convert("RGB")
+    gray = canvas.convert("L")
+    data = gray.tobytes()
+    max_gap = max(2, int(round(h / 350)))
+    y_lo, y_hi = int(h * 0.03), int(h * 0.96)
+    x_lo, x_hi = int(w * 0.10), int(w * 0.78)
+
+    # Vertical lines spanning >= 45% of height with lum > 70 (catches white and dimmed gray borders)
+    min_v = h * 0.45
+    vcols = [
+        x
+        for x in range(x_lo, x_hi)
+        if sum(1 for y in range(y_lo, y_hi) if data[y * w + x] > 70) >= min_v
+    ]
+    vxs = _group_centers(vcols, max_gap=max_gap)
+    if len(vxs) < 6:
+        return None
+
+    # Probe top horizontal border line y_top across vxs[0]..vxs[5]
+    probe_span = vxs[5] - vxs[0]
+    hrows_probe = [
+        y
+        for y in range(y_lo, y_hi)
+        if sum(1 for x in range(vxs[0], vxs[5] + 1) if data[y * w + x] > 70) >= probe_span * 0.85
+    ]
+    hys_probe = _group_centers(hrows_probe, max_gap=max_gap)
+    if len(hys_probe) < 6:
+        return None
+    y_top = hys_probe[0]
+    band = max(2, int(round(h / 500)))
+
+    # Split vxs into clusters separated by gaps without a connecting horizontal border at y_top
+    clusters: list[list[int]] = [[vxs[0]]]
+    for x in vxs[1:]:
+        prev_x = clusters[-1][-1]
+        gap = x - prev_x
+        mid_lo = prev_x + max(2, int(gap * 0.15))
+        mid_hi = x - max(2, int(gap * 0.15))
+        span_mid = max(1, mid_hi - mid_lo)
+        bright_cnt = sum(
+            1
+            for mx in range(mid_lo, mid_hi)
+            if any(
+                data[ty * w + mx] > 70
+                for ty in range(max(0, y_top - band), min(h, y_top + band + 1))
+            )
+        )
+        if bright_cnt >= span_mid * 0.70:
+            clusters[-1].append(x)
+        else:
+            clusters.append([x])
+
+    # Pick the left-most cluster with >= 5 cols that is roughly square
+    chosen: tuple[list[int], list[int]] | None = None
+    for cl in clusters:
+        cols = len(cl) - 1
+        if cols < 5:
+            continue
+        span_x = cl[-1] - cl[0]
+        hrows = [
+            y
+            for y in range(y_lo, y_hi)
+            if sum(1 for x in range(cl[0], cl[-1] + 1) if data[y * w + x] > 70) >= span_x * 0.85
+        ]
+        ys = _group_centers(hrows, max_gap=max_gap)
+        rows = len(ys) - 1
+        if rows >= 5 and 0.70 <= cols / rows <= 1.35:
+            chosen = (cl, ys)
+            break
+
+    if chosen is None:
+        return None
+
+    xs, ys = chosen
+    rows = len(ys) - 1
+    cols = len(xs) - 1
+    entries: list[MenuEntry] = []
+
+    for r in range(1, rows):
+        y0, y1 = ys[r], ys[r + 1]
+        bh = y1 - y0
+        for c in range(1, cols):
+            x0, x1 = xs[c], xs[c + 1]
+            bw = x1 - x0
+            rect = Rect(x0, y0, bw, bh)
+            bright_frac, yellow_frac, cw, ch, mask = _extract_interior_features(
+                rgb, rect, pad_frac=0.16, bright_thresh=95
+            )
+            bright_count = int(round(bright_frac * cw * ch))
+            if bright_frac < 0.015:
+                status = MenuEntryStatus.ELIGIBLE
+            elif yellow_frac > 0.015:
+                status = MenuEntryStatus.COMPLETED
+            elif _is_lock_shape(mask, cw, ch, bright_count):
+                status = MenuEntryStatus.LOCKED
+            else:
+                # Defensive: any other non-empty, non-lock cell is treated as completed
+                status = MenuEntryStatus.COMPLETED
+
+            mid_x = (x0 + x1) // 2
+            mid_y = (y0 + y1) // 2
+            top_lum = max(data[ty * w + mid_x] for ty in range(max(0, y0 - 1), min(h, y0 + 2)))
+            bot_lum = max(data[ty * w + mid_x] for ty in range(max(0, y1 - 1), min(h, y1 + 2)))
+            left_lum = max(data[mid_y * w + tx] for tx in range(max(0, x0 - 1), min(w, x0 + 2)))
+            right_lum = max(data[mid_y * w + tx] for tx in range(max(0, x1 - 1), min(w, x1 + 2)))
+            bright_border = min(top_lum, bot_lum, left_lum, right_lum) > 190
+            cx, cy = rect.center
+            entries.append(
+                MenuEntry(
+                    rect=rect,
+                    status=status,
+                    norm_center=(cx / max(1, w), cy / max(1, h)),
+                    norm_size=(bw / max(1, w), bh / max(1, h)),
+                    grid_pos=(r, c),
+                    bright_border=bright_border,
+                )
+            )
+
+    # Sort bright-bordered cells first, then row-major (r, c)
+    entries.sort(key=lambda e: (not e.bright_border, e.grid_pos or (0, 0)))
+    return (rows, cols), entries
+
+
+def _detect_level_list_boxes(canvas: Image.Image) -> list[MenuEntry]:
+    """Detect closed atomic square boxes in the main area of Level List screens."""
+    w, h = canvas.size
+    rgb = canvas.convert("RGB")
+    gray = canvas.convert("L")
+    data = gray.tobytes()
+    border_thresh = 140
+    x_lo, x_hi = int(w * 0.08), int(w * 0.80)
+    y_lo, y_hi = int(h * 0.02), int(h * 0.97)
+    max_gap = max(2, int(round(h / 350)))
+    min_seg = max(10, int(h * 0.035))
+
+    hy_set: list[int] = []
+    for y in range(y_lo, y_hi):
+        row = data[y * w : (y + 1) * w]
+        run = 0
+        for x in range(x_lo, x_hi):
+            if row[x] > border_thresh:
+                run += 1
+                if run >= min_seg:
+                    hy_set.append(y)
+                    break
+            else:
+                run = 0
+    hy_groups = _group_centers(hy_set, max_gap=max_gap)
+
+    vx_set: list[int] = []
+    for x in range(x_lo, x_hi):
+        run = 0
+        for y in range(y_lo, y_hi):
+            if data[y * w + x] > border_thresh:
+                run += 1
+                if run >= min_seg:
+                    vx_set.append(x)
+                    break
+            else:
+                run = 0
+    vx_groups = _group_centers(vx_set, max_gap=max_gap)
+
+    band = max(2, int(round(h / 500)))
+
+    def has_h_edge(y: int, xa: int, xb: int) -> bool:
+        span = xb - xa
+        if span <= 4:
+            return False
+        cnt = 0
+        ty0 = max(0, y - band)
+        ty1 = min(h, y + band + 1)
+        for x in range(xa + 2, xb - 1):
+            if any(data[ty * w + x] > border_thresh for ty in range(ty0, ty1)):
+                cnt += 1
+        return cnt >= (span - 3) * 0.85
+
+    def has_v_edge(x: int, ya: int, yb: int) -> bool:
+        span = yb - ya
+        if span <= 4:
+            return False
+        cnt = 0
+        tx0 = max(0, x - band)
+        tx1 = min(w, x + band + 1)
+        for y in range(ya + 2, yb - 1):
+            roff = y * w
+            if any(data[roff + tx] > border_thresh for tx in range(tx0, tx1)):
+                cnt += 1
+        return cnt >= (span - 3) * 0.85
+
+    min_s = int(h * 0.04)
+    max_s = int(h * 0.12)
+    boxes: list[Rect] = []
+
+    for yi_idx, y0 in enumerate(hy_groups):
+        for xi_idx, x0 in enumerate(vx_groups):
+            found: Rect | None = None
+            for yj_idx in range(yi_idx + 1, len(hy_groups)):
+                y1 = hy_groups[yj_idx]
+                bh = y1 - y0
+                if bh < min_s:
+                    continue
+                if bh > max_s:
+                    break
+                for xj_idx in range(xi_idx + 1, len(vx_groups)):
+                    x1 = vx_groups[xj_idx]
+                    bw = x1 - x0
+                    if bw < min_s:
+                        continue
+                    if bw > max_s:
+                        break
+                    if not (0.85 <= bw / bh <= 1.15):
+                        continue
+                    if (
+                        has_h_edge(y0, x0, x1)
+                        and has_h_edge(y1, x0, x1)
+                        and has_v_edge(x0, y0, y1)
+                        and has_v_edge(x1, y0, y1)
+                    ):
+                        sub = False
+                        for ym in hy_groups[yi_idx + 1 : yj_idx]:
+                            if has_h_edge(ym, x0, x1):
+                                sub = True
+                                break
+                        if not sub:
+                            for xm in vx_groups[xi_idx + 1 : xj_idx]:
+                                if has_v_edge(xm, y0, y1):
+                                    sub = True
+                                    break
+                        if not sub:
+                            found = Rect(x0, y0, bw, bh)
+                            break
+                if found is not None:
+                    break
+            if found is not None:
+                boxes.append(found)
+
+    if not boxes:
+        return []
+
+    heights = sorted(b.h for b in boxes)
+    median_h = heights[len(heights) // 2]
+    row_tol = max(1.0, 0.4 * median_h)
+
+    # Group boxes into rows by y-center within 0.4 * median_h, then sort left-to-right
+    boxes_by_y = sorted(boxes, key=lambda b: b.center[1])
+    rows_grouped: list[list[Rect]] = []
+    for box in boxes_by_y:
+        cy = box.center[1]
+        if not rows_grouped or abs(cy - rows_grouped[-1][0].center[1]) > row_tol:
+            rows_grouped.append([box])
+        else:
+            rows_grouped[-1].append(box)
+
+    entries: list[MenuEntry] = []
+    for row_boxes in rows_grouped:
+        row_boxes.sort(key=lambda b: b.center[0])
+        for rect in row_boxes:
+            bright_frac, yellow_frac, cw, ch, mask = _extract_interior_features(
+                rgb, rect, pad_frac=0.14, bright_thresh=100
+            )
+            bright_count = int(round(bright_frac * cw * ch))
+            if yellow_frac > 0.015:
+                status = MenuEntryStatus.COMPLETED
+            elif bright_frac < 0.015:
+                status = MenuEntryStatus.LOCKED
+            elif _is_lock_shape(mask, cw, ch, bright_count):
+                status = MenuEntryStatus.LOCKED
+            else:
+                status = MenuEntryStatus.ELIGIBLE
+            fp = _compute_glyph_fingerprint(mask, cw, ch)
+            cx, cy = rect.center
+            entries.append(
+                MenuEntry(
+                    rect=rect,
+                    status=status,
+                    norm_center=(cx / max(1, w), cy / max(1, h)),
+                    norm_size=(rect.w / max(1, w), rect.h / max(1, h)),
+                    grid_pos=None,
+                    bright_border=True,
+                    fingerprint=fp,
+                )
+            )
+    return entries
+
+
+def _offset_entry(entry: MenuEntry, dx: int, dy: int) -> MenuEntry:
+    if dx == 0 and dy == 0:
+        return entry
+    return MenuEntry(
+        rect=entry.rect.offset(dx, dy),
+        status=entry.status,
+        norm_center=entry.norm_center,
+        norm_size=entry.norm_size,
+        grid_pos=entry.grid_pos,
+        bright_border=entry.bright_border,
+        fingerprint=entry.fingerprint,
+    )
+
+
+def detect_menu(im: Image.Image) -> MenuState:
+    """Identify the current screenshot as LEVEL_LIST, GRID, or UNKNOWN and extract entries."""
+    orig_size = im.size
+    canvas, off_x, off_y = normalize_canvas(im)
+    dialog, _ = detect_dialog(canvas)
+    if (
+        dialog.kind != DialogKind.NONE
+        or _has_top_right_toolbar(canvas)
+        or not _has_hamburger_icon(canvas)
+    ):
+        return MenuState(
+            kind=MenuScreenKind.UNKNOWN,
+            image_size=orig_size,
+            canvas_offset=(off_x, off_y),
+        )
+
+    grid_res = _detect_menu_grid(canvas)
+    if grid_res is not None:
+        grid_shape, entries = grid_res
+        if off_x or off_y:
+            entries = [_offset_entry(e, off_x, off_y) for e in entries]
+        return MenuState(
+            kind=MenuScreenKind.GRID,
+            entries=entries,
+            grid_shape=grid_shape,
+            image_size=orig_size,
+            canvas_offset=(off_x, off_y),
+        )
+
+    boxes = _detect_level_list_boxes(canvas)
+    if boxes:
+        if off_x or off_y:
+            boxes = [_offset_entry(e, off_x, off_y) for e in boxes]
+        return MenuState(
+            kind=MenuScreenKind.LEVEL_LIST,
+            entries=boxes,
+            image_size=orig_size,
+            canvas_offset=(off_x, off_y),
+        )
+
+    return MenuState(
+        kind=MenuScreenKind.UNKNOWN,
+        image_size=orig_size,
+        canvas_offset=(off_x, off_y),
+    )
+
+
+def detect_exit_button(im: Image.Image) -> Rect | None:
+    """Locate the top-right square `X` exit button on puzzle screens."""
+    canvas, off_x, off_y = normalize_canvas(im)
+    w, h = canvas.size
+    gray = canvas.convert("L")
+    data = gray.tobytes()
+    max_gap = max(2, int(round(h / 350)))
+    x0, x1 = int(w * 0.92), int(w * 0.995)
+    y0, y1 = int(h * 0.01), int(h * 0.15)
+    vcols = [
+        x
+        for x in range(x0, x1)
+        if sum(1 for y in range(y0, y1) if data[y * w + x] > 140) >= h * 0.05
+    ]
+    vxs = _group_centers(vcols, max_gap=max_gap)
+    if len(vxs) < 2:
+        return None
+    bx0, bx1 = vxs[-2], vxs[-1]
+    bw = bx1 - bx0
+    if bw < h * 0.04:
+        return None
+    hrows = [
+        y
+        for y in range(y0, y1)
+        if sum(1 for x in range(bx0, bx1 + 1) if data[y * w + x] > 140) >= bw * 0.70
+    ]
+    hys = _group_centers(hrows, max_gap=max_gap)
+    if len(hys) < 2:
+        return None
+    by0, by1 = hys[0], hys[-1]
+    bh = by1 - by0
+    if bh <= 0 or not (0.80 <= bw / bh <= 1.25):
+        return None
+    rect = Rect(bx0, by0, bw, bh)
+    return rect.offset(off_x, off_y) if (off_x or off_y) else rect
+
+
+def _fingerprint_iou(a: tuple[int, ...], b: tuple[int, ...]) -> float:
+    inter = 0
+    union = 0
+    for x, y in zip(a, b):
+        if x and y:
+            inter += 1
+            union += 1
+        elif x or y:
+            union += 1
+    return inter / max(1, union)
+
+
+def entries_match(a: MenuEntry, b: MenuEntry) -> bool:
+    """Return True if two menu entries refer to the same section/square across scans."""
+    if a.grid_pos is not None and b.grid_pos is not None:
+        return a.grid_pos == b.grid_pos
+    max_w = max(a.norm_size[0], b.norm_size[0])
+    max_h = max(a.norm_size[1], b.norm_size[1])
+    if (
+        abs(a.norm_center[0] - b.norm_center[0]) <= 0.45 * max_w
+        and abs(a.norm_center[1] - b.norm_center[1]) <= 0.45 * max_h
+    ):
+        return True
+    # Secondary fallback only if box scale changed significantly
+    scale_diff = abs(a.norm_size[0] - b.norm_size[0]) / max(1e-6, b.norm_size[0])
+    if (
+        scale_diff > 0.05
+        and a.fingerprint
+        and b.fingerprint
+        and len(a.fingerprint) == len(b.fingerprint)
+    ):
+        return _fingerprint_iou(a.fingerprint, b.fingerprint) >= 0.90
+    return False

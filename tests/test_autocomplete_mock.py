@@ -11,9 +11,9 @@ from unittest import mock
 
 from PIL import Image
 
-from mv2_solver.cli import build_parser
-from mv2_solver.controller import SolverController
-from mv2_solver.models import (
+from mv_solver.cli import build_parser
+from mv_solver.controller import SolverController
+from mv_solver.models import (
     Board,
     Cell,
     CellState,
@@ -30,8 +30,8 @@ from mv2_solver.models import (
     Rect,
     RuleId,
 )
-from mv2_solver.vision.menu import detect_exit_button, detect_menu
-from mv2_solver.vision.reader import ScreenReader
+from mv_solver.vision.menu import detect_exit_button, detect_menu
+from mv_solver.vision.reader import ScreenReader
 
 UX = Path(__file__).resolve().parent.parent / "ux"
 RULES2 = Path(__file__).resolve().parent.parent / "rules2"

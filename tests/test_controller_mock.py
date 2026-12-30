@@ -10,13 +10,13 @@ from unittest import mock
 
 from PIL import Image
 
-from mv2_solver.cli import build_parser
-from mv2_solver.controller import (
+from mv_solver.cli import build_parser
+from mv_solver.controller import (
     FAILURE_REPORT_END,
     FAILURE_REPORT_START,
     SolverController,
 )
-from mv2_solver.models import (
+from mv_solver.models import (
     Action,
     Board,
     Cell,
@@ -286,7 +286,7 @@ class TestControllerMock(unittest.TestCase):
         init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
         backend = _FakeBackend(5, 5, mines, init_rev)
         ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
-        with self.assertLogs("mv2_solver.controller", level="INFO") as logs:
+        with self.assertLogs("mv_solver.controller", level="INFO") as logs:
             result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
         self.assertEqual(result.outcome, "PERFECT_CLEAR")
         self.assertFalse(backend.failed)
@@ -313,7 +313,7 @@ class TestControllerMock(unittest.TestCase):
 
         backend = _StaticFailBackend()
         ctrl = SolverController(backend=backend)
-        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+        with self.assertLogs("mv_solver.controller", level="ERROR") as logs:
             result = ctrl.run(mode="single", click_delay=0.0)
         self.assertEqual(result.outcome, "FAILURE")
         self.assertEqual(backend.clicks, 0)
@@ -892,7 +892,7 @@ class TestControllerMock(unittest.TestCase):
                 return [Move(1, 1, Action.REVEAL, reason="bad deduction")]
 
         ctrl = SolverController(backend=_ScriptedBackend(), reader=_ScriptedReader(), solver=_ScriptedSolver())  # type: ignore[arg-type]
-        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+        with self.assertLogs("mv_solver.controller", level="ERROR") as logs:
             result = ctrl.run(mode="single", click_delay=0.0, frame_wait_timeout=0.0)
         self.assertEqual(result.outcome, "FAILURE")
         report = result.failure_report or ""
@@ -940,7 +940,7 @@ class TestControllerMock(unittest.TestCase):
                 return [Move(1, 0, Action.FLAG, reason="wrong mine")]
 
         ctrl = SolverController(backend=_ScriptedBackend(), reader=_ScriptedReader(), solver=_ScriptedSolver())  # type: ignore[arg-type]
-        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+        with self.assertLogs("mv_solver.controller", level="ERROR") as logs:
             result = ctrl.run(mode="single", click_delay=0.0, frame_wait_timeout=0.0)
         self.assertEqual(result.outcome, "FAILURE")
         report = result.failure_report or ""
@@ -985,7 +985,7 @@ class TestControllerMock(unittest.TestCase):
                 ]
 
         ctrl = SolverController(backend=_ScriptedBackend(), reader=_ScriptedReader(), solver=_ScriptedSolver())  # type: ignore[arg-type]
-        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+        with self.assertLogs("mv_solver.controller", level="ERROR") as logs:
             result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.0)
         self.assertEqual(result.outcome, "FAILURE")
         report = result.failure_report or ""
@@ -1022,7 +1022,7 @@ class TestControllerMock(unittest.TestCase):
                 return []
 
         ctrl = SolverController(backend=_StaticBackend(), reader=_StaticReader(), solver=_EmptySolver())  # type: ignore[arg-type]
-        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+        with self.assertLogs("mv_solver.controller", level="ERROR") as logs:
             result = ctrl.run(mode="single", click_delay=0.0)
         self.assertEqual(result.outcome, "STUCK")
         report = result.failure_report or ""
@@ -1059,7 +1059,7 @@ class TestControllerMock(unittest.TestCase):
                 return st
 
         ctrl = SolverController(backend=_StaticBackend(), reader=_StaticReader())  # type: ignore[arg-type]
-        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+        with self.assertLogs("mv_solver.controller", level="ERROR") as logs:
             result = ctrl.run(mode="single", click_delay=0.0)
         self.assertEqual(result.outcome, "ERROR")
         report = result.failure_report or ""
@@ -1138,7 +1138,7 @@ class TestControllerMock(unittest.TestCase):
 
         backend = _DropFirstBackend()
         ctrl = SolverController(backend=backend, reader=_StageReader(backend), solver=_BatchSolver())  # type: ignore[arg-type]
-        with self.assertLogs("mv2_solver.controller", level="WARNING") as logs:
+        with self.assertLogs("mv_solver.controller", level="WARNING") as logs:
             result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.05)
 
         self.assertEqual(result.outcome, "PERFECT_CLEAR")
@@ -1202,7 +1202,7 @@ class TestControllerMock(unittest.TestCase):
 
         backend = _ModalAfterFirstBackend()
         ctrl = SolverController(backend=backend, reader=_ModalReader(backend), solver=_TwoMoveSolver())  # type: ignore[arg-type]
-        with self.assertLogs("mv2_solver.controller", level="ERROR"):
+        with self.assertLogs("mv_solver.controller", level="ERROR"):
             result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
 
         self.assertEqual(result.outcome, "FAILURE")

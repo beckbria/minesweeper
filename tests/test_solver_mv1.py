@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from mv2_solver.models import (
+from mv_solver.models import (
     Action,
     Board,
     Cell,
@@ -20,12 +20,12 @@ from mv2_solver.models import (
     HudInfo,
     RuleId,
 )
-from mv2_solver.solver.base import MINE, SAFE, SolverState
-from mv2_solver.solver.engine import SolverEngine
-from mv2_solver.solver.rules.group_2g import DualDConstraint
-from mv2_solver.solver.rules.mv1_connectivity import ConnectedCConstraint, OutsideOConstraint
-from mv2_solver.solver.rules.mv1_eyesight import EyesightEConstraint, EyesightPrimeEConstraint
-from mv2_solver.solver.rules.mv1_local_global import (
+from mv_solver.solver.base import MINE, SAFE, SolverState
+from mv_solver.solver.engine import SolverEngine
+from mv_solver.solver.rules.group_2g import DualDConstraint
+from mv_solver.solver.rules.mv1_connectivity import ConnectedCConstraint, OutsideOConstraint
+from mv_solver.solver.rules.mv1_eyesight import EyesightEConstraint, EyesightPrimeEConstraint
+from mv_solver.solver.rules.mv1_local_global import (
     AntiKnightAConstraint,
     BalanceBConstraint,
     BattleshipDPrimeConstraint,
@@ -35,7 +35,7 @@ from mv2_solver.solver.rules.mv1_local_global import (
     TripletTConstraint,
     UnaryUConstraint,
 )
-from mv2_solver.solver.rules.mv1_neighborhood_clues import (
+from mv_solver.solver.rules.mv1_neighborhood_clues import (
     CrossXConstraint,
     KnightKConstraint,
     LiarLConstraint,
@@ -43,13 +43,13 @@ from mv2_solver.solver.rules.mv1_neighborhood_clues import (
     MultipleMConstraint,
     NegationNConstraint,
 )
-from mv2_solver.solver.rules.mv1_ring_clues import (
+from mv_solver.solver.rules.mv1_ring_clues import (
     LongestWallWPrimeConstraint,
     PartitionPConstraint,
     WallWConstraint,
 )
-from mv2_solver.solver.rules.mv1_snake import SnakeSConstraint
-from mv2_solver.vision.reader import ScreenReader
+from mv_solver.solver.rules.mv1_snake import SnakeSConstraint
+from mv_solver.vision.reader import ScreenReader
 
 RULES1 = Path(__file__).resolve().parent.parent / "rules1"
 
@@ -650,21 +650,21 @@ class TestMV1MultiRulePlaythrough(unittest.TestCase):
         mines = {(0, 0), (0, 1), (1, 3), (2, 1), (2, 4), (3, 0), (3, 3), (4, 2)}
         rows, cols = 5, 5
         cmask = [(r + c) % 2 == 1 for r in range(rows) for c in range(cols)]
-        from mv2_solver.solver.rules import build_constraints
-        from mv2_solver.solver.rules.mv1_neighborhood_clues import (
+        from mv_solver.solver.rules import build_constraints
+        from mv_solver.solver.rules.mv1_neighborhood_clues import (
             LiarLConstraint,
             MultipleMConstraint,
             NegationNConstraint,
             _mv1_scope,
         )
-        from mv2_solver.solver.rules.mv1_ring_clues import (
+        from mv_solver.solver.rules.mv1_ring_clues import (
             LongestWallWPrimeConstraint,
             PartitionPConstraint,
             RING_LONGEST,
             RING_PARTITION,
             _RING_OFFSETS,
         )
-        from mv2_solver.solver.rules.mv1_eyesight import EyesightEConstraint, _build_rays, _ray_sight
+        from mv_solver.solver.rules.mv1_eyesight import EyesightEConstraint, _build_rays, _ray_sight
 
         full = SolverState(rows, cols, total_mines=len(mines))
         for r in range(rows):

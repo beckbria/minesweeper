@@ -7,10 +7,10 @@ import unittest
 from contextlib import redirect_stderr
 from unittest import mock
 
-from mv2_solver.cli import build_parser, main
-from mv2_solver.models import Rect
-from mv2_solver.win32 import input_driver
-from mv2_solver.win32.window import (
+from mv_solver.cli import build_parser, main
+from mv_solver.models import Rect
+from mv_solver.win32 import input_driver
+from mv_solver.win32.window import (
     MV1_CAPTION,
     MV2_CAPTION,
     Win32Error,
@@ -101,7 +101,7 @@ class TestCliGameSelection(unittest.TestCase):
     def test_win32_error_exits_cleanly_with_code_2(self) -> None:
         buf = io.StringIO()
         with mock.patch(
-            "mv2_solver.cli.Win32Backend",
+            "mv_solver.cli.Win32Backend",
             side_effect=Win32Error("Multiple Minesweeper Variants windows found"),
         ):
             with redirect_stderr(buf):
@@ -111,7 +111,7 @@ class TestCliGameSelection(unittest.TestCase):
 
         buf2 = io.StringIO()
         with mock.patch(
-            "mv2_solver.cli.Win32Backend",
+            "mv_solver.cli.Win32Backend",
             side_effect=Win32Error("Could not find game window"),
         ):
             with redirect_stderr(buf2):

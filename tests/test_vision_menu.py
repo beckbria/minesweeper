@@ -7,7 +7,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from mv2_solver.models import (
+from mv_solver.models import (
     DialogKind,
     GameStatus,
     MenuEntry,
@@ -15,9 +15,9 @@ from mv2_solver.models import (
     MenuScreenKind,
     Rect,
 )
-from mv2_solver.vision.dialog import detect_dialog
-from mv2_solver.vision.menu import detect_exit_button, detect_menu, entries_match
-from mv2_solver.vision.reader import ScreenReader
+from mv_solver.vision.dialog import detect_dialog
+from mv_solver.vision.menu import detect_exit_button, detect_menu, entries_match
+from mv_solver.vision.reader import ScreenReader
 
 UX = Path(__file__).resolve().parent.parent / "ux"
 RULES1 = Path(__file__).resolve().parent.parent / "rules1"

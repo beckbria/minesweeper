@@ -2,7 +2,7 @@
 
 ## 1. Goals & Requirements
 
-`mv2_solver` is a pure-Python Windows desktop automation and deterministic constraint-satisfaction solver for **14 Minesweeper Variants 2**.
+`mv_solver` is a pure-Python Windows desktop automation and deterministic constraint-satisfaction solver for **14 Minesweeper Variants 2**.
 
 Core requirements:
 1. Locate the game window (`Class="Engine"`, `Caption="Minesweeper Variants 2"`).
@@ -19,10 +19,10 @@ Core requirements:
 ## 2. Technology Choices
 
 - **Language**: Python 3.10+
-- **Imaging & OCR**: `Pillow` + pure-Python scale-invariant template matching (`mv2_solver/vision/glyph_templates.json`) with topological hole counting. Zero external OCR binaries (no Tesseract install required).
+- **Imaging & OCR**: `Pillow` + pure-Python scale-invariant template matching (`mv_solver/vision/glyph_templates.json`) with topological hole counting. Zero external OCR binaries (no Tesseract install required).
 - **Win32 Integration**: Pure `ctypes` (`user32`, `gdi32`, `shcore`) — no `pywin32` dependency, safe to import on Linux/macOS for offline testing.
 - **Solver Engine**: Trail-based backtracking constraint solver with composable `RuleConstraint` plugins and fixpoint unit propagation (zero external dependencies). Designed so an optional OR-Tools CP-SAT backend can plug into the same interface for Phase 3/4 hard multi-rule puzzles.
-- **Packaging**: Can be distributed as a standalone Windows `.exe` via PyInstaller (`--onefile --add-data "mv2_solver/vision/glyph_templates.json;mv2_solver/vision"`).
+- **Packaging**: Can be distributed as a standalone Windows `.exe` via PyInstaller (`--onefile --add-data "mv_solver/vision/glyph_templates.json;mv_solver/vision"`).
 
 ---
 
@@ -106,7 +106,7 @@ All thresholds and search windows are expressed as fractions of image width/heig
 
 ## 6. Composable Solver Design
 
-Rules are factored into two orthogonal categories registered in `mv2_solver/solver/rules/`:
+Rules are factored into two orthogonal categories registered in `mv_solver/solver/rules/`:
 
 - **Global / Mine-Structure Constraints** (`is_clue_rule = False`): restrict valid mine patterns independent of how clue numbers are computed. All active structural rules are stacked simultaneously.
 - **Clue-Interpretation Constraints** (`is_clue_rule = True`): interpret revealed clue values on the board. If no alternate clue rule is active, `[V]` (Vanilla 8-neighbor count) is used automatically.
@@ -160,7 +160,7 @@ Rules are factored into two orthogonal categories registered in `mv2_solver/solv
 
 ## 9. 14 Minesweeper Variants (MV1) Support
 
-### Window Auto-Detection (`mv2_solver/win32/window.py`)
+### Window Auto-Detection (`mv_solver/win32/window.py`)
 - `_select_game_window(candidates, class_name, caption, game)` enumerates all visible `Engine` windows without short-circuiting so multiple-window detection is exact.
 - Explicitly guards against the prefix collision where `"Minesweeper Variants 2".startswith("Minesweeper Variants")`.
 - Default behavior (no `--game` / `--caption`): auto-selects a single MV1 or MV2 window, or raises `Win32Error` (exit code `2`) if multiple matching windows are found.

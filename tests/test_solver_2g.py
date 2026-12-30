@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from mv2_solver.models import (
+from mv_solver.models import (
     Action,
     Board,
     Cell,
@@ -21,7 +21,7 @@ from mv2_solver.models import (
     Move,
     RuleId,
 )
-from mv2_solver.solver.base import (
+from mv_solver.solver.base import (
     MINE,
     SAFE,
     UNKNOWN,
@@ -29,9 +29,9 @@ from mv2_solver.solver.base import (
     UnsatisfiableBoardError,
     UnsupportedRuleError,
 )
-from mv2_solver.solver.engine import SolverEngine
-from mv2_solver.solver.rules.group_2g import Group2GConstraint
-from mv2_solver.vision.reader import ScreenReader
+from mv_solver.solver.engine import SolverEngine
+from mv_solver.solver.rules.group_2g import Group2GConstraint
+from mv_solver.vision.reader import ScreenReader
 
 RULES2 = Path(__file__).resolve().parent.parent / "rules2"
 

@@ -7,8 +7,8 @@ from pathlib import Path
 
 from PIL import Image
 
-from mv2_solver.models import CellState
-from mv2_solver.vision.reader import ScreenReader
+from mv_solver.models import CellState
+from mv_solver.vision.reader import ScreenReader
 
 RULES2 = Path(__file__).resolve().parent.parent / "rules2"
 
@@ -307,9 +307,9 @@ class TestVisionBoard(unittest.TestCase):
     def test_2l_undecided_question_superscript_not_liar_marked(self) -> None:
         from PIL import ImageDraw
 
-        from mv2_solver.models import GridGeometry, RuleId
-        from mv2_solver.vision.cell_classifier import classify_board
-        from mv2_solver.vision.glyphs import get_glyph_bank
+        from mv_solver.models import GridGeometry, RuleId
+        from mv_solver.vision.cell_classifier import classify_board
+        from mv_solver.vision.glyphs import get_glyph_bank
 
         bank = get_glyph_bank()
         by_char = {t.char: t for t in bank.board}
@@ -392,10 +392,10 @@ class TestVisionBoard(unittest.TestCase):
                     self.assertEqual(c_plain.raw_text, str(c))
 
     def test_2e_encrypted_glyph_digits_and_letters(self) -> None:
-        from mv2_solver.models import RuleId
-        from mv2_solver.vision.board_detector import detect_grids, normalize_canvas
-        from mv2_solver.vision.cell_classifier import classify_board
-        from mv2_solver.vision.glyphs import get_glyph_bank, recognize_board_encrypted_glyph
+        from mv_solver.models import RuleId
+        from mv_solver.vision.board_detector import detect_grids, normalize_canvas
+        from mv_solver.vision.cell_classifier import classify_board
+        from mv_solver.vision.glyphs import get_glyph_bank, recognize_board_encrypted_glyph
 
         bank = get_glyph_bank()
         sz = bank.size

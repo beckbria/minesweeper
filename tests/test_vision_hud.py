@@ -7,9 +7,9 @@ from pathlib import Path
 
 from PIL import Image
 
-from mv2_solver.models import RuleId
-from mv2_solver.vision.board_detector import normalize_canvas
-from mv2_solver.vision.hud import parse_hud
+from mv_solver.models import RuleId
+from mv_solver.vision.board_detector import normalize_canvas
+from mv_solver.vision.hud import parse_hud
 
 RULES2 = Path(__file__).resolve().parent.parent / "rules2"
 

@@ -1,4 +1,4 @@
-# `mv2_solver` — 14 Minesweeper Variants (1 & 2) Solver
+# `mv_solver` — 14 Minesweeper Variants (1 & 2) Solver
 
 Pure-Python Windows automation and deterministic constraint-satisfaction solver for **14 Minesweeper Variants (MV1)** and **14 Minesweeper Variants 2 (MV2)**.
 
@@ -21,10 +21,10 @@ pip install -e .
 ### Inspect an offline screenshot (works on Linux/macOS/Windows)
 
 ```bash
-python -m mv2_solver inspect rules1/hash-plus-board.png
-python -m mv2_solver inspect rules2/2g-board.png
-python -m mv2_solver inspect rules2/failure.png
-python -m mv2_solver inspect rules2/perfectclear.png
+python -m mv_solver inspect rules1/hash-plus-board.png
+python -m mv_solver inspect rules2/2g-board.png
+python -m mv_solver inspect rules2/failure.png
+python -m mv_solver inspect rules2/perfectclear.png
 ```
 
 ### Solve live on Windows
@@ -33,29 +33,29 @@ Open **14 Minesweeper Variants** (`"Minesweeper Variants"`, class `"Engine"`) or
 
 ```bash
 # Auto-detects whichever game window is open (errors if both are open)
-python -m mv2_solver solve --dry-run
+python -m mv_solver solve --dry-run
 
 # Explicitly select MV1 (--game 1) or MV2 (--game 2) when both windows are open
-python -m mv2_solver solve --game 1 --mode batch
-python -m mv2_solver solve --game 2 --mode batch
+python -m mv_solver solve --game 1 --mode batch
+python -m mv_solver solve --game 2 --mode batch
 
 # Or target a window by explicit caption (mutually exclusive with --game)
-python -m mv2_solver solve --caption "Minesweeper Variants" --dry-run
+python -m mv_solver solve --caption "Minesweeper Variants" --dry-run
 
 # Single-move mode (clicks one safe move at a time, then re-reads)
-python -m mv2_solver solve --mode single
+python -m mv_solver solve --mode single
 
 # Batch mode (default; executes all currently provable moves per screenshot)
-python -m mv2_solver solve --mode batch --click-delay 0.15 --debug-dir debug_caps
+python -m mv_solver solve --mode batch --click-delay 0.15 --debug-dir debug_caps
 
 # Perfect-clear 3 puzzles in a row (clicks "Next Level" and waits 2s between puzzles)
-python -m mv2_solver solve --mode batch --solve-count 3
+python -m mv_solver solve --mode batch --solve-count 3
 
 # Keep solving until the lower-right perfect-solve counter reaches 10
-python -m mv2_solver solve --mode batch --solve-to 10
+python -m mv_solver solve --mode batch --solve-to 10
 
 # Autocomplete every eligible section in a Level List or Grid menu
-python -m mv2_solver solve --mode batch --autocomplete
+python -m mv_solver solve --mode batch --autocomplete
 ```
 
 Press **`ESC`** at any time during live solving to abort cleanly.
@@ -63,8 +63,8 @@ Press **`ESC`** at any time during live solving to abort cleanly.
 ### Capture a diagnostic screenshot on Windows
 
 ```bash
-python -m mv2_solver capture snapshot.png
-python -m mv2_solver capture mv1.png --game 1
+python -m mv_solver capture snapshot.png
+python -m mv_solver capture mv1.png --game 1
 ```
 
 ## Running Tests
@@ -77,5 +77,5 @@ python3 -m unittest discover -s tests -v
 
 ```bash
 pip install pyinstaller
-pyinstaller --onefile --name mv2-solver --add-data "mv2_solver/vision/glyph_templates.json;mv2_solver/vision" -m mv2_solver
+pyinstaller --onefile --name mv-solver --add-data "mv_solver/vision/glyph_templates.json;mv_solver/vision" -m mv_solver
 ```

@@ -1289,6 +1289,137 @@ def classify_board(
     )
 
 
+def _classify_secondary_cell_from_rgb(
+    rgb: Image.Image,
+    grid: GridGeometry,
+    r: int,
+    c: int,
+    *,
+    is_2e: bool,
+    is_2i: bool,
+) -> Cell:
+    rect = grid.cell_rect(r, c)
+    pad_x = max(2, int(rect.w * 0.10))
+    pad_y = max(2, int(rect.h * 0.10))
+    if rect.w >= 40:
+        pad_x = max(pad_x, 3)
+        pad_y = max(pad_y, 3)
+    crop_rgb = rgb.crop(
+        (rect.x + pad_x, rect.y + pad_y, rect.x + rect.w - pad_x, rect.y + rect.h - pad_y)
+    )
+    if crop_rgb.mode != "RGB":
+        crop_rgb = crop_rgb.convert("RGB")
+    cw, ch = crop_rgb.size
+    if cw <= 2 or ch <= 2:
+        return Cell(row=r, col=c, state=CellState.UNKNOWN)
+
+    raw_rgb = crop_rgb.tobytes()
+    raw_l = crop_rgb.convert("L").tobytes()
+    total_px = cw * ch
+
+    # Local perimeter background luminance (immune to hover highlight bg~51)
+    ring: list[int] = []
+    for x in range(cw):
+        ring.append(raw_l[x])
+        ring.append(raw_l[(ch - 1) * cw + x])
+    for y in range(ch):
+        ring.append(raw_l[y * cw])
+        ring.append(raw_l[y * cw + cw - 1])
+    ring.sort()
+    bg_lum = ring[len(ring) // 2]
+
+    # Yellow 'O' lock marker (used in [2L] and optionally highlighted)
+    yellow_px = 0
+    for i in range(0, len(raw_rgb), 3):
+        if raw_rgb[i] > 160 and raw_rgb[i + 1] > 160 and raw_rgb[i + 2] < 70:
+            yellow_px += 1
+    if yellow_px > total_px * 0.005:
+        return Cell(row=r, col=c, state=CellState.SECONDARY_LOCKED, raw_text="O")
+
+    fg_thresh = bg_lum + 30
+    fg_count = 0
+    peak_lum = 0
+    min_x, min_y, max_x, max_y = cw, ch, -1, -1
+    for y in range(ch):
+        roff = y * cw
+        for x in range(cw):
+            v = raw_l[roff + x]
+            if v > fg_thresh:
+                fg_count += 1
+                if v > peak_lum:
+                    peak_lum = v
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+                if y < min_y:
+                    min_y = y
+                if y > max_y:
+                    max_y = y
+
+    if fg_count < total_px * 0.004 or max_x < min_x:
+        return Cell(row=r, col=c, state=CellState.SECONDARY_UNDECIDED, raw_text=".")
+
+    # Rule [2I] Incompleteness: center cell (1, 1) of 3x3 secondary board holds clue count '7'
+    if is_2i and grid.rows == 3 and grid.cols == 3 and r == 1 and c == 1:
+        denom = max(1, 255 - bg_lum)
+        fg_bytes = bytearray(total_px)
+        for y in range(ch):
+            roff = y * cw
+            for x in range(cw):
+                v = raw_l[roff + x]
+                if v > fg_thresh:
+                    fg_bytes[roff + x] = min(255, int((v - bg_lum) * 255 / denom))
+        fg_im = Image.frombytes("L", (cw, ch), bytes(fg_bytes)).crop(
+            (min_x, min_y, max_x + 1, max_y + 1)
+        )
+        ch_d, sc_d = recognize_board_glyph(fg_im, allow_radical=False, allow_question=False)
+        val = int(ch_d) if (ch_d.isdigit() and sc_d > 0.35) else 7
+        return Cell(row=r, col=c, state=CellState.CLUE, clue_value=val, raw_text=str(val))
+
+    rel_w = (max_x - min_x + 1) / cw
+    rel_h = (max_y - min_y + 1) / ch
+
+    if is_2e:
+        if rel_h > 0.50 and rel_w > 0.50 and peak_lum > 165:
+            st_cell = CellState.SECONDARY_REJECTED
+            sym = "X"
+        elif rel_h <= 0.50 and peak_lum > 165:
+            st_cell = CellState.SECONDARY_LOCKED
+            sym = "O"
+        else:
+            st_cell = CellState.SECONDARY_UNDECIDED
+            sym = "."
+    else:
+        if fg_count > total_px * 0.01 and rel_h > 0.45:
+            st_cell = CellState.SECONDARY_REJECTED
+            sym = "X"
+        else:
+            st_cell = CellState.SECONDARY_UNDECIDED
+            sym = "."
+
+    return Cell(row=r, col=c, state=st_cell, raw_text=sym)
+
+
+def classify_secondary_cell(
+    im: Image.Image,
+    grid: GridGeometry,
+    r: int,
+    c: int,
+    rules: list[RuleId] | None = None,
+) -> Cell:
+    """Classify a single cell of a secondary tracking board."""
+    active_rules = rules or []
+    return _classify_secondary_cell_from_rgb(
+        im,
+        grid,
+        r,
+        c,
+        is_2e=RuleId.R2E in active_rules,
+        is_2i=RuleId.R2I in active_rules,
+    )
+
+
 def classify_secondary_board(
     im: Image.Image,
     grid: GridGeometry,
@@ -1301,117 +1432,10 @@ def classify_secondary_board(
     is_2i = RuleId.R2I in active_rules
     cells: list[list[Cell]] = []
     for r in range(grid.rows):
-        row_cells: list[Cell] = []
-        for c in range(grid.cols):
-            rect = grid.cell_rect(r, c)
-            pad_x = max(2, int(rect.w * 0.10))
-            pad_y = max(2, int(rect.h * 0.10))
-            if rect.w >= 40:
-                pad_x = max(pad_x, 3)
-                pad_y = max(pad_y, 3)
-            crop_rgb = rgb.crop(
-                (rect.x + pad_x, rect.y + pad_y, rect.x + rect.w - pad_x, rect.y + rect.h - pad_y)
-            )
-            cw, ch = crop_rgb.size
-            if cw <= 2 or ch <= 2:
-                row_cells.append(Cell(row=r, col=c, state=CellState.UNKNOWN))
-                continue
-
-            raw_rgb = crop_rgb.tobytes()
-            raw_l = crop_rgb.convert("L").tobytes()
-            total_px = cw * ch
-
-            # Local perimeter background luminance (immune to hover highlight bg~51)
-            ring: list[int] = []
-            for x in range(cw):
-                ring.append(raw_l[x])
-                ring.append(raw_l[(ch - 1) * cw + x])
-            for y in range(ch):
-                ring.append(raw_l[y * cw])
-                ring.append(raw_l[y * cw + cw - 1])
-            ring.sort()
-            bg_lum = ring[len(ring) // 2]
-
-            # Yellow 'O' lock marker (used in [2L] and optionally highlighted)
-            yellow_px = 0
-            for i in range(0, len(raw_rgb), 3):
-                if raw_rgb[i] > 160 and raw_rgb[i + 1] > 160 and raw_rgb[i + 2] < 70:
-                    yellow_px += 1
-            if yellow_px > total_px * 0.005:
-                row_cells.append(
-                    Cell(row=r, col=c, state=CellState.SECONDARY_LOCKED, raw_text="O")
-                )
-                continue
-
-            fg_thresh = bg_lum + 30
-            fg_count = 0
-            peak_lum = 0
-            min_x, min_y, max_x, max_y = cw, ch, -1, -1
-            for y in range(ch):
-                roff = y * cw
-                for x in range(cw):
-                    v = raw_l[roff + x]
-                    if v > fg_thresh:
-                        fg_count += 1
-                        if v > peak_lum:
-                            peak_lum = v
-                        if x < min_x:
-                            min_x = x
-                        if x > max_x:
-                            max_x = x
-                        if y < min_y:
-                            min_y = y
-                        if y > max_y:
-                            max_y = y
-
-            if fg_count < total_px * 0.004 or max_x < min_x:
-                row_cells.append(
-                    Cell(row=r, col=c, state=CellState.SECONDARY_UNDECIDED, raw_text=".")
-                )
-                continue
-
-            # Rule [2I] Incompleteness: center cell (1, 1) of 3x3 secondary board holds clue count '7'
-            if is_2i and grid.rows == 3 and grid.cols == 3 and r == 1 and c == 1:
-                denom = max(1, 255 - bg_lum)
-                fg_bytes = bytearray(total_px)
-                for y in range(ch):
-                    roff = y * cw
-                    for x in range(cw):
-                        v = raw_l[roff + x]
-                        if v > fg_thresh:
-                            fg_bytes[roff + x] = min(255, int((v - bg_lum) * 255 / denom))
-                fg_im = Image.frombytes("L", (cw, ch), bytes(fg_bytes)).crop(
-                    (min_x, min_y, max_x + 1, max_y + 1)
-                )
-                ch_d, sc_d = recognize_board_glyph(fg_im, allow_radical=False, allow_question=False)
-                val = int(ch_d) if (ch_d.isdigit() and sc_d > 0.35) else 7
-                row_cells.append(
-                    Cell(row=r, col=c, state=CellState.CLUE, clue_value=val, raw_text=str(val))
-                )
-                continue
-
-            rel_w = (max_x - min_x + 1) / cw
-            rel_h = (max_y - min_y + 1) / ch
-
-            if is_2e:
-                if rel_h > 0.50 and rel_w > 0.50 and peak_lum > 165:
-                    st_cell = CellState.SECONDARY_REJECTED
-                    sym = "X"
-                elif rel_h <= 0.50 and peak_lum > 165:
-                    st_cell = CellState.SECONDARY_LOCKED
-                    sym = "O"
-                else:
-                    st_cell = CellState.SECONDARY_UNDECIDED
-                    sym = "."
-            else:
-                if fg_count > total_px * 0.01 and rel_h > 0.45:
-                    st_cell = CellState.SECONDARY_REJECTED
-                    sym = "X"
-                else:
-                    st_cell = CellState.SECONDARY_UNDECIDED
-                    sym = "."
-
-            row_cells.append(Cell(row=r, col=c, state=st_cell, raw_text=sym))
+        row_cells = [
+            _classify_secondary_cell_from_rgb(rgb, grid, r, c, is_2e=is_2e, is_2i=is_2i)
+            for c in range(grid.cols)
+        ]
         cells.append(row_cells)
 
     return Board(rows=grid.rows, cols=grid.cols, cells=cells, geometry=grid)

@@ -17,16 +17,19 @@ from mv_solver.models import (
     CellState,
     GameState,
     GameStatus,
+    GridGeometry,
     MenuEntry,
     MenuEntryStatus,
     MenuScreenKind,
     MenuState,
     Move,
     Rect,
+    RuleId,
 )
 from mv_solver.solver.base import SolverError
 from mv_solver.solver.engine import SolverEngine
 from mv_solver.vision.board_detector import normalize_canvas
+from mv_solver.vision.cell_classifier import classify_secondary_cell
 from mv_solver.vision.dialog import has_modal_dialog
 from mv_solver.vision.menu import detect_exit_button, detect_menu, entries_match
 from mv_solver.vision.reader import ScreenReader
@@ -207,6 +210,91 @@ def _button_for_action(action: Action) -> str:
     if action in (Action.FLAG, Action.SECONDARY_LOCK):
         return "right"
     return "left"
+
+
+def _prune_redundant_batch_moves(moves: list[Move], state: GameState) -> list[Move]:
+    """Drop secondary moves that the game auto-marks from earlier moves in the same batch.
+
+    In [2L] (Liar) and [2E] (Encrypted), locking a secondary cell (r, c) automatically
+    marks all other cells in row r and column c as rejected ('X'). In [2L], flagging a
+    primary mine at (r, c) also automatically marks secondary (r, c) as rejected ('X').
+    If any skipped cell is not auto-marked (e.g. in a simplified mock backend), the next
+    solver iteration will still see it as undecided and execute it then.
+    """
+    rules = state.hud.rules
+    has_2l = RuleId.R2L in rules
+    has_2e = RuleId.R2E in rules
+    if not (has_2l or has_2e):
+        return moves
+
+    locked_rows: set[int] = set()
+    locked_cols: set[int] = set()
+    flagged_pri: set[tuple[int, int]] = set()
+    for mv in moves:
+        if mv.board_target == "secondary" and mv.action == Action.SECONDARY_LOCK:
+            locked_rows.add(mv.row)
+            locked_cols.add(mv.col)
+        elif has_2l and mv.board_target == "primary" and mv.action == Action.FLAG:
+            flagged_pri.add((mv.row, mv.col))
+
+    if not locked_rows and not locked_cols and not flagged_pri:
+        return moves
+
+    pruned: list[Move] = []
+    for mv in moves:
+        if mv.board_target == "secondary" and mv.action == Action.SECONDARY_REJECT:
+            if mv.row in locked_rows or mv.col in locked_cols:
+                continue
+            if has_2l and (mv.row, mv.col) in flagged_pri:
+                continue
+        pruned.append(mv)
+    return pruned
+
+
+def _is_secondary_cell_marked(
+    reader: object,
+    live_im: Image.Image,
+    geom: GridGeometry,
+    row: int,
+    col: int,
+    rules: list[RuleId],
+) -> tuple[bool, bool]:
+    """Check whether secondary cell (row, col) is already marked in `live_im`.
+
+    Returns `(already_marked, stop_batch)`.
+    """
+    if isinstance(reader, ScreenReader):
+        rect = geom.cell_rect(row, col)
+        if (
+            rect.x < 0
+            or rect.y < 0
+            or rect.x + rect.w > live_im.width
+            or rect.y + rect.h > live_im.height
+        ):
+            return False, False
+        cell = classify_secondary_cell(live_im, geom, row, col, rules=rules)
+        marked = cell.state in (
+            CellState.SECONDARY_LOCKED,
+            CellState.SECONDARY_REJECTED,
+            CellState.CLUE,
+        )
+        return marked, False
+
+    read_fn = getattr(reader, "read", None)
+    if callable(read_fn):
+        live_state = read_fn(live_im)
+        if live_state.status != GameStatus.PLAYING:
+            return True, True
+        sb = live_state.secondary_board
+        if sb is not None and 0 <= row < sb.rows and 0 <= col < sb.cols:
+            cell = sb.cell(row, col)
+            marked = cell.state in (
+                CellState.SECONDARY_LOCKED,
+                CellState.SECONDARY_REJECTED,
+                CellState.CLUE,
+            )
+            return marked, False
+    return False, False
 
 
 def _move_belief(action: Action) -> str:
@@ -1021,9 +1109,15 @@ class SolverController:
                         message=f"Dry-run found {len(moves)} forced move(s).",
                     )
 
-                to_run = moves[:1] if mode == "single" else moves
+                to_run = (
+                    moves[:1]
+                    if mode == "single"
+                    else _prune_redundant_batch_moves(moves, state)
+                )
                 last_step_moves = []
                 prev_im = im
+                clicks_in_batch = 0
+                live_im_settled = False
                 for move_idx, mv in enumerate(to_run):
                     if self.backend.should_abort():
                         return RunResult(
@@ -1061,6 +1155,49 @@ class SolverController:
                             message=msg,
                             failure_report=report,
                         )
+                    if mv.board_target == "secondary" and clicks_in_batch > 0:
+                        if not live_im_settled and (click_delay > 0 or frame_wait_timeout <= 0):
+                            live_im = self.backend.capture()
+                            if has_modal_dialog(normalize_canvas(live_im)[0]):
+                                logger.info(
+                                    "Modal dialog detected mid-batch before %s (%d, %d); "
+                                    "stopping batch early.",
+                                    mv.action.value,
+                                    mv.row,
+                                    mv.col,
+                                )
+                                break
+                            prev_im = live_im
+                            live_im_settled = True
+                        else:
+                            live_im = prev_im
+                        already_marked, stop_batch = _is_secondary_cell_marked(
+                            self.reader,
+                            live_im,
+                            target_board.geometry,
+                            mv.row,
+                            mv.col,
+                            state.hud.rules,
+                        )
+                        if stop_batch:
+                            logger.info(
+                                "Game state changed mid-batch before %s (%d, %d); "
+                                "stopping batch early.",
+                                mv.action.value,
+                                mv.row,
+                                mv.col,
+                            )
+                            break
+                        if already_marked:
+                            logger.info(
+                                "Step %d: skipping %s (%d, %d) — already marked on secondary board.",
+                                total_steps,
+                                mv.action.value,
+                                mv.row,
+                                mv.col,
+                            )
+                            continue
+
                     cx, cy = target_board.geometry.cell_center(mv.row, mv.col)
                     btn = _button_for_action(mv.action)
                     logger.info(
@@ -1078,6 +1215,8 @@ class SolverController:
                     executed.append(mv)
                     last_step_moves.append(mv)
                     puzzle_moves.append((puzzle_steps, mv))
+                    clicks_in_batch += 1
+                    live_im_settled = False
 
                     # Wait briefly for visual frame update after each click
                     if frame_wait_timeout > 0:

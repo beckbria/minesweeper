@@ -8,13 +8,14 @@ from contextlib import redirect_stderr
 from pathlib import Path
 from unittest import mock
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from mv_solver.cli import build_parser
 from mv_solver.controller import (
     FAILURE_REPORT_END,
     FAILURE_REPORT_START,
     SolverController,
+    _prune_redundant_batch_moves,
 )
 from mv_solver.models import (
     Action,
@@ -1209,6 +1210,319 @@ class TestControllerMock(unittest.TestCase):
         self.assertEqual(result.message, "Failure dialog detected (You marked a wrong mine!).")
         self.assertEqual(len(backend.clicks), 1)
         self.assertEqual(backend.clicks[0], (150, 50, "left"))
+
+    def test_prune_redundant_batch_moves_2d_2l_and_2e(self) -> None:
+        gs_2d2l = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2D, RuleId.R2L]),
+        )
+        moves_2l = [
+            Move(1, 2, Action.REVEAL, "primary"),
+            Move(2, 3, Action.FLAG, "primary"),
+            Move(0, 4, Action.SECONDARY_LOCK, "secondary"),
+            Move(0, 0, Action.SECONDARY_REJECT, "secondary"),  # same row as lock (0, 4)
+            Move(0, 3, Action.SECONDARY_REJECT, "secondary"),  # same row as lock (0, 4)
+            Move(3, 4, Action.SECONDARY_REJECT, "secondary"),  # same col as lock (0, 4)
+            Move(2, 3, Action.SECONDARY_REJECT, "secondary"),  # flagged mine on primary
+            Move(1, 1, Action.SECONDARY_REJECT, "secondary"),  # unrelated -> keep
+        ]
+        pruned_2l = _prune_redundant_batch_moves(moves_2l, gs_2d2l)
+        self.assertEqual(
+            pruned_2l,
+            [
+                Move(1, 2, Action.REVEAL, "primary"),
+                Move(2, 3, Action.FLAG, "primary"),
+                Move(0, 4, Action.SECONDARY_LOCK, "secondary"),
+                Move(1, 1, Action.SECONDARY_REJECT, "secondary"),
+            ],
+        )
+
+        # In [2E], primary FLAG (r, c) does NOT correspond to secondary (r, c),
+        # while SECONDARY_LOCK (2, 4) still auto-rejects row 2 and col 4.
+        gs_2e = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E]),
+        )
+        moves_2e = [
+            Move(1, 1, Action.FLAG, "primary"),
+            Move(2, 4, Action.SECONDARY_LOCK, "secondary"),
+            Move(2, 0, Action.SECONDARY_REJECT, "secondary"),  # same row -> pruned
+            Move(4, 4, Action.SECONDARY_REJECT, "secondary"),  # same col -> pruned
+            Move(1, 1, Action.SECONDARY_REJECT, "secondary"),  # NOT pruned in [2E]
+        ]
+        pruned_2e = _prune_redundant_batch_moves(moves_2e, gs_2e)
+        self.assertEqual(
+            pruned_2e,
+            [
+                Move(1, 1, Action.FLAG, "primary"),
+                Move(2, 4, Action.SECONDARY_LOCK, "secondary"),
+                Move(1, 1, Action.SECONDARY_REJECT, "secondary"),
+            ],
+        )
+
+    def test_controller_2d_2l_batch_never_clicks_auto_marked_secondary_cells(self) -> None:
+        # 5x5 [2D][2L] puzzle where locking a liar auto-marks its entire row and column as X,
+        # flagging a mine auto-marks that cell as X, and revealing a '?' cell auto-marks it as X.
+        mines = {(0, 0), (0, 1), (1, 3), (1, 4), (3, 0), (3, 1), (4, 2), (4, 3)}
+        liars = {(0, 4), (1, 0), (2, 3), (3, 2), (4, 1)}
+        hidden_clues = {(1, 2), (2, 1)}
+        init_rev = {(0, 2), (0, 4), (1, 0), (2, 0), (2, 3), (2, 4), (3, 2), (3, 4), (4, 0), (4, 1), (4, 4)}
+
+        pri_geom = GridGeometry(5, 5, [100 + c * 100 for c in range(6)], [100 + r * 100 for r in range(6)])
+        sec_geom = GridGeometry(5, 5, [700 + c * 100 for c in range(6)], [100 + r * 100 for r in range(6)])
+
+        def _dev_count(r: int, c: int) -> int:
+            return sum(
+                1
+                for rr in range(r - 2, r + 1)
+                for cc in range(c - 1, c + 2)
+                if 0 <= rr < 5 and 0 <= cc < 5 and (rr, cc) in mines
+            )
+
+        class _AutoMark2D2LBackend:
+            def __init__(self) -> None:
+                self.revealed = set(init_rev)
+                self.flagged: set[tuple[int, int]] = set()
+                self.sec_lock: set[tuple[int, int]] = set()
+                self.sec_rej: set[tuple[int, int]] = set()
+                self.failed = False
+                self.sec_clicks: list[tuple[int, int, str]] = []
+                self.redundant_sec_clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                key = hash((
+                    frozenset(self.revealed),
+                    frozenset(self.flagged),
+                    frozenset(self.sec_lock),
+                    frozenset(self.sec_rej),
+                    self.failed,
+                )) & 0xFFFFFF
+                return Image.new("RGB", (1300, 700), (key & 0xFF, (key >> 8) & 0xFF, (key >> 16) & 0xFF))
+
+            def build_state(self) -> GameState:
+                if self.failed:
+                    return GameState(
+                        status=GameStatus.FAILURE,
+                        dialog=DialogInfo(kind=DialogKind.FAILURE),
+                        hud=HudInfo(rules=[RuleId.R2D, RuleId.R2L], total_mines=len(mines)),
+                    )
+                if len(self.revealed) + len(self.flagged) == 25:
+                    return GameState(
+                        status=GameStatus.PERFECT_CLEAR,
+                        dialog=DialogInfo(kind=DialogKind.PERFECT_CLEAR),
+                        hud=HudInfo(
+                            rules=[RuleId.R2D, RuleId.R2L],
+                            total_mines=len(mines),
+                            remaining_mines=0,
+                            remaining_cells=0,
+                        ),
+                    )
+                pcells: list[list[Cell]] = []
+                for r in range(5):
+                    row: list[Cell] = []
+                    for c in range(5):
+                        if (r, c) in self.flagged:
+                            row.append(Cell(r, c, CellState.FLAG))
+                        elif (r, c) in self.revealed:
+                            if (r, c) in hidden_clues:
+                                row.append(Cell(r, c, CellState.HIDDEN_CLUE, raw_text="?"))
+                            else:
+                                actual = _dev_count(r, c)
+                                val = (actual + 1 if actual < 8 else actual - 1) if (r, c) in liars else actual
+                                marked = (r, c) in self.sec_lock
+                                row.append(
+                                    Cell(
+                                        r,
+                                        c,
+                                        CellState.CLUE,
+                                        clue_value=val,
+                                        raw_text=f"{val}±" if marked else str(val),
+                                        liar_marked=marked,
+                                    )
+                                )
+                        else:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                    pcells.append(row)
+                scells: list[list[Cell]] = []
+                for r in range(5):
+                    row = []
+                    for c in range(5):
+                        if (r, c) in self.sec_lock:
+                            row.append(Cell(r, c, CellState.SECONDARY_LOCKED, raw_text="O"))
+                        elif (r, c) in self.sec_rej:
+                            row.append(Cell(r, c, CellState.SECONDARY_REJECTED, raw_text="X"))
+                        else:
+                            row.append(Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text="."))
+                    scells.append(row)
+                hud = HudInfo(
+                    rules=[RuleId.R2D, RuleId.R2L],
+                    total_mines=len(mines),
+                    remaining_mines=len(mines) - len(self.flagged),
+                    remaining_cells=25 - len(self.revealed) - len(self.flagged),
+                )
+                return GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=hud,
+                    board=Board(5, 5, pcells, geometry=pri_geom),
+                    secondary_board=Board(5, 5, scells, geometry=sec_geom),
+                )
+
+            def click(self, x: int, y: int, button: str) -> None:
+                if x >= 700:
+                    c = (x - 700) // 100
+                    r = (y - 100) // 100
+                    self.sec_clicks.append((r, c, button))
+                    if (r, c) in self.sec_lock or (r, c) in self.sec_rej:
+                        self.redundant_sec_clicks.append((r, c, button))
+                        return
+                    if button == "right":
+                        if (r, c) not in liars:
+                            self.failed = True
+                            return
+                        self.sec_lock.add((r, c))
+                        # MV2 automatically marks all other cells in row r and col c as truthful ('X')
+                        for cc in range(5):
+                            if cc != c:
+                                self.sec_rej.add((r, cc))
+                        for rr in range(5):
+                            if rr != r:
+                                self.sec_rej.add((rr, c))
+                    else:
+                        if (r, c) in liars:
+                            self.failed = True
+                            return
+                        self.sec_rej.add((r, c))
+                else:
+                    c = (x - 100) // 100
+                    r = (y - 100) // 100
+                    if button == "left":
+                        if (r, c) in mines:
+                            self.failed = True
+                            return
+                        self.revealed.add((r, c))
+                        if (r, c) in hidden_clues:
+                            self.sec_rej.add((r, c))
+                    else:
+                        if (r, c) not in mines:
+                            self.failed = True
+                            return
+                        self.flagged.add((r, c))
+                        self.sec_rej.add((r, c))
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _AutoMark2D2LBackend()
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))  # type: ignore[arg-type]
+        result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertFalse(backend.failed)
+        self.assertGreater(len(backend.sec_clicks), 0)
+        self.assertEqual(
+            backend.redundant_sec_clicks,
+            [],
+            f"Clicked already-marked secondary cells: {backend.redundant_sec_clicks}",
+        )
+
+    def test_live_screen_reader_skips_mid_batch_auto_marked_secondary_cell(self) -> None:
+        # Pixel-rendered 2x2 secondary grid with a real ScreenReader subclass:
+        # Clicking move 0 (REVEAL on primary) draws a white 'X' into secondary (0, 1)
+        # (simulating revealing a '?' clue or an auto-cascade), so move 1 (SECONDARY_REJECT (0, 1))
+        # must be skipped by classify_secondary_cell without clicking it.
+        from mv_solver.vision.reader import ScreenReader
+
+        pri_geom = GridGeometry(2, 2, [20, 100, 180], [20, 100, 180])
+        sec_geom = GridGeometry(2, 2, [240, 320, 400], [20, 100, 180])
+
+        def _render_frame(*, mark_sec_01: bool, done: bool) -> Image.Image:
+            im = Image.new("RGB", (440, 220), (0, 0, 0))
+            draw = ImageDraw.Draw(im)
+            for geom in (pri_geom, sec_geom):
+                for x in geom.x_lines:
+                    draw.line((x, geom.y_lines[0], x, geom.y_lines[-1]), fill=(255, 255, 255), width=2)
+                for y in geom.y_lines:
+                    draw.line((geom.x_lines[0], y, geom.x_lines[-1], y), fill=(255, 255, 255), width=2)
+            if mark_sec_01:
+                rect = sec_geom.cell_rect(0, 1)
+                draw.line(
+                    (rect.x + 14, rect.y + 14, rect.x + rect.w - 14, rect.y + rect.h - 14),
+                    fill=(255, 255, 255),
+                    width=5,
+                )
+                draw.line(
+                    (rect.x + rect.w - 14, rect.y + 14, rect.x + 14, rect.y + rect.h - 14),
+                    fill=(255, 255, 255),
+                    width=5,
+                )
+            if done:
+                draw.rectangle((0, 0, 8, 8), fill=(10, 20, 30))
+            return im
+
+        class _PixelAutoMarkBackend:
+            def __init__(self) -> None:
+                self.stage = 0
+                self.clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                return _render_frame(mark_sec_01=(self.stage >= 1), done=(self.stage >= 2))
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                self.stage += 1
+
+            def should_abort(self) -> bool:
+                return False
+
+        class _PixelTestReader(ScreenReader):
+            def __init__(self, backend: _PixelAutoMarkBackend) -> None:
+                self.backend = backend
+
+            def read(self, _im: Image.Image) -> GameState:
+                if self.backend.stage >= 1:
+                    return GameState(
+                        status=GameStatus.PERFECT_CLEAR,
+                        dialog=DialogInfo(kind=DialogKind.PERFECT_CLEAR),
+                        hud=HudInfo(rules=[RuleId.R2D, RuleId.R2L], total_mines=1, remaining_mines=0, remaining_cells=0),
+                    )
+                pcells = [
+                    [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.UNREVEALED)],
+                    [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED)],
+                ]
+                scells = [
+                    [Cell(0, 0, CellState.SECONDARY_UNDECIDED, raw_text="."), Cell(0, 1, CellState.SECONDARY_UNDECIDED, raw_text=".")],
+                    [Cell(1, 0, CellState.SECONDARY_UNDECIDED, raw_text="."), Cell(1, 1, CellState.SECONDARY_UNDECIDED, raw_text=".")],
+                ]
+                return GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(rules=[RuleId.R2D, RuleId.R2L], total_mines=1, remaining_mines=1, remaining_cells=3),
+                    board=Board(2, 2, pcells, geometry=pri_geom),
+                    secondary_board=Board(2, 2, scells, geometry=sec_geom),
+                )
+
+        class _ScriptedBatchSolver:
+            def find_forced_moves(self, _st: GameState, find_all: bool = True) -> list[Move]:
+                return [
+                    Move(0, 1, Action.REVEAL, board_target="primary", reason="safe"),
+                    Move(0, 1, Action.SECONDARY_REJECT, board_target="secondary", reason="not liar"),
+                ]
+
+        backend = _PixelAutoMarkBackend()
+        ctrl = SolverController(
+            backend=backend,
+            reader=_PixelTestReader(backend),
+            solver=_ScriptedBatchSolver(),  # type: ignore[arg-type]
+        )
+        with self.assertLogs("mv_solver.controller", level="INFO") as logs:
+            result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        # Only the primary REVEAL (0, 1) should be clicked; secondary (0, 1) is auto-marked X and skipped.
+        self.assertEqual(backend.clicks, [(140, 60, "left")])
+        self.assertTrue(any("skipping SECONDARY_REJECT (0, 1)" in msg for msg in logs.output))
 
 
 if __name__ == "__main__":

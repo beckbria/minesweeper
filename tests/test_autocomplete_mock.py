@@ -881,6 +881,107 @@ class TestFullautoMock(unittest.TestCase):
         self.assertEqual(len(backend.clicks), 1)
         self.assertEqual(backend.clicks[0], (*first_unsolved_nav.rect.center, "left"))
 
+    def test_autocomplete_dismisses_multiple_rule_combo_dialogs_and_exits_from_rule_combo(self) -> None:
+        ll_unsolved = Image.open(UX / "level-list-unsolved.png").convert("RGB")
+        ll_full = Image.open(UX / "level-list-full.png").convert("RGB")
+        rules_im = Image.open(UX / "rules-start-dialog.png").convert("RGB")
+        combo1_im = Image.open(UX / "rules-combo-dialog.png").convert("RGB")
+        combo2_im = combo1_im.copy()
+        combo2_im.putpixel((200, 200), (255, 255, 255))
+        board_im = Image.open(RULES2 / "2g-board.png").convert("RGB")
+        pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
+
+        reader = ScreenReader()
+        first_elig = next(
+            e for e in detect_menu(ll_unsolved).entries if e.status == MenuEntryStatus.ELIGIBLE
+        )
+        start_btn = reader.read(rules_im).dialog.buttons["Start"]
+        ok_btn = reader.read(combo1_im).dialog.buttons["OK"]
+        exit_btn = detect_exit_button(board_im)
+        pc_back_btn = reader.read(pc_im).dialog.buttons["Back"]
+        assert exit_btn is not None
+
+        # Test 1: menu -> rules -> combo1 -> combo2 -> perfect -> Back -> menu_full
+        class _ComboAutocompleteBackend:
+            def __init__(self) -> None:
+                self.phase = "menu"
+                self.clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                return {
+                    "menu": ll_unsolved,
+                    "rules": rules_im,
+                    "combo1": combo1_im,
+                    "combo2": combo2_im,
+                    "perfect": pc_im,
+                    "menu_full": ll_full,
+                }[self.phase]
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                if self.phase == "menu" and _hit(first_elig.rect, x, y):
+                    self.phase = "rules"
+                elif self.phase == "rules" and _hit(start_btn, x, y):
+                    self.phase = "combo1"
+                elif self.phase == "combo1" and _hit(ok_btn, x, y):
+                    self.phase = "combo2"
+                elif self.phase == "combo2" and _hit(ok_btn, x, y):
+                    self.phase = "perfect"
+                elif self.phase == "perfect" and _hit(pc_back_btn, x, y):
+                    self.phase = "menu_full"
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _ComboAutocompleteBackend()
+        ctrl = SolverController(backend=backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl.run_autocomplete(
+                mode="batch",
+                click_delay=0.0,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                rule_combo_delay=0.0,
+                next_level_delay=0.0,
+                level_list_target=4,
+            )
+        self.assertEqual(res.outcome, "AUTOCOMPLETE_DONE")
+        self.assertEqual(backend.phase, "menu_full")
+        self.assertEqual(res.sections_completed, 1)
+        # Clicked: menu item -> Start -> OK #1 -> OK #2 -> Back
+        self.assertEqual(len(backend.clicks), 5)
+
+        # Test 2: _exit_to_menu clicks OK on open rule combo dialogs before clicking X
+        class _ExitFromComboBackend:
+            def __init__(self) -> None:
+                self.phase = "combo1"
+                self.clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                return {
+                    "combo1": combo1_im,
+                    "board": board_im,
+                    "menu": ll_full,
+                }[self.phase]
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                if self.phase == "combo1" and _hit(ok_btn, x, y):
+                    self.phase = "board"
+                elif self.phase == "board" and _hit(exit_btn, x, y):
+                    self.phase = "menu"
+
+            def should_abort(self) -> bool:
+                return False
+
+        exit_backend = _ExitFromComboBackend()
+        exit_ctrl = SolverController(backend=exit_backend)
+        with mock.patch.object(exit_ctrl, "_sleep_abortable", return_value=False):
+            exit_res = exit_ctrl._exit_to_menu(MenuScreenKind.LEVEL_LIST, menu_transition_delay=0.0)
+        self.assertEqual(exit_res, "OK")
+        self.assertEqual(exit_backend.phase, "menu")
+        self.assertEqual(len(exit_backend.clicks), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

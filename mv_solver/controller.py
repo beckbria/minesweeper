@@ -473,7 +473,7 @@ class SolverController:
             )
             counter_ok = (
                 (not require_perfect_counter)
-                or (state.status == GameStatus.RULES_START)
+                or (state.status in (GameStatus.RULES_START, GameStatus.RULE_COMBO))
                 or (state.hud.perfect_clears is not None)
             )
             if board_ready and counter_ok:
@@ -541,6 +541,7 @@ class SolverController:
         solve_to: int | None = None,
         next_level_delay: float = 2.0,
         rules_start_delay: float = 2.0,
+        rule_combo_delay: float = 1.0,
         modal_wait_timeout: float = 1.5,
     ) -> RunResult:
         if mode not in ("single", "batch"):
@@ -587,7 +588,80 @@ class SolverController:
                 )
                 last_state = state
 
-                while state.status == GameStatus.RULES_START:
+                unchanged_ok_clicks = 0
+                total_ok_clicks = 0
+                max_rule_combo_dialogs = 20
+                while state.status in (GameStatus.RULES_START, GameStatus.RULE_COMBO):
+                    if state.status == GameStatus.RULES_START:
+                        if dry_run:
+                            return RunResult(
+                                outcome="DRY_RUN",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Dry-run stopped on intro rules dialog (would click Start).",
+                            )
+
+                        consecutive_start_clicks += 1
+                        if consecutive_start_clicks > 2:
+                            self._save_debug(debug_dir, im, "rules_start_stuck")
+                            return RunResult(
+                                outcome="ERROR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Failed to dismiss intro rules dialog after clicking Start.",
+                            )
+
+                        start_btn = state.dialog.buttons.get("Start")
+                        if start_btn is None:
+                            self._save_debug(debug_dir, im, "no_start_button")
+                            return RunResult(
+                                outcome="ERROR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Could not locate 'Start' button on intro rules dialog.",
+                            )
+
+                        if self.backend.should_abort():
+                            return RunResult(
+                                outcome="ABORTED",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Aborted by user (ESC pressed).",
+                            )
+
+                        sx, sy = start_btn.center
+                        logger.info(
+                            "Intro rules dialog detected; clicking 'Start' at (%d, %d) and waiting %.1fs.",
+                            sx,
+                            sy,
+                            rules_start_delay,
+                        )
+                        self.backend.click(sx, sy, "left")
+                        if self._sleep_abortable(rules_start_delay):
+                            return RunResult(
+                                outcome="ABORTED",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Aborted by user (ESC pressed).",
+                            )
+
+                        im, state = self._capture_consistent_state(
+                            require_perfect_counter=(solve_to is not None)
+                        )
+                        last_state = state
+                        continue
+
+                    # GameStatus.RULE_COMBO — click "OK" repeatedly until all rule combo dialogs clear
                     if dry_run:
                         return RunResult(
                             outcome="DRY_RUN",
@@ -595,31 +669,44 @@ class SolverController:
                             puzzles_cleared=puzzles_cleared,
                             moves_executed=executed,
                             last_state=state,
-                            message="Dry-run stopped on intro rules dialog (would click Start).",
+                            message="Dry-run stopped on rule combo dialog (would click OK).",
                         )
 
-                    consecutive_start_clicks += 1
-                    if consecutive_start_clicks > 2:
-                        self._save_debug(debug_dir, im, "rules_start_stuck")
+                    if unchanged_ok_clicks >= 2:
+                        self._save_debug(debug_dir, im, "rule_combo_stuck")
                         return RunResult(
                             outcome="ERROR",
                             steps=total_steps,
                             puzzles_cleared=puzzles_cleared,
                             moves_executed=executed,
                             last_state=state,
-                            message="Failed to dismiss intro rules dialog after clicking Start.",
+                            message="Failed to dismiss rule combo dialog after clicking OK.",
                         )
 
-                    start_btn = state.dialog.buttons.get("Start")
-                    if start_btn is None:
-                        self._save_debug(debug_dir, im, "no_start_button")
+                    if total_ok_clicks >= max_rule_combo_dialogs:
+                        self._save_debug(debug_dir, im, "rule_combo_limit")
                         return RunResult(
                             outcome="ERROR",
                             steps=total_steps,
                             puzzles_cleared=puzzles_cleared,
                             moves_executed=executed,
                             last_state=state,
-                            message="Could not locate 'Start' button on intro rules dialog.",
+                            message=(
+                                f"Exceeded maximum consecutive rule combo dialogs "
+                                f"({max_rule_combo_dialogs}) after clicking OK."
+                            ),
+                        )
+
+                    ok_btn = state.dialog.buttons.get("OK")
+                    if ok_btn is None:
+                        self._save_debug(debug_dir, im, "no_ok_button")
+                        return RunResult(
+                            outcome="ERROR",
+                            steps=total_steps,
+                            puzzles_cleared=puzzles_cleared,
+                            moves_executed=executed,
+                            last_state=state,
+                            message="Could not locate 'OK' button on rule combo dialog.",
                         )
 
                     if self.backend.should_abort():
@@ -632,15 +719,20 @@ class SolverController:
                             message="Aborted by user (ESC pressed).",
                         )
 
-                    sx, sy = start_btn.center
+                    prev_dialog_im = im
+                    prev_dialog_header = state.dialog.header_text
+                    ox, oy = ok_btn.center
+                    total_ok_clicks += 1
                     logger.info(
-                        "Intro rules dialog detected; clicking 'Start' at (%d, %d) and waiting %.1fs.",
-                        sx,
-                        sy,
-                        rules_start_delay,
+                        "Rule combo dialog #%d detected (%s); clicking 'OK' at (%d, %d) and waiting %.1fs.",
+                        total_ok_clicks,
+                        prev_dialog_header or "rule illustration",
+                        ox,
+                        oy,
+                        rule_combo_delay,
                     )
-                    self.backend.click(sx, sy, "left")
-                    if self._sleep_abortable(rules_start_delay):
+                    self.backend.click(ox, oy, "left")
+                    if self._sleep_abortable(rule_combo_delay):
                         return RunResult(
                             outcome="ABORTED",
                             steps=total_steps,
@@ -654,6 +746,14 @@ class SolverController:
                         require_perfect_counter=(solve_to is not None)
                     )
                     last_state = state
+                    if state.status == GameStatus.RULE_COMBO:
+                        if (
+                            _images_differ(prev_dialog_im, im)
+                            or state.dialog.header_text != prev_dialog_header
+                        ):
+                            unchanged_ok_clicks = 0
+                        else:
+                            unchanged_ok_clicks += 1
 
                 consecutive_start_clicks = 0
 
@@ -1318,7 +1418,7 @@ class SolverController:
 
         Returns `"OK"`, `"ABORTED"`, or `"ERROR"`.
         """
-        for _ in range(6):
+        for _ in range(12):
             if self.backend.should_abort():
                 return "ABORTED"
             im = self.backend.capture()
@@ -1368,6 +1468,18 @@ class SolverController:
                     cy,
                 )
                 self.backend.click(cx, cy, "left")
+            elif state.status == GameStatus.RULE_COMBO:
+                ok_btn = state.dialog.buttons.get("OK")
+                if ok_btn is None:
+                    self._save_debug(debug_dir, im, "autocomplete_no_ok_button")
+                    return "ERROR"
+                ox, oy = ok_btn.center
+                logger.info(
+                    "Rule combo dialog detected while exiting; clicking 'OK' at (%d, %d).",
+                    ox,
+                    oy,
+                )
+                self.backend.click(ox, oy, "left")
             else:
                 exit_btn = self.exit_button_detector(im)
                 if exit_btn is None:
@@ -1396,6 +1508,7 @@ class SolverController:
         frame_wait_timeout: float = 1.0,
         next_level_delay: float = 2.0,
         rules_start_delay: float = 2.0,
+        rule_combo_delay: float = 1.0,
         modal_wait_timeout: float = 1.5,
         menu_transition_delay: float = 1.5,
         level_list_target: int = 10,
@@ -1570,6 +1683,7 @@ class SolverController:
                 frame_wait_timeout=frame_wait_timeout,
                 next_level_delay=next_level_delay,
                 rules_start_delay=rules_start_delay,
+                rule_combo_delay=rule_combo_delay,
                 modal_wait_timeout=modal_wait_timeout,
                 **solve_kwargs,  # type: ignore[arg-type]
             )
@@ -1644,6 +1758,7 @@ class SolverController:
         frame_wait_timeout: float = 1.0,
         next_level_delay: float = 2.0,
         rules_start_delay: float = 2.0,
+        rule_combo_delay: float = 1.0,
         modal_wait_timeout: float = 1.5,
         menu_transition_delay: float = 1.5,
         level_list_target: int = 10,
@@ -1728,6 +1843,7 @@ class SolverController:
                 frame_wait_timeout=frame_wait_timeout,
                 next_level_delay=next_level_delay,
                 rules_start_delay=rules_start_delay,
+                rule_combo_delay=rule_combo_delay,
                 modal_wait_timeout=modal_wait_timeout,
                 menu_transition_delay=menu_transition_delay,
                 level_list_target=level_list_target,

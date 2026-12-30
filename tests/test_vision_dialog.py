@@ -7,7 +7,9 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from mv_solver.models import DialogKind, GameStatus
+from mv_solver.models import DialogKind, GameStatus, MenuScreenKind
+from mv_solver.vision.dialog import has_modal_dialog
+from mv_solver.vision.menu import detect_menu
 from mv_solver.vision.reader import ScreenReader
 
 RULES2 = Path(__file__).resolve().parent.parent / "rules2"
@@ -99,6 +101,71 @@ class TestVisionDialog(unittest.TestCase):
         self.assertEqual(st_bar.dialog.kind, DialogKind.RULES_START)
         self.assertEqual(st_bar.canvas_offset, (0, bar_h))
         self.assertEqual(st_bar.dialog.buttons["Start"].y, native_start.y + bar_h)
+
+    def test_rule_combo_dialog_native_and_rescaled(self) -> None:
+        base = Image.open(UX / "rules-combo-dialog.png").convert("RGB")
+        self.assertEqual(detect_menu(base).kind, MenuScreenKind.UNKNOWN)
+        for sz in [None, (800, 450), (1280, 720), (1920, 1080), (3840, 2160)]:
+            im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+            with self.subTest(size=sz or base.size):
+                self.assertTrue(has_modal_dialog(im))
+                st = self.reader.read(im)
+                self.assertEqual(st.status, GameStatus.RULE_COMBO)
+                self.assertEqual(st.dialog.kind, DialogKind.RULE_COMBO)
+                self.assertIn("OK", st.dialog.buttons)
+                self.assertIsNotNone(st.dialog.modal_rect)
+                btn = st.dialog.buttons["OK"]
+                modal = st.dialog.modal_rect
+                assert modal is not None
+                rel_x = (btn.x - modal.x) / max(1, modal.w)
+                self.assertGreaterEqual(rel_x, 0.75)
+                self.assertGreater(btn.h, im.size[1] * 0.04)
+
+    def test_rule_combo_dialog_varying_content_fallback_and_title_bar(self) -> None:
+        base = Image.open(UX / "rules-combo-dialog.png").convert("RGB")
+        native = self.reader.read(base)
+        self.assertEqual(native.dialog.kind, DialogKind.RULE_COMBO)
+        native_ok = native.dialog.buttons["OK"]
+        modal = native.dialog.modal_rect
+        assert modal is not None
+
+        # Mask out interior diagrams and rule text with black modal background
+        masked_content = base.copy()
+        draw = ImageDraw.Draw(masked_content)
+        draw.rectangle(
+            (
+                int(modal.x + modal.w * 0.03),
+                int(modal.y + modal.h * 0.05),
+                int(modal.x + modal.w * 0.90),
+                int(modal.y + modal.h * 0.82),
+            ),
+            fill=(0, 0, 0),
+        )
+        st_masked = self.reader.read(masked_content)
+        self.assertEqual(st_masked.status, GameStatus.RULE_COMBO)
+        self.assertEqual(st_masked.dialog.kind, DialogKind.RULE_COMBO)
+        self.assertIn("OK", st_masked.dialog.buttons)
+
+        # Also blank the "OK" button label to verify black-backdrop single-button fallback
+        masked_btn = masked_content.copy()
+        ImageDraw.Draw(masked_btn).rectangle(
+            (native_ok.x + 2, native_ok.y + 2, native_ok.x + native_ok.w - 2, native_ok.y + native_ok.h - 2),
+            fill=(88, 88, 88),
+        )
+        st_fallback = self.reader.read(masked_btn)
+        self.assertEqual(st_fallback.status, GameStatus.RULE_COMBO)
+        self.assertEqual(st_fallback.dialog.kind, DialogKind.RULE_COMBO)
+        self.assertIn("OK", st_fallback.dialog.buttons)
+
+        # Prepend a 20px bright window title bar (<5% of 586px height) and verify coordinate offset
+        bar_h = 20
+        with_bar = Image.new("RGB", (base.width, base.height + bar_h), (220, 220, 220))
+        with_bar.paste(base, (0, bar_h))
+        st_bar = self.reader.read(with_bar)
+        self.assertEqual(st_bar.status, GameStatus.RULE_COMBO)
+        self.assertEqual(st_bar.dialog.kind, DialogKind.RULE_COMBO)
+        self.assertEqual(st_bar.canvas_offset, (0, bar_h))
+        self.assertEqual(st_bar.dialog.buttons["OK"].y, native_ok.y + bar_h)
 
     def test_non_dialog_ux_screens(self) -> None:
         for fname in [

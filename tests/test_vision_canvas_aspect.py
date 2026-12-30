@@ -193,6 +193,7 @@ class TestCanvasAspectNormalization(unittest.TestCase):
             ("perfectclear.png", GameStatus.PERFECT_CLEAR, DialogKind.PERFECT_CLEAR, "Next Level", (4, 10)),
             ("failure.png", GameStatus.FAILURE, DialogKind.FAILURE, "Undo", (3, 10)),
             ("rules-start-dialog.png", GameStatus.RULES_START, DialogKind.RULES_START, "Start", None),
+            ("rules-combo-dialog.png", GameStatus.RULE_COMBO, DialogKind.RULE_COMBO, "OK", (4, 10)),
         ]
         for fname, exp_status, exp_kind, btn_name, exp_pc in dialog_cases:
             base = Image.open(UX / fname).convert("RGB")

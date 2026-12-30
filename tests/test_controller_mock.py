@@ -42,6 +42,7 @@ class _FakeBackend:
 
     NEXT_LEVEL_RECT = Rect(350, 620, 120, 40)
     START_RECT = Rect(620, 620, 120, 40)
+    OK_RECT = Rect(640, 560, 100, 40)
     TOP_NEXT_RECT = Rect(660, 40, 45, 45)
 
     def __init__(
@@ -59,6 +60,10 @@ class _FakeBackend:
         start_on_rules_dialog: bool = False,
         include_start_button: bool = True,
         rules_dialog_stuck: bool = False,
+        rule_combo_dialogs: int = 0,
+        rule_combo_dialogs_per_puzzle: int = 0,
+        include_ok_button: bool = True,
+        rule_combo_stuck: bool = False,
         start_on_solved: bool = False,
         include_top_next_button: bool = True,
         solved_stuck: bool = False,
@@ -80,6 +85,10 @@ class _FakeBackend:
         self.on_rules_start_dialog = start_on_rules_dialog
         self.include_start_button = include_start_button
         self.rules_dialog_stuck = rules_dialog_stuck
+        self.rule_combo_dialogs_per_puzzle = rule_combo_dialogs_per_puzzle
+        self.remaining_rule_combo_dialogs = max(rule_combo_dialogs, rule_combo_dialogs_per_puzzle)
+        self.include_ok_button = include_ok_button
+        self.rule_combo_stuck = rule_combo_stuck
         self.on_solved_board = start_on_solved
         self.include_top_next_button = include_top_next_button
         self.solved_stuck = solved_stuck
@@ -88,6 +97,7 @@ class _FakeBackend:
         self.clicks: list[tuple[int, int, str]] = []
         self.next_level_clicks = 0
         self.start_clicks = 0
+        self.ok_clicks = 0
         self.top_next_clicks = 0
         self.puzzle_index = 0
         self.geom = GridGeometry(
@@ -107,6 +117,7 @@ class _FakeBackend:
                     self.failed,
                     self.on_perfect_clear_dialog,
                     self.on_rules_start_dialog,
+                    self.remaining_rule_combo_dialogs,
                     self.on_solved_board,
                     self._solved_frames_seen,
                 )
@@ -132,6 +143,22 @@ class _FakeBackend:
                     buttons=buttons,
                 ),
                 hud=HudInfo(),
+            )
+        if self.remaining_rule_combo_dialogs > 0:
+            buttons = {"OK": self.OK_RECT} if self.include_ok_button else {}
+            return GameState(
+                status=GameStatus.RULE_COMBO,
+                dialog=DialogInfo(
+                    kind=DialogKind.RULE_COMBO,
+                    header_text=f"Rule Combo #{self.remaining_rule_combo_dialogs}",
+                    buttons=buttons,
+                ),
+                hud=HudInfo(
+                    rules=[RuleId.R2G],
+                    total_mines=len(self.mines),
+                    perfect_clears=self.perfect_clears,
+                    perfect_clears_target=self.perfect_clears_target,
+                ),
             )
         if self.on_solved_board:
             return GameState(
@@ -235,6 +262,13 @@ class _FakeBackend:
                 if not self.rules_dialog_stuck:
                     self.on_rules_start_dialog = False
             return
+        if self.remaining_rule_combo_dialogs > 0:
+            r = self.OK_RECT
+            if button == "left" and r.x <= x <= r.x + r.w and r.y <= y <= r.y + r.h:
+                self.ok_clicks += 1
+                if not self.rule_combo_stuck:
+                    self.remaining_rule_combo_dialogs -= 1
+            return
         if self.on_solved_board:
             r = self.TOP_NEXT_RECT
             if button == "left" and r.x <= x <= r.x + r.w and r.y <= y <= r.y + r.h:
@@ -254,6 +288,7 @@ class _FakeBackend:
                 self.flagged = set()
                 self.on_perfect_clear_dialog = False
                 self._solved_frames_seen = 0
+                self.remaining_rule_combo_dialogs = self.rule_combo_dialogs_per_puzzle
             return
         c = (x - 100) // 100
         r = (y - 100) // 100
@@ -598,6 +633,121 @@ class TestControllerMock(unittest.TestCase):
         self.assertTrue(backend.started)
         self.assertEqual(len(backend.clicks), 1)
         sleep_mock.assert_called_once_with(2.0)
+
+    def test_rule_combo_dialog_single_and_multiple_clicks_ok_until_board(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        for count in (1, 4):
+            with self.subTest(dialog_count=count):
+                backend = _FakeBackend(5, 5, mines, init_rev, rule_combo_dialogs=count)
+                ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+                with mock.patch.object(ctrl, "_sleep_abortable", return_value=False) as sleep_mock:
+                    result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+                self.assertEqual(result.outcome, "PERFECT_CLEAR")
+                self.assertFalse(backend.failed)
+                self.assertEqual(backend.ok_clicks, count)
+                self.assertEqual(sleep_mock.call_args_list, [mock.call(1.0)] * count)
+
+    def test_rules_start_followed_by_multiple_rule_combo_dialogs_and_next_puzzle(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(
+            5,
+            5,
+            mines,
+            init_rev,
+            start_on_rules_dialog=True,
+            rule_combo_dialogs_per_puzzle=2,
+        )
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False) as sleep_mock:
+            result = ctrl.run(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.1,
+                solve_count=2,
+            )
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 2)
+        self.assertEqual(backend.start_clicks, 1)
+        self.assertEqual(backend.ok_clicks, 4)  # 2 dialogs on puzzle 1 + 2 on puzzle 2
+        self.assertEqual(backend.next_level_clicks, 1)
+        self.assertEqual(
+            sleep_mock.call_args_list,
+            [
+                mock.call(2.0),  # Start
+                mock.call(1.0),  # Puzzle 1 OK #1
+                mock.call(1.0),  # Puzzle 1 OK #2
+                mock.call(2.0),  # Next Level
+                mock.call(1.0),  # Puzzle 2 OK #1
+                mock.call(1.0),  # Puzzle 2 OK #2
+            ],
+        )
+
+    def test_rule_combo_dialog_dry_run_missing_button_and_stuck(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+
+        backend_dry = _FakeBackend(5, 5, mines, init_rev, rule_combo_dialogs=2)
+        ctrl_dry = SolverController(backend=backend_dry, reader=_FakeReader(backend_dry))
+        res_dry = ctrl_dry.run(mode="batch", dry_run=True, click_delay=0.0)
+        self.assertEqual(res_dry.outcome, "DRY_RUN")
+        self.assertIn("OK", res_dry.message)
+        self.assertEqual(backend_dry.ok_clicks, 0)
+        self.assertEqual(len(backend_dry.clicks), 0)
+
+        backend_no_btn = _FakeBackend(
+            5, 5, mines, init_rev, rule_combo_dialogs=1, include_ok_button=False
+        )
+        ctrl_no_btn = SolverController(backend=backend_no_btn, reader=_FakeReader(backend_no_btn))
+        res_no_btn = ctrl_no_btn.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+        self.assertEqual(res_no_btn.outcome, "ERROR")
+        self.assertIn("OK", res_no_btn.message)
+
+        backend_stuck = _FakeBackend(
+            5, 5, mines, init_rev, rule_combo_dialogs=1, rule_combo_stuck=True
+        )
+        ctrl_stuck = SolverController(backend=backend_stuck, reader=_FakeReader(backend_stuck))
+        with mock.patch.object(ctrl_stuck, "_sleep_abortable", return_value=False) as sleep_mock:
+            res_stuck = ctrl_stuck.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+        self.assertEqual(res_stuck.outcome, "ERROR")
+        self.assertIn("OK", res_stuck.message)
+        self.assertEqual(backend_stuck.ok_clicks, 2)
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(1.0), mock.call(1.0)])
+
+    def test_rule_combo_dialog_real_screenshot_clicks_ok_repeatedly(self) -> None:
+        combo1_im = Image.open(UX / "rules-combo-dialog.png").convert("RGB")
+        # Construct a distinct 2nd rule combo dialog image (different interior pixels)
+        combo2_im = combo1_im.copy()
+        combo2_im.putpixel((200, 200), (255, 255, 255))
+        pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
+
+        class _RealComboBackend:
+            def __init__(self) -> None:
+                self.frames = [combo1_im, combo2_im, pc_im]
+                self.idx = 0
+                self.clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                return self.frames[self.idx]
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                # Real OK button on ux/rules-combo-dialog.png is Rect(848, 466, 100, 39)
+                if self.idx < 2 and button == "left" and 848 <= x <= 848 + 100 and 466 <= y <= 466 + 39:
+                    self.idx += 1
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _RealComboBackend()
+        ctrl = SolverController(backend=backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False) as sleep_mock:
+            result = ctrl.run(mode="single", click_delay=0.0)
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(backend.idx, 2)
+        self.assertEqual(len(backend.clicks), 2)
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(1.0), mock.call(1.0)])
 
     def test_solve_count_starting_on_solved_clicks_top_next_button(self) -> None:
         mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}

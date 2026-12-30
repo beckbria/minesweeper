@@ -1,4 +1,4 @@
-"""Modal dialog (intro rules, end-of-level) and solved-state detection."""
+"""Modal dialog (intro rules, rule combo, end-of-level) and solved-state detection."""
 
 from __future__ import annotations
 
@@ -74,32 +74,40 @@ def _is_modal_bg(rgb: tuple[int, int, int]) -> bool:
     return 32 <= r <= 62 and 32 <= g <= 62 and 32 <= b <= 62 and abs(r - g) < 8 and abs(g - b) < 8
 
 
-def _find_modal_rect(im: Image.Image) -> Rect | None:
+def _is_black_modal_bg(rgb: tuple[int, int, int]) -> bool:
+    r, g, b = rgb
+    return r <= 18 and g <= 18 and b <= 18
+
+
+def _find_modal_rect_and_bg(im: Image.Image) -> tuple[Rect, bool] | None:
+    """Locate a medium-gray bordered modal dialog and return `(modal_rect, is_black_bg)`."""
     rgb = im.convert("RGB")
     w, h = rgb.size
-    # Sample multiple non-text points inside the standard modal footprint
-    samples = [
-        rgb.getpixel((int(w * 0.15), int(h * 0.18))),
-        rgb.getpixel((int(w * 0.80), int(h * 0.25))),
-        rgb.getpixel((int(w * 0.15), int(h * 0.65))),
-        rgb.getpixel((int(w * 0.80), int(h * 0.65))),
-    ]
-    if sum(1 for s in samples if _is_modal_bg(s)) < 3:
+    if w <= 0 or h <= 0:
         return None
 
     gray = rgb.convert("L")
     data = gray.tobytes()
-    # Find top & bottom medium-gray modal border lines spanning > 70% width
+    step = 8 if w >= 256 else 1
+    sample_thresh = ((w + step - 1) // step) * 0.60
+    full_thresh = w * 0.70
+
+    # Find top & bottom medium-gray modal border lines spanning > 70% width.
+    # Standard modals sit around y=0.14..0.85; rule-combo modals sit wider around y=0.09..0.90.
     top_y = -1
-    for y in range(int(h * 0.10), int(h * 0.24)):
+    for y in range(int(h * 0.06), int(h * 0.24)):
         row = data[y * w : (y + 1) * w]
-        if sum(1 for v in row if 110 <= v <= 175) > w * 0.70:
+        if step > 1 and sum(1 for v in row[::step] if 100 <= v <= 175) <= sample_thresh:
+            continue
+        if sum(1 for v in row if 100 <= v <= 175) > full_thresh:
             top_y = y
             break
     bot_y = -1
-    for y in range(int(h * 0.90), int(h * 0.76), -1):
+    for y in range(int(h * 0.94), int(h * 0.76), -1):
         row = data[y * w : (y + 1) * w]
-        if sum(1 for v in row if 110 <= v <= 175) > w * 0.70:
+        if step > 1 and sum(1 for v in row[::step] if 100 <= v <= 175) <= sample_thresh:
+            continue
+        if sum(1 for v in row if 100 <= v <= 175) > full_thresh:
             bot_y = y
             break
     if top_y < 0 or bot_y <= top_y:
@@ -108,20 +116,40 @@ def _find_modal_rect(im: Image.Image) -> Rect | None:
     # Find left & right borders
     left_x = -1
     span = bot_y - top_y + 1
-    for x in range(int(w * 0.03), int(w * 0.16)):
-        cnt = sum(1 for y in range(top_y, bot_y + 1) if 110 <= data[y * w + x] <= 175)
+    for x in range(int(w * 0.02), int(w * 0.16)):
+        cnt = sum(1 for y in range(top_y, bot_y + 1) if 100 <= data[y * w + x] <= 175)
         if cnt > span * 0.70:
             left_x = x
             break
     right_x = -1
-    for x in range(int(w * 0.97), int(w * 0.84), -1):
-        cnt = sum(1 for y in range(top_y, bot_y + 1) if 110 <= data[y * w + x] <= 175)
+    for x in range(int(w * 0.98), int(w * 0.84), -1):
+        cnt = sum(1 for y in range(top_y, bot_y + 1) if 100 <= data[y * w + x] <= 175)
         if cnt > span * 0.70:
             right_x = x
             break
     if left_x < 0 or right_x <= left_x:
         return None
-    return Rect(left_x, top_y, right_x - left_x, bot_y - top_y)
+
+    modal = Rect(left_x, top_y, right_x - left_x, bot_y - top_y)
+    # Sample interior margin points (away from top-right 'x', center illustrations, and bottom buttons)
+    samples = [
+        rgb.getpixel((int(modal.x + modal.w * 0.03), int(modal.y + modal.h * 0.08))),
+        rgb.getpixel((int(modal.x + modal.w * 0.03), int(modal.y + modal.h * 0.50))),
+        rgb.getpixel((int(modal.x + modal.w * 0.03), int(modal.y + modal.h * 0.90))),
+        rgb.getpixel((int(modal.x + modal.w * 0.97), int(modal.y + modal.h * 0.50))),
+        rgb.getpixel((int(modal.x + modal.w * 0.97), int(modal.y + modal.h * 0.78))),
+    ]
+    gray_bg = sum(1 for s in samples if _is_modal_bg(s))
+    black_bg = sum(1 for s in samples if _is_black_modal_bg(s))
+    if gray_bg < 4 and black_bg < 4:
+        return None
+    is_black_modal = black_bg >= 4 and gray_bg < 4
+    return modal, is_black_modal
+
+
+def _find_modal_rect(im: Image.Image) -> Rect | None:
+    res = _find_modal_rect_and_bg(im)
+    return res[0] if res is not None else None
 
 
 def _find_modal_buttons(gray: Image.Image, modal: Rect) -> list[Rect]:
@@ -158,7 +186,7 @@ def _find_modal_buttons(gray: Image.Image, modal: Rect) -> list[Rect]:
                 raw_runs.append((start, i))
             start = -1
 
-    min_btn_w = max(25, int(modal.w * 0.09))
+    min_btn_w = max(25, int(modal.w * 0.08))
     vy_lo = int(modal.y + modal.h * 0.83)
     vy_hi = min(h, int(modal.y + modal.h * 0.97))
     buttons: list[Rect] = []
@@ -197,18 +225,19 @@ def has_modal_dialog(im: Image.Image) -> bool:
 
 
 def detect_dialog(im: Image.Image) -> tuple[DialogInfo, bool]:
-    """Detect modal dialog (Rules start / Failure / Perfect clear) and yellow Next button state."""
+    """Detect modal dialog (Rules start / Rule combo / Failure / Perfect clear) and yellow Next state."""
     yellow_next = is_next_button_yellow(im)
-    modal = _find_modal_rect(im)
-    if modal is None:
+    modal_res = _find_modal_rect_and_bg(im)
+    if modal_res is None:
         return DialogInfo(kind=DialogKind.NONE), yellow_next
+    modal, is_black_modal = modal_res
 
     gray = im.convert("L")
     # Extract white header text lines inside the upper/middle portion of the modal
     hx0 = int(modal.x + modal.w * 0.03)
     hy0 = int(modal.y + modal.h * 0.05)
     hx1 = int(modal.x + modal.w * 0.88)
-    hy1 = int(modal.y + modal.h * 0.72)
+    hy1 = int(modal.y + modal.h * 0.82)
     header_crop = gray.crop((hx0, hy0, hx1, hy1))
     lines = find_text_lines(header_crop, thresh=185)
 
@@ -235,20 +264,27 @@ def detect_dialog(im: Image.Image) -> tuple[DialogInfo, bool]:
     ]
 
     kind = DialogKind.NONE
+    ok_idx = next((i for i, txt in enumerate(button_texts) if txt in ("ok", "0k")), None)
     start_idx = next((i for i, txt in enumerate(button_texts) if txt == "start"), None)
     single_bottom_right_button = (
         len(raw_buttons) == 1 and (raw_buttons[0].x - modal.x) / max(1, modal.w) >= 0.70
     )
 
-    if start_idx is not None:
+    if ok_idx is not None:
+        kind = DialogKind.RULE_COMBO
+    elif start_idx is not None:
         kind = DialogKind.RULES_START
     elif (
         single_bottom_right_button
         and not yellow_next
         and not any(k in header_lower for k in ("perfect", "clear", "clicked"))
     ):
-        kind = DialogKind.RULES_START
-        start_idx = 0
+        if is_black_modal:
+            kind = DialogKind.RULE_COMBO
+            ok_idx = 0
+        else:
+            kind = DialogKind.RULES_START
+            start_idx = 0
     elif any(k in joined_lower for k in ("perfect", "clear")):
         kind = DialogKind.PERFECT_CLEAR
     elif any(k in joined_lower for k in ("clicked", "mine", "undo", "mistake")):
@@ -263,7 +299,13 @@ def detect_dialog(im: Image.Image) -> tuple[DialogInfo, bool]:
         kind = DialogKind.FAILURE
 
     buttons: dict[str, Rect] = {}
-    if kind == DialogKind.RULES_START:
+    if kind == DialogKind.RULE_COMBO:
+        for idx, rect in enumerate(raw_buttons):
+            if idx == ok_idx:
+                buttons["OK"] = rect
+            else:
+                buttons[f"button_{idx}"] = rect
+    elif kind == DialogKind.RULES_START:
         for idx, rect in enumerate(raw_buttons):
             if idx == start_idx:
                 buttons["Start"] = rect

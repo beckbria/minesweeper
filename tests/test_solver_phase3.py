@@ -598,6 +598,116 @@ class TestPhase3PlaythroughsAndGuards(unittest.TestCase):
             },
         )
 
+    def test_2f_2a_8x8_26_771_regression(self) -> None:
+        """Regression for [2F][2A][@c]8x8-26-771: (0,2) and (0,6) are forced SAFE."""
+        rows, cols = 8, 8
+        cells: list[list[Cell]] = []
+        for r in range(rows):
+            row: list[Cell] = []
+            for c in range(cols):
+                colored = (r + c) % 2 == 1
+                if (r, c) == (1, 0):
+                    row.append(Cell(r, c, CellState.CLUE, clue_value=2, colored=colored))
+                elif (r, c) == (1, 4):
+                    row.append(Cell(r, c, CellState.CLUE, clue_value=7, colored=colored))
+                elif (r, c) == (3, 0):
+                    row.append(Cell(r, c, CellState.HIDDEN_CLUE, colored=colored))
+                else:
+                    row.append(Cell(r, c, CellState.UNREVEALED, colored=colored))
+            cells.append(row)
+
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2F, RuleId.R2A],
+                total_mines=26,
+                remaining_mines=26,
+                remaining_cells=61,
+                has_coloring=True,
+            ),
+            board=Board(rows, cols, cells),
+        )
+        solver = SolverEngine(default_node_limit=50_000)
+        moves = {(m.action, m.row, m.col) for m in solver.find_forced_moves(gs, find_all=True)}
+        self.assertEqual(moves, {(Action.REVEAL, 0, 2), (Action.REVEAL, 0, 6)})
+
+    def test_2f_2a_reachability_soundness_fuzz(self) -> None:
+        """Fuzz [2F]-aware Area reachability across checkerboard and arbitrary colorings."""
+        from mv_solver.solver.rules.area_2a import (
+            _build_mine_components,
+            _reachability_upper_bound,
+        )
+        from mv_solver.solver.rules.flowers_2f import Flowers2FConstraint
+
+        rng = random.Random(202602)
+        checked = 0
+        for trial in range(120):
+            rows, cols = rng.choice([(4, 4), (5, 5), (6, 6)])
+            n = rows * cols
+            if trial < 60:
+                parity = rng.choice([0, 1])
+                colored = [i for i in range(n) if ((i // cols + i % cols) % 2 == parity)]
+            else:
+                colored = [i for i in range(n) if rng.random() < 0.5]
+            cmask = 0
+            for i in colored:
+                cmask |= 1 << i
+
+            # Build a valid [2F] mine layout (including colored-colored dominoes on random coloring)
+            st_full = SolverState(rows, cols)
+            mines: set[int] = set()
+            for i in range(n):
+                if not ((cmask >> i) & 1) and rng.random() < 0.35:
+                    mines.add(i)
+            order = list(colored)
+            rng.shuffle(order)
+            for c_idx in order:
+                if c_idx in mines or rng.random() >= 0.55:
+                    continue
+                nbs = st_full.neigh4[c_idx]
+                mine_nbs = [nb for nb in nbs if nb in mines]
+                if len(mine_nbs) == 1:
+                    if all(
+                        not ((cmask >> nb) & 1)
+                        or sum(1 for x in st_full.neigh4[nb] if x in mines) == 0
+                        for nb in mine_nbs
+                    ):
+                        mines.add(c_idx)
+                elif len(mine_nbs) == 0:
+                    # Try placing a colored-colored domino if an adjacent colored cell has 0 mine neighbors
+                    domino_cands = [
+                        nb
+                        for nb in nbs
+                        if ((cmask >> nb) & 1)
+                        and nb not in mines
+                        and all(x not in mines for x in st_full.neigh4[nb])
+                    ]
+                    if domino_cands:
+                        mines.add(c_idx)
+                        mines.add(rng.choice(domino_cands))
+            for i in range(n):
+                st_full.assign(i, MINE if i in mines else SAFE)
+            if not Flowers2FConstraint(colored).check_complete(st_full):
+                continue
+
+            comp_id, _comp_sizes, comp_cells = _build_mine_components(st_full)
+            st_part = SolverState(rows, cols, total_mines=len(mines))
+            for i in range(n):
+                if rng.random() < 0.4:
+                    st_part.assign(i, MINE if i in mines else SAFE)
+            for idx in range(n):
+                if idx not in mines and st_part.vals[idx] == SAFE:
+                    actual_cids = {
+                        comp_id[nb] for nb in st_full.neigh4[idx] if comp_id[nb] != -1
+                    }
+                    actual_cells = {c_idx for cid in actual_cids for c_idx in comp_cells[cid]}
+                    reach, max_p = _reachability_upper_bound(st_part, idx, cmask)
+                    self.assertTrue(actual_cells.issubset(set(reach)))
+                    self.assertLessEqual(len(actual_cells), max_p)
+                    checked += 1
+        self.assertGreater(checked, 200)
+
 
 if __name__ == "__main__":
     unittest.main()

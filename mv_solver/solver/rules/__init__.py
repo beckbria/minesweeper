@@ -173,6 +173,20 @@ def _colored_mask(game_state: GameState) -> list[bool]:
     ]
 
 
+def _colored_bitmask(game_state: GameState) -> int:
+    board = game_state.board
+    if board is None:
+        return 0
+    mask = 0
+    cols = board.cols
+    for r in range(board.rows):
+        base = r * cols
+        for c in range(cols):
+            if board.cell(r, c).colored:
+                mask |= 1 << (base + c)
+    return mask
+
+
 def _build_wall_clues(game_state: GameState, filter_rule: RuleId | None = None) -> list[tuple[int, tuple[int, ...]]]:
     board = game_state.board
     if board is None:
@@ -451,11 +465,18 @@ def _build_mv2_combined_clue_constraint(
     cols = board.cols if board is not None else 0
 
     if has_2a:
+        fmask = _colored_bitmask(game_state) if RuleId.R2F in game_state.hud.rules else 0
         if has_2e:
-            return EncryptedArea2E2AConstraint(game_state, use_modulo=has_2m)
+            return EncryptedArea2E2AConstraint(
+                game_state, use_modulo=has_2m, flowers_colored_mask=fmask
+            )
         if has_2l:
-            return LiarArea2L2AConstraint(game_state, use_modulo=has_2m)
-        return Area2AConstraint(build_clue_list(game_state), use_modulo=has_2m)
+            return LiarArea2L2AConstraint(
+                game_state, use_modulo=has_2m, flowers_colored_mask=fmask
+            )
+        return Area2AConstraint(
+            build_clue_list(game_state), use_modulo=has_2m, flowers_colored_mask=fmask
+        )
 
     if has_2x_prime:
         if has_2e or has_2e_prime or has_2l:
@@ -623,7 +644,10 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
         elif clue_rule == RuleId.X_PRIME:
             constraints.append(MiniCrossXPrimeConstraint(rows, cols, build_clue_list(game_state)))
         elif clue_rule == RuleId.R2A:
-            constraints.append(Area2AConstraint(build_clue_list(game_state)))
+            fmask = _colored_bitmask(game_state) if RuleId.R2F in active_rules else 0
+            constraints.append(
+                Area2AConstraint(build_clue_list(game_state), flowers_colored_mask=fmask)
+            )
         elif clue_rule == RuleId.R2D:
             constraints.append(
                 Deviation2DConstraint(rows, cols, build_clue_list(game_state))

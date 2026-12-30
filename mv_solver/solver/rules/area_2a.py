@@ -45,32 +45,115 @@ def _build_mine_components(
     return comp_id, comp_sizes, comp_cells
 
 
-def _reachability_upper_bound(state: SolverState, idx: int) -> tuple[list[int], int]:
+def _reachability_upper_bound(
+    state: SolverState,
+    idx: int,
+    flowers_colored_mask: int = 0,
+) -> tuple[list[int], int]:
     n = state.n
     vals = state.vals
     neigh4 = state.neigh4
     visited = [False] * n
     stack: list[int] = []
-    for nb in neigh4[idx]:
-        if vals[nb] != SAFE and not visited[nb]:
-            visited[nb] = True
-            stack.append(nb)
     reach: list[int] = []
     mines_in_reach = 0
-    while stack:
-        cur = stack.pop()
-        reach.append(cur)
-        if vals[cur] == MINE:
-            mines_in_reach += 1
-        for nb in neigh4[cur]:
-            if not visited[nb] and vals[nb] != SAFE:
+
+    if flowers_colored_mask == 0:
+        for nb in neigh4[idx]:
+            if vals[nb] != SAFE and not visited[nb]:
                 visited[nb] = True
                 stack.append(nb)
+        while stack:
+            cur = stack.pop()
+            reach.append(cur)
+            if vals[cur] == MINE:
+                mines_in_reach += 1
+            for nb in neigh4[cur]:
+                if not visited[nb] and vals[nb] != SAFE:
+                    visited[nb] = True
+                    stack.append(nb)
+    else:
+        # Under [2F] Flowers, every colored mine has degree exact 1 in the 4-connected
+        # mine graph: no colored cell can be an internal vertex of a mine path, and an
+        # edge src -> dst into a colored cell dst is impossible if dst already has a
+        # MINE neighbor other than src.
+        def add_cell(c_idx: int) -> None:
+            nonlocal mines_in_reach
+            visited[c_idx] = True
+            reach.append(c_idx)
+            if vals[c_idx] == MINE:
+                mines_in_reach += 1
+            if not ((flowers_colored_mask >> c_idx) & 1):
+                stack.append(c_idx)
+
+        def colored_edge_allowed(src: int, dst: int) -> bool:
+            for nb in neigh4[dst]:
+                if nb != src and vals[nb] == MINE:
+                    return False
+            return True
+
+        for nb in neigh4[idx]:
+            if vals[nb] == SAFE or visited[nb]:
+                continue
+            if (flowers_colored_mask >> nb) & 1:
+                mine_nbs = [x for x in neigh4[nb] if vals[x] == MINE]
+                if len(mine_nbs) > 1:
+                    continue
+                if not mine_nbs and not any(vals[x] != SAFE for x in neigh4[nb]):
+                    continue
+                add_cell(nb)
+                nexts = mine_nbs if mine_nbs else [x for x in neigh4[nb] if vals[x] != SAFE]
+                for x in nexts:
+                    if not visited[x]:
+                        if (flowers_colored_mask >> x) & 1:
+                            if colored_edge_allowed(nb, x):
+                                add_cell(x)
+                        else:
+                            add_cell(x)
+            else:
+                add_cell(nb)
+
+        while stack:
+            cur = stack.pop()
+            for nb in neigh4[cur]:
+                if visited[nb] or vals[nb] == SAFE:
+                    continue
+                if (flowers_colored_mask >> nb) & 1:
+                    if colored_edge_allowed(cur, nb):
+                        add_cell(nb)
+                else:
+                    add_cell(nb)
+
     max_possible = len(reach)
     if state.total_mines is not None:
         mines_outside = state.mine_count - mines_in_reach
         max_possible = min(max_possible, state.total_mines - mines_outside)
     return reach, max_possible
+
+
+def _clue_frontier_unknowns(
+    state: SolverState,
+    idx: int,
+    comp_id: list[int],
+    comp_cells: list[list[int]],
+) -> list[int]:
+    """Return UNKNOWN orthogonal neighbors of `idx` and of mine components touching `idx`."""
+    vals = state.vals
+    neigh4 = state.neigh4
+    unks: list[int] = []
+    seen: set[int] = set()
+    for nb in neigh4[idx]:
+        if vals[nb] == UNKNOWN and nb not in seen:
+            seen.add(nb)
+            unks.append(nb)
+    adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
+    for cid in adj_cids:
+        for cell in comp_cells[cid]:
+            for nb in neigh4[cell]:
+                if vals[nb] == UNKNOWN and nb not in seen:
+                    seen.add(nb)
+                    unks.append(nb)
+    return unks
 
 
 def _propagate_area_clue(
@@ -170,7 +253,13 @@ class Area2AConstraint(RuleConstraint):
     rule_id = RuleId.R2A
     is_clue_rule = True
 
-    def __init__(self, clues: list[tuple[int, int]], *, use_modulo: bool = False) -> None:
+    def __init__(
+        self,
+        clues: list[tuple[int, int]],
+        *,
+        use_modulo: bool = False,
+        flowers_colored_mask: int = 0,
+    ) -> None:
         if use_modulo:
             for idx, k in clues:
                 if k not in (0, 1, 2):
@@ -179,11 +268,13 @@ class Area2AConstraint(RuleConstraint):
                     )
         self.clues = list(clues)
         self.use_modulo = use_modulo
+        self.flowers_colored_mask = flowers_colored_mask
 
     def propagate(self, state: SolverState) -> bool:
         neigh4 = state.neigh4
         comp_id, comp_sizes, comp_cells = _build_mine_components(state)
         use_modulo = self.use_modulo
+        fmask = self.flowers_colored_mask
 
         for idx, target in self.clues:
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
@@ -196,7 +287,7 @@ class Area2AConstraint(RuleConstraint):
                     return False
                 continue
 
-            reach, max_possible = _reachability_upper_bound(state, idx)
+            reach, max_possible = _reachability_upper_bound(state, idx, fmask)
             if use_modulo:
                 valid = [t for t in range(min_sum, max_possible + 1) if t % 3 == target]
             else:
@@ -226,12 +317,11 @@ class Area2AConstraint(RuleConstraint):
         return True
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
-        vals = state.vals
-        neigh4 = state.neigh4
+        comp_id, _comp_sizes, comp_cells = _build_mine_components(state)
         best_len = 1000
         best_unks: list[int] = []
         for idx, _target in self.clues:
-            unks = [nb for nb in neigh4[idx] if vals[nb] == UNKNOWN]
+            unks = _clue_frontier_unknowns(state, idx, comp_id, comp_cells)
             if unks and len(unks) < best_len:
                 best_len = len(unks)
                 best_unks = unks
@@ -244,11 +334,18 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
     rule_id = RuleId.R2E
     is_clue_rule = True
 
-    def __init__(self, game_state: GameState, *, use_modulo: bool = False) -> None:
+    def __init__(
+        self,
+        game_state: GameState,
+        *,
+        use_modulo: bool = False,
+        flowers_colored_mask: int = 0,
+    ) -> None:
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Encrypted+Area [2E][2A] constraint")
         self.use_modulo = use_modulo
+        self.flowers_colored_mask = flowers_colored_mask
         sec = game_state.secondary_board
         if sec is not None:
             if sec.rows != sec.cols:
@@ -305,11 +402,12 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         sec = state.sec_vals
         comp_id, comp_sizes, comp_cells = _build_mine_components(state)
         use_modulo = self.use_modulo
+        fmask = self.flowers_colored_mask
 
         for idx, target in self.numeric_clues:
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
-            reach, max_possible = _reachability_upper_bound(state, idx)
+            reach, max_possible = _reachability_upper_bound(state, idx, fmask)
             if use_modulo:
                 valid = [t for t in range(min_sum, max_possible + 1) if t % 3 == target]
             else:
@@ -325,7 +423,7 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         for idx, l_col in self.clues:
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
-            reach, max_possible = _reachability_upper_bound(state, idx)
+            reach, max_possible = _reachability_upper_bound(state, idx, fmask)
 
             allowed_d: set[int] = set()
             for d in range(k):
@@ -394,19 +492,18 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         return choose_bijection_branch(state, self.k, priority_cols=self.present_letters)
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
-        vals = state.vals
         sec = state.sec_vals
-        neigh4 = state.neigh4
         k = self.k
+        comp_id, _comp_sizes, comp_cells = _build_mine_components(state)
         best_score = 1000
         best_unks: list[int] = []
         for idx, _target in self.numeric_clues:
-            unks = [nb for nb in neigh4[idx] if vals[nb] == UNKNOWN]
+            unks = _clue_frontier_unknowns(state, idx, comp_id, comp_cells)
             if unks and 10 + len(unks) < best_score:
                 best_score = 10 + len(unks)
                 best_unks = unks
         for idx, l_col in self.clues:
-            unks = [nb for nb in neigh4[idx] if vals[nb] == UNKNOWN]
+            unks = _clue_frontier_unknowns(state, idx, comp_id, comp_cells)
             if not unks:
                 continue
             allowed = sum(1 for d in range(k) if sec[d * k + l_col] != SAFE)
@@ -423,7 +520,13 @@ class LiarArea2L2AConstraint(RuleConstraint):
     rule_id = RuleId.R2L
     is_clue_rule = True
 
-    def __init__(self, game_state: GameState, *, use_modulo: bool = False) -> None:
+    def __init__(
+        self,
+        game_state: GameState,
+        *,
+        use_modulo: bool = False,
+        flowers_colored_mask: int = 0,
+    ) -> None:
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Liar+Area [2L][2A] constraint")
@@ -433,6 +536,7 @@ class LiarArea2L2AConstraint(RuleConstraint):
             )
         self.k = board.rows
         self.use_modulo = use_modulo
+        self.flowers_colored_mask = flowers_colored_mask
         self.clues: list[tuple[int, int]] = []
         clue_rows: set[int] = set()
         clue_cols: set[int] = set()
@@ -478,11 +582,12 @@ class LiarArea2L2AConstraint(RuleConstraint):
         neigh4 = state.neigh4
         comp_id, comp_sizes, comp_cells = _build_mine_components(state)
         use_modulo = self.use_modulo
+        fmask = self.flowers_colored_mask
 
         for idx, target in self.clues:
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
-            reach, max_possible = _reachability_upper_bound(state, idx)
+            reach, max_possible = _reachability_upper_bound(state, idx, fmask)
 
             if use_modulo:
                 truth_valid = [t for t in range(min_sum, max_possible + 1) if t % 3 == target]
@@ -558,13 +663,12 @@ class LiarArea2L2AConstraint(RuleConstraint):
         )
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
-        vals = state.vals
         sec = state.sec_vals
-        neigh4 = state.neigh4
+        comp_id, _comp_sizes, comp_cells = _build_mine_components(state)
         best_score = 1000
         best_unks: list[int] = []
         for idx, _target in self.clues:
-            unks = [nb for nb in neigh4[idx] if vals[nb] == UNKNOWN]
+            unks = _clue_frontier_unknowns(state, idx, comp_id, comp_cells)
             if not unks:
                 continue
             status_pen = 0 if sec[idx] != UNKNOWN else 5

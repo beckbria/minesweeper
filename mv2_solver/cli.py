@@ -10,9 +10,16 @@ from pathlib import Path
 from PIL import Image
 
 from mv2_solver.controller import SolverController, Win32Backend
-from mv2_solver.models import GameState, GameStatus
+from mv2_solver.models import (
+    DialogKind,
+    GameState,
+    GameStatus,
+    MenuEntryStatus,
+    MenuScreenKind,
+)
 from mv2_solver.solver.base import SolverError
 from mv2_solver.solver.engine import SolverEngine
+from mv2_solver.vision.menu import detect_menu
 from mv2_solver.vision.reader import ScreenReader
 from mv2_solver.win32.window import Win32Error
 
@@ -54,6 +61,18 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
     im = Image.open(path)
     state = ScreenReader().read(im)
     print(_format_state(state))
+
+    if state.dialog.kind == DialogKind.NONE:
+        menu = detect_menu(im)
+        if menu.kind != MenuScreenKind.UNKNOWN:
+            eligible = sum(1 for e in menu.entries if e.status == MenuEntryStatus.ELIGIBLE)
+            completed = sum(1 for e in menu.entries if e.status == MenuEntryStatus.COMPLETED)
+            locked = sum(1 for e in menu.entries if e.status == MenuEntryStatus.LOCKED)
+            shape = f" {menu.grid_shape[0]}x{menu.grid_shape[1]}" if menu.grid_shape else ""
+            print(
+                f"Menu:     {menu.kind.value}{shape} "
+                f"(eligible={eligible}, completed={completed}, locked={locked})"
+            )
 
     if state.status == GameStatus.PLAYING and state.board is not None:
         solver = SolverEngine()
@@ -115,6 +134,21 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
     ctrl = SolverController(backend=backend)
+    if args.autocomplete:
+        result = ctrl.run_autocomplete(
+            mode=args.mode,
+            dry_run=args.dry_run,
+            click_delay=args.click_delay,
+            max_steps=args.max_steps,
+            debug_dir=Path(args.debug_dir) if args.debug_dir else None,
+        )
+        print(
+            f"\nResult: {result.outcome} "
+            f"({result.sections_attempted} attempted, {result.sections_completed} completed, "
+            f"{result.sections_failed} failed, {result.puzzles_cleared} cleared) — {result.message}"
+        )
+        return 0 if result.outcome in ("PERFECT_CLEAR", "SOLVED", "DRY_RUN", "AUTOCOMPLETE_DONE") else 1
+
     result = ctrl.run(
         mode=args.mode,
         dry_run=args.dry_run,
@@ -131,7 +165,7 @@ def _cmd_solve(args: argparse.Namespace) -> int:
     if result.outcome == "DRY_RUN":
         for mv in result.moves_executed:
             print(f"  - {mv.action.value:6s} ({mv.row}, {mv.col}) [{mv.reason}]")
-    return 0 if result.outcome in ("PERFECT_CLEAR", "SOLVED", "DRY_RUN") else 1
+    return 0 if result.outcome in ("PERFECT_CLEAR", "SOLVED", "DRY_RUN", "AUTOCOMPLETE_DONE") else 1
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -187,6 +221,11 @@ def build_parser() -> argparse.ArgumentParser:
         type=_bounded_int_1_20,
         default=None,
         help="Keep solving until the lower-right perfect-solve counter reaches N (1..20)",
+    )
+    solve_target.add_argument(
+        "--autocomplete",
+        action="store_true",
+        help="Autocomplete all eligible sections in the Level List or Grid menu",
     )
     p_solve.add_argument("--window-class", default="Engine")
     solve_sel = p_solve.add_mutually_exclusive_group()

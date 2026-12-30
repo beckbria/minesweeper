@@ -274,9 +274,24 @@ def detect_dialog(im: Image.Image) -> tuple[DialogInfo, bool]:
             for label, rect in zip(labels, raw_buttons):
                 buttons[label] = rect
         else:
-            # Store indexed fallback if exact count differed
-            for idx, rect in enumerate(raw_buttons):
-                buttons[f"button_{idx}"] = rect
+            # Match OCR'd button labels before falling back to indexed keys
+            canonical_rules = (
+                ("back", "Back"),
+                ("restart", "Restart"),
+                ("next", "Next Level"),
+                ("undo", "Undo"),
+                ("hint", "Hint"),
+                ("why", "Why?"),
+            )
+            for idx, (rect, txt) in enumerate(zip(raw_buttons, button_texts)):
+                matched_label = next(
+                    (label for key, label in canonical_rules if key in txt and label not in buttons),
+                    None,
+                )
+                if matched_label is not None:
+                    buttons[matched_label] = rect
+                else:
+                    buttons[f"button_{idx}"] = rect
 
     return (
         DialogInfo(

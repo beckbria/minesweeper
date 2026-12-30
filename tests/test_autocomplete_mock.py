@@ -1,0 +1,528 @@
+"""Mocked and real-screenshot integration tests for SolverController.run_autocomplete."""
+
+from __future__ import annotations
+
+import io
+import unittest
+from contextlib import redirect_stderr
+from dataclasses import dataclass
+from pathlib import Path
+from unittest import mock
+
+from PIL import Image
+
+from mv2_solver.cli import build_parser
+from mv2_solver.controller import SolverController
+from mv2_solver.models import (
+    Board,
+    Cell,
+    CellState,
+    DialogInfo,
+    DialogKind,
+    GameState,
+    GameStatus,
+    GridGeometry,
+    HudInfo,
+    MenuEntry,
+    MenuEntryStatus,
+    MenuScreenKind,
+    MenuState,
+    Rect,
+    RuleId,
+)
+from mv2_solver.vision.menu import detect_exit_button, detect_menu
+from mv2_solver.vision.reader import ScreenReader
+
+UX = Path(__file__).resolve().parent.parent / "ux"
+RULES2 = Path(__file__).resolve().parent.parent / "rules2"
+
+_SIMPLE_MINES = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+_SIMPLE_INIT_REV = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+
+
+def _hit(rect: Rect, x: int, y: int) -> bool:
+    return rect.x <= x <= rect.x + rect.w and rect.y <= y <= rect.y + rect.h
+
+
+@dataclass
+class _SectionSpec:
+    entry: MenuEntry
+    behavior: str  # "pass", "pass_no_yellow", "fail", "stuck", "unopenable"
+    initial_clears: int = 9
+    unlocks: list[str] | None = None
+
+
+class _FakeAutocompleteBackend:
+    START_RECT = Rect(620, 620, 120, 40)
+    NEXT_RECT = Rect(350, 620, 120, 40)
+    BACK_RECT = Rect(620, 620, 120, 40)
+    RESTART_RECT = Rect(480, 620, 120, 40)
+    EXIT_X_RECT = Rect(740, 20, 40, 40)
+    MODAL_RECT = Rect(100, 100, 600, 500)
+
+    def __init__(
+        self,
+        menu_kind: MenuScreenKind,
+        sections: dict[str, _SectionSpec],
+        initially_locked: set[str] | None = None,
+        abort_on_click: int | None = None,
+    ) -> None:
+        self.menu_kind = menu_kind
+        self.sections = sections
+        self.locked = set(initially_locked or ())
+        self.completed: set[str] = set()
+        self.abort_on_click = abort_on_click
+        self.screen = "menu"  # menu | rules | board | perfect | failure
+        self.active_id: str | None = None
+        self.revealed: set[tuple[int, int]] = set()
+        self.flagged: set[tuple[int, int]] = set()
+        self.perfect_clears = 0
+        self.clicks: list[tuple[int, int, str]] = []
+        self.selected_ids: list[str] = []
+        self.restart_clicks = 0
+        self.back_clicks = 0
+        self.exit_x_clicks = 0
+        self.start_clicks = 0
+        self.frame_seq = 0
+        self.geom = GridGeometry(5, 5, [100 + c * 100 for c in range(6)], [100 + r * 100 for r in range(6)])
+
+    def capture(self) -> Image.Image:
+        self.frame_seq += 1
+        key = hash((
+            self.screen,
+            self.active_id,
+            frozenset(self.revealed),
+            frozenset(self.flagged),
+            self.perfect_clears,
+            frozenset(self.completed),
+            frozenset(self.locked),
+        )) & 0xFFFFFF
+        return Image.new("RGB", (800, 700), (key & 0xFF, (key >> 8) & 0xFF, (key >> 16) & 0xFF))
+
+    def menu_state(self) -> MenuState:
+        if self.screen != "menu":
+            return MenuState(kind=MenuScreenKind.UNKNOWN, image_size=(800, 700))
+        entries: list[MenuEntry] = []
+        for sid, spec in self.sections.items():
+            base = spec.entry
+            if sid in self.completed:
+                status = MenuEntryStatus.COMPLETED
+            elif sid in self.locked:
+                status = MenuEntryStatus.LOCKED
+            else:
+                status = base.status
+            entries.append(
+                MenuEntry(
+                    rect=base.rect,
+                    status=status,
+                    norm_center=base.norm_center,
+                    norm_size=base.norm_size,
+                    grid_pos=base.grid_pos,
+                    bright_border=base.bright_border,
+                )
+            )
+        return MenuState(
+            kind=self.menu_kind,
+            entries=entries,
+            grid_shape=(5, 5) if self.menu_kind == MenuScreenKind.GRID else None,
+            image_size=(800, 700),
+        )
+
+    def game_state(self) -> GameState:
+        if self.screen == "rules":
+            return GameState(
+                status=GameStatus.RULES_START,
+                dialog=DialogInfo(
+                    kind=DialogKind.RULES_START,
+                    header_text="Rules",
+                    modal_rect=self.MODAL_RECT,
+                    buttons={"Start": self.START_RECT},
+                ),
+                hud=HudInfo(),
+            )
+        if self.screen == "failure":
+            return GameState(
+                status=GameStatus.FAILURE,
+                dialog=DialogInfo(
+                    kind=DialogKind.FAILURE,
+                    header_text="You clicked a mine!",
+                    modal_rect=self.MODAL_RECT,
+                    buttons={"Restart": self.RESTART_RECT},
+                ),
+                hud=HudInfo(rules=[RuleId.R2G], total_mines=len(_SIMPLE_MINES), perfect_clears=self.perfect_clears, perfect_clears_target=10),
+            )
+        if self.screen == "perfect":
+            return GameState(
+                status=GameStatus.PERFECT_CLEAR,
+                dialog=DialogInfo(
+                    kind=DialogKind.PERFECT_CLEAR,
+                    header_text="Perfect clear!",
+                    modal_rect=self.MODAL_RECT,
+                    buttons={
+                        "Next Level": self.NEXT_RECT,
+                        "Restart": self.RESTART_RECT,
+                        "Back": self.BACK_RECT,
+                    },
+                ),
+                hud=HudInfo(
+                    rules=[RuleId.R2G],
+                    total_mines=len(_SIMPLE_MINES),
+                    remaining_mines=0,
+                    remaining_cells=0,
+                    perfect_clears=self.perfect_clears,
+                    perfect_clears_target=10,
+                ),
+            )
+        if self.screen == "board":
+            assert self.active_id is not None
+            spec = self.sections[self.active_id]
+            if spec.behavior == "stuck":
+                # Completely blank unrevealed board -> no forced moves
+                cells = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]
+                return GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(
+                        rules=[RuleId.V],
+                        total_mines=8,
+                        remaining_mines=8,
+                        remaining_cells=25,
+                        perfect_clears=self.perfect_clears,
+                        perfect_clears_target=10,
+                    ),
+                    board=Board(5, 5, cells, geometry=self.geom),
+                )
+            cells = []
+            for r in range(5):
+                row = []
+                for c in range(5):
+                    if (r, c) in self.flagged:
+                        row.append(Cell(r, c, CellState.FLAG))
+                    elif (r, c) in self.revealed:
+                        cnt = sum(
+                            1
+                            for dr in (-1, 0, 1)
+                            for dc in (-1, 0, 1)
+                            if (dr or dc) and (r + dr, c + dc) in _SIMPLE_MINES
+                        )
+                        row.append(Cell(r, c, CellState.CLUE, clue_value=cnt))
+                    else:
+                        row.append(Cell(r, c, CellState.UNREVEALED))
+                cells.append(row)
+            return GameState(
+                status=GameStatus.PLAYING,
+                dialog=DialogInfo(),
+                hud=HudInfo(
+                    rules=[RuleId.R2G],
+                    total_mines=len(_SIMPLE_MINES),
+                    remaining_mines=len(_SIMPLE_MINES) - len(self.flagged),
+                    remaining_cells=25 - len(self.revealed) - len(self.flagged),
+                    perfect_clears=self.perfect_clears,
+                    perfect_clears_target=10,
+                ),
+                board=Board(5, 5, cells, geometry=self.geom),
+            )
+        return GameState(status=GameStatus.PLAYING, dialog=DialogInfo(), hud=HudInfo())
+
+    def click(self, x: int, y: int, button: str) -> None:
+        self.clicks.append((x, y, button))
+        if self.screen == "menu":
+            for sid, spec in self.sections.items():
+                if sid in self.locked or sid in self.completed or spec.entry.status != MenuEntryStatus.ELIGIBLE:
+                    continue
+                if button == "left" and _hit(spec.entry.rect, x, y):
+                    self.selected_ids.append(sid)
+                    if spec.behavior == "unopenable":
+                        return
+                    self.active_id = sid
+                    self.perfect_clears = spec.initial_clears
+                    self.revealed = set(_SIMPLE_INIT_REV)
+                    self.flagged = set()
+                    self.screen = "rules"
+                    return
+            return
+        if self.screen == "rules":
+            if button == "left" and _hit(self.START_RECT, x, y):
+                self.start_clicks += 1
+                assert self.active_id is not None
+                if self.sections[self.active_id].behavior == "fail":
+                    self.screen = "failure"
+                else:
+                    self.screen = "board"
+            return
+        if self.screen == "failure":
+            if button == "left" and _hit(self.RESTART_RECT, x, y):
+                self.restart_clicks += 1
+                self.screen = "board"
+            return
+        if self.screen == "perfect":
+            if button == "left" and _hit(self.BACK_RECT, x, y):
+                self.back_clicks += 1
+                self.screen = "menu"
+                self.active_id = None
+            elif button == "left" and _hit(self.NEXT_RECT, x, y):
+                self.revealed = set(_SIMPLE_INIT_REV)
+                self.flagged = set()
+                self.screen = "board"
+            return
+        if self.screen == "board":
+            if button == "left" and _hit(self.EXIT_X_RECT, x, y):
+                self.exit_x_clicks += 1
+                self.screen = "menu"
+                self.active_id = None
+                return
+            c = (x - 100) // 100
+            r = (y - 100) // 100
+            if 0 <= r < 5 and 0 <= c < 5:
+                if button == "left":
+                    if (r, c) in _SIMPLE_MINES:
+                        self.screen = "failure"
+                    else:
+                        self.revealed.add((r, c))
+                elif button == "right":
+                    self.flagged.add((r, c))
+                if len(self.revealed) + len(self.flagged) == 25:
+                    self.perfect_clears += 1
+                    self.screen = "perfect"
+                    assert self.active_id is not None
+                    spec = self.sections[self.active_id]
+                    if spec.behavior == "pass":
+                        self.completed.add(self.active_id)
+                        for u in spec.unlocks or []:
+                            self.locked.discard(u)
+
+    def should_abort(self) -> bool:
+        return self.abort_on_click is not None and len(self.clicks) >= self.abort_on_click
+
+
+class _FakeMenuController:
+    @staticmethod
+    def make(backend: _FakeAutocompleteBackend) -> SolverController:
+        class _R:
+            def read(self, _im: Image.Image) -> GameState:
+                return backend.game_state()
+
+        return SolverController(
+            backend=backend,
+            reader=_R(),  # type: ignore[arg-type]
+            menu_reader=lambda _im: backend.menu_state(),
+            exit_button_detector=lambda _im: backend.EXIT_X_RECT,
+        )
+
+
+def _ll_entry(idx: int, status: MenuEntryStatus = MenuEntryStatus.ELIGIBLE) -> MenuEntry:
+    x = 150 + idx * 80
+    return MenuEntry(
+        rect=Rect(x, 200, 50, 50),
+        status=status,
+        norm_center=((x + 25) / 800.0, 225 / 700.0),
+        norm_size=(50 / 800.0, 50 / 700.0),
+    )
+
+
+def _grid_entry(r: int, c: int, status: MenuEntryStatus = MenuEntryStatus.ELIGIBLE) -> MenuEntry:
+    x = 100 + c * 60
+    y = 100 + r * 60
+    return MenuEntry(
+        rect=Rect(x, y, 50, 50),
+        status=status,
+        norm_center=((x + 25) / 800.0, (y + 25) / 700.0),
+        norm_size=(50 / 800.0, 50 / 700.0),
+        grid_pos=(r, c),
+    )
+
+
+class TestAutocompleteMock(unittest.TestCase):
+    def test_cli_parser_autocomplete_mutual_exclusion(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["solve", "--autocomplete"])
+        self.assertTrue(args.autocomplete)
+        self.assertIsNone(args.solve_count)
+        self.assertIsNone(args.solve_to)
+
+        for argv in [
+            ["solve", "--autocomplete", "--solve-count", "3"],
+            ["solve", "--autocomplete", "--solve-to", "10"],
+        ]:
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(argv)
+
+    def test_unknown_screen_and_dry_run_make_zero_clicks(self) -> None:
+        backend = _FakeAutocompleteBackend(MenuScreenKind.UNKNOWN, {})
+        ctrl = _FakeMenuController.make(backend)
+        res_err = ctrl.run_autocomplete(menu_transition_delay=0.0)
+        self.assertEqual(res_err.outcome, "ERROR")
+        self.assertEqual(len(backend.clicks), 0)
+
+        for kind, entry in [
+            (MenuScreenKind.LEVEL_LIST, _ll_entry(0)),
+            (MenuScreenKind.GRID, _grid_entry(1, 1)),
+        ]:
+            with self.subTest(kind=kind):
+                b = _FakeAutocompleteBackend(kind, {"s0": _SectionSpec(entry, "pass")})
+                c = _FakeMenuController.make(b)
+                res_dry = c.run_autocomplete(dry_run=True, menu_transition_delay=0.0)
+                self.assertEqual(res_dry.outcome, "DRY_RUN")
+                self.assertEqual(len(b.clicks), 0)
+
+    def test_level_list_autocomplete_full_workflow(self) -> None:
+        sections = {
+            "yellow": _SectionSpec(_ll_entry(0, MenuEntryStatus.COMPLETED), "pass"),
+            "pass_unlocks": _SectionSpec(_ll_entry(1), "pass", initial_clears=9, unlocks=["newly_unlocked"]),
+            "fail_sec": _SectionSpec(_ll_entry(2), "fail", initial_clears=3),
+            "no_yellow": _SectionSpec(_ll_entry(3), "pass_no_yellow", initial_clears=9),
+            "stuck_sec": _SectionSpec(_ll_entry(4), "stuck", initial_clears=2),
+            "newly_unlocked": _SectionSpec(_ll_entry(5), "pass", initial_clears=9),
+        }
+        backend = _FakeAutocompleteBackend(
+            MenuScreenKind.LEVEL_LIST,
+            sections,
+            initially_locked={"newly_unlocked"},
+        )
+        ctrl = _FakeMenuController.make(backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl.run_autocomplete(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+            )
+
+        self.assertEqual(res.outcome, "AUTOCOMPLETE_DONE")
+        # Every eligible section (including newly_unlocked) attempted exactly once; yellow skipped
+        self.assertEqual(
+            backend.selected_ids,
+            ["pass_unlocks", "fail_sec", "no_yellow", "stuck_sec", "newly_unlocked"],
+        )
+        self.assertEqual(res.sections_attempted, 5)
+        self.assertEqual(res.sections_completed, 3)  # pass_unlocks, no_yellow, newly_unlocked
+        self.assertEqual(res.sections_failed, 2)  # fail_sec, stuck_sec
+        self.assertEqual(backend.back_clicks, 3)
+        self.assertEqual(backend.restart_clicks, 1)  # fail_sec clicked Restart before X
+        self.assertEqual(backend.exit_x_clicks, 2)  # fail_sec and stuck_sec clicked X
+        self.assertEqual(backend.start_clicks, 5)
+
+    def test_grid_autocomplete_skips_completed_and_locked_and_no_retry_on_fail(self) -> None:
+        sections = {
+            "done": _SectionSpec(_grid_entry(1, 1, MenuEntryStatus.COMPLETED), "pass"),
+            "locked": _SectionSpec(_grid_entry(1, 2), "pass"),
+            "ok1": _SectionSpec(_grid_entry(1, 3), "pass", initial_clears=0),
+            "fail1": _SectionSpec(_grid_entry(2, 1), "fail", initial_clears=0),
+            "ok2": _SectionSpec(_grid_entry(2, 2), "pass", initial_clears=0),
+        }
+        backend = _FakeAutocompleteBackend(
+            MenuScreenKind.GRID,
+            sections,
+            initially_locked={"locked"},
+        )
+        ctrl = _FakeMenuController.make(backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl.run_autocomplete(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+            )
+
+        self.assertEqual(res.outcome, "AUTOCOMPLETE_DONE")
+        self.assertEqual(backend.selected_ids, ["ok1", "fail1", "ok2"])
+        self.assertEqual(res.sections_attempted, 3)
+        self.assertEqual(res.sections_completed, 2)
+        self.assertEqual(res.sections_failed, 1)
+        self.assertEqual(backend.back_clicks, 2)
+        self.assertEqual(backend.restart_clicks, 1)
+        self.assertEqual(backend.exit_x_clicks, 1)
+
+    def test_esc_abort_stops_cleanly(self) -> None:
+        sections = {
+            "s1": _SectionSpec(_ll_entry(0), "pass"),
+            "s2": _SectionSpec(_ll_entry(1), "pass"),
+        }
+        backend = _FakeAutocompleteBackend(MenuScreenKind.LEVEL_LIST, sections, abort_on_click=1)
+        ctrl = _FakeMenuController.make(backend)
+        res = ctrl.run_autocomplete(
+            mode="batch",
+            click_delay=0.0,
+            menu_transition_delay=0.0,
+            rules_start_delay=0.0,
+            next_level_delay=0.0,
+        )
+        self.assertEqual(res.outcome, "ABORTED")
+
+    def test_real_screenshot_level_list_exit_flow(self) -> None:
+        ll_unsolved = Image.open(UX / "level-list-unsolved.png").convert("RGB")
+        ll_full = Image.open(UX / "level-list-full.png").convert("RGB")
+        rules_im = Image.open(UX / "rules-start-dialog.png").convert("RGB")
+        fail_im = Image.open(RULES2 / "failure.png").convert("RGB")
+        board_im = Image.open(RULES2 / "2g-board.png").convert("RGB")
+        pc_im = Image.open(RULES2 / "perfectclear.png").convert("RGB")
+
+        reader = ScreenReader()
+        first_elig = next(
+            e for e in detect_menu(ll_unsolved).entries if e.status == MenuEntryStatus.ELIGIBLE
+        )
+        start_btn = reader.read(rules_im).dialog.buttons["Start"]
+        restart_btn = reader.read(fail_im).dialog.buttons["Restart"]
+        exit_btn = detect_exit_button(board_im)
+        pc_back_btn = reader.read(pc_im).dialog.buttons["Back"]
+        assert exit_btn is not None
+
+        class _RealScreenshotBackend:
+            def __init__(self) -> None:
+                # menu -> rules -> failure -> board -> (X) -> menu_full
+                self.phase = "menu"
+                self.clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                return {
+                    "menu": ll_unsolved,
+                    "rules": rules_im,
+                    "failure": fail_im,
+                    "board": board_im,
+                    "menu_full": ll_full,
+                    "perfect": pc_im,
+                }[self.phase]
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                if self.phase == "menu" and _hit(first_elig.rect, x, y):
+                    self.phase = "rules"
+                elif self.phase == "rules" and _hit(start_btn, x, y):
+                    self.phase = "failure"
+                elif self.phase == "failure" and _hit(restart_btn, x, y):
+                    self.phase = "board"
+                elif self.phase == "board" and _hit(exit_btn, x, y):
+                    self.phase = "menu_full"
+                elif self.phase == "perfect" and _hit(pc_back_btn, x, y):
+                    self.phase = "menu_full"
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _RealScreenshotBackend()
+        ctrl = SolverController(backend=backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl.run_autocomplete(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+            )
+
+        self.assertEqual(res.outcome, "AUTOCOMPLETE_DONE")
+        self.assertEqual(backend.phase, "menu_full")
+        self.assertEqual(res.sections_attempted, 1)
+        self.assertEqual(res.sections_failed, 1)
+        # Clicked: menu item -> Start -> Restart -> top-right X
+        self.assertEqual(len(backend.clicks), 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

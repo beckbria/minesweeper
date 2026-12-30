@@ -53,6 +53,9 @@ python -m mv2_solver solve --mode batch --solve-count 3
 
 # Keep solving until the lower-right perfect-solve counter reaches 10
 python -m mv2_solver solve --mode batch --solve-to 10
+
+# Autocomplete every eligible section in a Level List or Grid menu
+python -m mv2_solver solve --mode batch --autocomplete
 ```
 
 Press **`ESC`** at any time during live solving to abort cleanly.

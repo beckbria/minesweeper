@@ -1,0 +1,241 @@
+"""Menu screen detection, entry classification, exit button, and dialog button fallback tests."""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+from PIL import Image, ImageDraw
+
+from mv2_solver.models import (
+    DialogKind,
+    GameStatus,
+    MenuEntry,
+    MenuEntryStatus,
+    MenuScreenKind,
+    Rect,
+)
+from mv2_solver.vision.dialog import detect_dialog
+from mv2_solver.vision.menu import detect_exit_button, detect_menu, entries_match
+from mv2_solver.vision.reader import ScreenReader
+
+UX = Path(__file__).resolve().parent.parent / "ux"
+RULES1 = Path(__file__).resolve().parent.parent / "rules1"
+RULES2 = Path(__file__).resolve().parent.parent / "rules2"
+
+
+class TestVisionMenu(unittest.TestCase):
+    def _counts(self, entries: list[MenuEntry]) -> dict[MenuEntryStatus, int]:
+        out: dict[MenuEntryStatus, int] = {
+            MenuEntryStatus.COMPLETED: 0,
+            MenuEntryStatus.LOCKED: 0,
+            MenuEntryStatus.ELIGIBLE: 0,
+        }
+        for e in entries:
+            out[e.status] += 1
+        return out
+
+    def test_level_list_screens_native_and_rescaled(self) -> None:
+        cases = [
+            ("level-list-unsolved.png", 61, 10, 10, 41),
+            ("level-list-full.png", 73, 73, 0, 0),
+            ("extra-levels.png", 36, 9, 0, 27),
+        ]
+        for fname, total, comp, locked, elig in cases:
+            base = Image.open(UX / fname).convert("RGB")
+            for sz in [None, (1920, 1080), (1280, 720)]:
+                im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+                with self.subTest(file=fname, size=sz or base.size):
+                    ms = detect_menu(im)
+                    self.assertEqual(ms.kind, MenuScreenKind.LEVEL_LIST)
+                    self.assertEqual(len(ms.entries), total)
+                    cnts = self._counts(ms.entries)
+                    self.assertEqual(cnts[MenuEntryStatus.COMPLETED], comp)
+                    self.assertEqual(cnts[MenuEntryStatus.LOCKED], locked)
+                    self.assertEqual(cnts[MenuEntryStatus.ELIGIBLE], elig)
+                    # Right sidebar (x >= 0.82 * w) must always be excluded
+                    for e in ms.entries:
+                        self.assertLess(e.rect.center[0], im.width * 0.80)
+
+    def test_grid_screens_native_and_rescaled(self) -> None:
+        cases = [
+            ("grid-solved.png", 50, 0, 71, 0),
+            ("grid-unsolved.png", 10, 0, 111, 39),
+        ]
+        for fname, comp, locked, elig, bright_elig in cases:
+            base = Image.open(UX / fname).convert("RGB")
+            for sz in [None, (1920, 1080), (1280, 720)]:
+                im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+                with self.subTest(file=fname, size=sz or base.size):
+                    ms = detect_menu(im)
+                    self.assertEqual(ms.kind, MenuScreenKind.GRID)
+                    self.assertEqual(ms.grid_shape, (12, 12))
+                    self.assertEqual(len(ms.entries), 121)
+                    cnts = self._counts(ms.entries)
+                    self.assertEqual(cnts[MenuEntryStatus.COMPLETED], comp)
+                    self.assertEqual(cnts[MenuEntryStatus.LOCKED], locked)
+                    self.assertEqual(cnts[MenuEntryStatus.ELIGIBLE], elig)
+
+                    # Header row 0 and col 0 must be excluded
+                    for e in ms.entries:
+                        assert e.grid_pos is not None
+                        self.assertGreaterEqual(e.grid_pos[0], 1)
+                        self.assertGreaterEqual(e.grid_pos[1], 1)
+                        # #5 / #'5 strip to the right of the 12x12 grid must be excluded
+                        self.assertLess(e.rect.center[0], im.width * 0.65)
+
+                    elig_entries = [e for e in ms.entries if e.status == MenuEntryStatus.ELIGIBLE]
+                    actual_bright_elig = sum(1 for e in elig_entries if e.bright_border)
+                    self.assertEqual(actual_bright_elig, bright_elig)
+
+                    # Bright-bordered entries must be sorted before dimmed ones
+                    seen_dim = False
+                    for e in ms.entries:
+                        if not e.bright_border:
+                            seen_dim = True
+                        else:
+                            self.assertFalse(seen_dim)
+
+    def test_title_bar_offset_shifts_menu_rects(self) -> None:
+        bar_h = 40
+        for fname, expected_kind in [
+            ("level-list-unsolved.png", MenuScreenKind.LEVEL_LIST),
+            ("grid-unsolved.png", MenuScreenKind.GRID),
+        ]:
+            with self.subTest(file=fname):
+                base = Image.open(UX / fname).convert("RGB")
+                native = detect_menu(base)
+                with_bar = Image.new("RGB", (base.width, base.height + bar_h), (220, 220, 220))
+                with_bar.paste(base, (0, bar_h))
+                shifted = detect_menu(with_bar)
+                self.assertEqual(shifted.kind, expected_kind)
+                self.assertEqual(shifted.canvas_offset, (0, bar_h))
+                self.assertEqual(len(shifted.entries), len(native.entries))
+                self.assertEqual(shifted.entries[0].rect.y, native.entries[0].rect.y + bar_h)
+
+    def test_synthetic_locked_cell_in_grid(self) -> None:
+        base = Image.open(UX / "grid-unsolved.png").convert("RGB")
+        # Grab a real lock icon crop from level-list-unsolved.png
+        ll_im = Image.open(UX / "level-list-unsolved.png").convert("RGB")
+        ll_state = detect_menu(ll_im)
+        lock_entry = next(e for e in ll_state.entries if e.status == MenuEntryStatus.LOCKED)
+        pad = max(3, int(min(lock_entry.rect.w, lock_entry.rect.h) * 0.14))
+        lock_crop = ll_im.crop((
+            lock_entry.rect.x + pad,
+            lock_entry.rect.y + pad,
+            lock_entry.rect.x + lock_entry.rect.w - pad,
+            lock_entry.rect.y + lock_entry.rect.h - pad,
+        ))
+
+        grid_before = detect_menu(base)
+        target = next(
+            e for e in grid_before.entries if e.status == MenuEntryStatus.ELIGIBLE and e.bright_border
+        )
+        patched = base.copy()
+        tp = max(3, int(min(target.rect.w, target.rect.h) * 0.16))
+        resized_lock = lock_crop.resize(
+            (target.rect.w - 2 * tp, target.rect.h - 2 * tp),
+            Image.Resampling.LANCZOS,
+        )
+        patched.paste(resized_lock, (target.rect.x + tp, target.rect.y + tp))
+
+        grid_after = detect_menu(patched)
+        after_cell = next(e for e in grid_after.entries if e.grid_pos == target.grid_pos)
+        self.assertEqual(after_cell.status, MenuEntryStatus.LOCKED)
+        cnts_before = self._counts(grid_before.entries)
+        cnts_after = self._counts(grid_after.entries)
+        self.assertEqual(cnts_after[MenuEntryStatus.LOCKED], cnts_before[MenuEntryStatus.LOCKED] + 1)
+        self.assertEqual(cnts_after[MenuEntryStatus.ELIGIBLE], cnts_before[MenuEntryStatus.ELIGIBLE] - 1)
+
+    def test_unknown_on_non_menu_screens(self) -> None:
+        non_menus = [
+            UX / "rules-start-dialog.png",
+            RULES2 / "failure.png",
+            RULES2 / "perfectclear.png",
+            RULES2 / "2g-board.png",
+            RULES1 / "a-board.png",
+        ]
+        for path in non_menus:
+            with self.subTest(file=path.name):
+                ms = detect_menu(Image.open(path).convert("RGB"))
+                self.assertEqual(ms.kind, MenuScreenKind.UNKNOWN)
+
+        blank = Image.new("RGB", (1280, 720), (0, 0, 0))
+        self.assertEqual(detect_menu(blank).kind, MenuScreenKind.UNKNOWN)
+
+    def test_exit_button_detection_and_offset(self) -> None:
+        puzzle_paths = [
+            RULES2 / "2g-board.png",
+            RULES2 / "2e-board.png",
+            RULES2 / "failure.png",
+            RULES2 / "perfectclear.png",
+            RULES1 / "a-board.png",
+            RULES1 / "hash-plus-board.png",
+        ]
+        for path in puzzle_paths:
+            base = Image.open(path).convert("RGB")
+            for sz in [None, (1920, 1080), (1280, 720)]:
+                im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+                with self.subTest(file=path.name, size=sz or base.size):
+                    rect = detect_exit_button(im)
+                    self.assertIsNotNone(rect)
+                    assert rect is not None
+                    self.assertGreater(rect.center[0], im.width * 0.92)
+                    self.assertLess(rect.center[1], im.height * 0.15)
+                    self.assertAlmostEqual(rect.w / rect.h, 1.0, delta=0.25)
+
+            # With a 40px window title bar
+            bar_h = 40
+            native_rect = detect_exit_button(base)
+            assert native_rect is not None
+            with_bar = Image.new("RGB", (base.width, base.height + bar_h), (220, 220, 220))
+            with_bar.paste(base, (0, bar_h))
+            bar_rect = detect_exit_button(with_bar)
+            self.assertIsNotNone(bar_rect)
+            assert bar_rect is not None
+            self.assertEqual(bar_rect.y, native_rect.y + bar_h)
+
+        # Menu screens have no top-right X exit button
+        for fname in ["level-list-unsolved.png", "level-list-full.png", "extra-levels.png", "grid-solved.png", "grid-unsolved.png"]:
+            with self.subTest(menu=fname):
+                self.assertIsNone(detect_exit_button(Image.open(UX / fname).convert("RGB")))
+
+    def test_entries_match(self) -> None:
+        a_grid = MenuEntry(Rect(10, 10, 50, 50), MenuEntryStatus.ELIGIBLE, (0.1, 0.1), (0.05, 0.05), grid_pos=(2, 3))
+        b_grid = MenuEntry(Rect(90, 90, 50, 50), MenuEntryStatus.COMPLETED, (0.9, 0.9), (0.05, 0.05), grid_pos=(2, 3))
+        c_grid = MenuEntry(Rect(10, 10, 50, 50), MenuEntryStatus.ELIGIBLE, (0.1, 0.1), (0.05, 0.05), grid_pos=(2, 4))
+        self.assertTrue(entries_match(a_grid, b_grid))
+        self.assertFalse(entries_match(a_grid, c_grid))
+
+        # Level list matching by normalized center
+        fp1 = tuple([1] * 128 + [0] * 128)
+        fp2 = tuple([0] * 128 + [1] * 128)
+        ll_a = MenuEntry(Rect(100, 100, 80, 80), MenuEntryStatus.ELIGIBLE, (0.40, 0.30), (0.04, 0.06), fingerprint=fp1)
+        ll_b = MenuEntry(Rect(105, 102, 80, 80), MenuEntryStatus.ELIGIBLE, (0.405, 0.305), (0.04, 0.06), fingerprint=fp2)
+        ll_c = MenuEntry(Rect(300, 300, 80, 80), MenuEntryStatus.ELIGIBLE, (0.60, 0.50), (0.04, 0.06), fingerprint=fp1)
+        self.assertTrue(entries_match(ll_a, ll_b))
+        # Same scale -> no fingerprint fallback
+        self.assertFalse(entries_match(ll_a, ll_c))
+        # Significant scale change -> fingerprint IoU fallback matches identical glyph
+        ll_scaled = MenuEntry(Rect(300, 300, 120, 120), MenuEntryStatus.ELIGIBLE, (0.60, 0.50), (0.06, 0.09), fingerprint=fp1)
+        self.assertTrue(entries_match(ll_a, ll_scaled))
+
+    def test_perfect_clear_dialog_two_buttons_ocr_fallback(self) -> None:
+        base = Image.open(RULES2 / "perfectclear.png").convert("RGB")
+        st_orig = ScreenReader().read(base)
+        self.assertEqual(st_orig.status, GameStatus.PERFECT_CLEAR)
+        nxt = st_orig.dialog.buttons["Next Level"]
+        # Mask out the "Next Level" button with modal background color (45, 45, 45)
+        masked = base.copy()
+        draw = ImageDraw.Draw(masked)
+        draw.rectangle((nxt.x - 4, nxt.y - 4, nxt.x + nxt.w + 4, nxt.y + nxt.h + 4), fill=(45, 45, 45))
+
+        dlg, _yellow_next = detect_dialog(masked)
+        self.assertEqual(dlg.kind, DialogKind.PERFECT_CLEAR)
+        self.assertIn("Restart", dlg.buttons)
+        self.assertIn("Back", dlg.buttons)
+        self.assertNotIn("Next Level", dlg.buttons)
+
+
+if __name__ == "__main__":
+    unittest.main()

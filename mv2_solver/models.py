@@ -71,6 +71,18 @@ class GameStatus(str, Enum):
     FAILURE = "FAILURE"
 
 
+class MenuScreenKind(str, Enum):
+    LEVEL_LIST = "LEVEL_LIST"
+    GRID = "GRID"
+    UNKNOWN = "UNKNOWN"
+
+
+class MenuEntryStatus(str, Enum):
+    ELIGIBLE = "ELIGIBLE"
+    COMPLETED = "COMPLETED"
+    LOCKED = "LOCKED"
+
+
 class CellState(str, Enum):
     UNREVEALED = "UNREVEALED"
     FLAG = "FLAG"
@@ -248,3 +260,23 @@ class Move:
     action: Action
     board_target: str = "primary"
     reason: str = ""
+
+
+@dataclass(frozen=True)
+class MenuEntry:
+    rect: Rect
+    status: MenuEntryStatus
+    norm_center: tuple[float, float]
+    norm_size: tuple[float, float]
+    grid_pos: tuple[int, int] | None = None
+    bright_border: bool = True
+    fingerprint: tuple[int, ...] = ()
+
+
+@dataclass
+class MenuState:
+    kind: MenuScreenKind
+    entries: list[MenuEntry] = field(default_factory=list)
+    grid_shape: tuple[int, int] | None = None
+    image_size: tuple[int, int] = (0, 0)
+    canvas_offset: tuple[int, int] = (0, 0)

@@ -6,13 +6,27 @@ import logging
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Protocol
+from typing import Callable, Protocol
 
 from PIL import Image, ImageChops
 
-from mv2_solver.models import Action, Board, Cell, CellState, GameState, GameStatus, Move
+from mv2_solver.models import (
+    Action,
+    Board,
+    Cell,
+    CellState,
+    GameState,
+    GameStatus,
+    MenuEntry,
+    MenuEntryStatus,
+    MenuScreenKind,
+    MenuState,
+    Move,
+    Rect,
+)
 from mv2_solver.solver.base import SolverError
 from mv2_solver.solver.engine import SolverEngine
+from mv2_solver.vision.menu import detect_exit_button, detect_menu, entries_match
 from mv2_solver.vision.reader import ScreenReader
 
 logger = logging.getLogger(__name__)
@@ -64,9 +78,12 @@ class Win32Backend:
 
 @dataclass
 class RunResult:
-    outcome: str  # PERFECT_CLEAR, SOLVED, FAILURE, DRY_RUN, STUCK, ABORTED, ERROR, MAX_STEPS
+    outcome: str  # PERFECT_CLEAR, SOLVED, FAILURE, DRY_RUN, STUCK, ABORTED, ERROR, MAX_STEPS, AUTOCOMPLETE_DONE
     steps: int = 0
     puzzles_cleared: int = 0
+    sections_attempted: int = 0
+    sections_completed: int = 0
+    sections_failed: int = 0
     moves_executed: list[Move] = field(default_factory=list)
     last_state: GameState | None = None
     message: str = ""
@@ -173,10 +190,16 @@ class SolverController:
         backend: GameBackend,
         reader: ScreenReader | None = None,
         solver: SolverEngine | None = None,
+        menu_reader: Callable[[Image.Image], MenuState] | None = None,
+        exit_button_detector: Callable[[Image.Image], Rect | None] | None = None,
     ) -> None:
         self.backend = backend
         self.reader = reader if reader is not None else ScreenReader()
         self.solver = solver if solver is not None else SolverEngine()
+        self.menu_reader = menu_reader if menu_reader is not None else detect_menu
+        self.exit_button_detector = (
+            exit_button_detector if exit_button_detector is not None else detect_exit_button
+        )
 
     def _sleep_abortable(self, seconds: float) -> bool:
         """Sleep for `seconds` in small slices; return True if aborted via ESC."""
@@ -812,4 +835,355 @@ class SolverController:
                     moves_executed=executed,
                     last_state=last_state,
                     message=f"Reached max_steps={max_steps}.",
+                )
+
+    def _capture_menu_state(
+        self,
+        expected_kind: MenuScreenKind | None = None,
+        retries: int = 4,
+        retry_delay: float = 0.25,
+    ) -> tuple[Image.Image, MenuState, bool]:
+        """Capture and classify menu screen, retrying briefly while transitions settle.
+
+        Returns `(image, menu_state, aborted)`.
+        """
+        im = self.backend.capture()
+        menu = self.menu_reader(im)
+        for _ in range(retries):
+            if self.backend.should_abort():
+                return im, menu, True
+            if expected_kind is None and menu.kind != MenuScreenKind.UNKNOWN:
+                break
+            if expected_kind is not None and menu.kind == expected_kind:
+                break
+            if self._sleep_abortable(retry_delay):
+                return im, menu, True
+            im = self.backend.capture()
+            menu = self.menu_reader(im)
+        return im, menu, False
+
+    def _exit_to_menu(
+        self,
+        expected_kind: MenuScreenKind,
+        menu_transition_delay: float = 1.5,
+        debug_dir: Path | None = None,
+    ) -> str:
+        """Navigate back from a puzzle or dialog screen to the expected menu screen.
+
+        Returns `"OK"`, `"ABORTED"`, or `"ERROR"`.
+        """
+        for _ in range(6):
+            if self.backend.should_abort():
+                return "ABORTED"
+            im = self.backend.capture()
+            if self.menu_reader(im).kind == expected_kind:
+                return "OK"
+            state = self.reader.read(im)
+            if state.status == GameStatus.PERFECT_CLEAR:
+                back_btn = state.dialog.buttons.get("Back")
+                if back_btn is not None:
+                    bx, by = back_btn.center
+                    logger.info("Clicking 'Back' on Perfect clear dialog at (%d, %d).", bx, by)
+                    self.backend.click(bx, by, "left")
+                else:
+                    exit_btn = self.exit_button_detector(im)
+                    if exit_btn is None:
+                        self._save_debug(debug_dir, im, "autocomplete_no_back_or_exit")
+                        return "ERROR"
+                    ex, ey = exit_btn.center
+                    logger.info(
+                        "No 'Back' button on Perfect clear dialog; clicking top-right X at (%d, %d).",
+                        ex,
+                        ey,
+                    )
+                    self.backend.click(ex, ey, "left")
+            elif state.status == GameStatus.FAILURE:
+                restart_btn = state.dialog.buttons.get("Restart")
+                if restart_btn is None:
+                    self._save_debug(debug_dir, im, "autocomplete_no_restart_button")
+                    return "ERROR"
+                rx, ry = restart_btn.center
+                logger.info(
+                    "Failure dialog detected; clicking 'Restart' at (%d, %d) before exiting.",
+                    rx,
+                    ry,
+                )
+                self.backend.click(rx, ry, "left")
+            elif state.status == GameStatus.RULES_START:
+                modal = state.dialog.modal_rect
+                if modal is None:
+                    self._save_debug(debug_dir, im, "autocomplete_no_rules_modal")
+                    return "ERROR"
+                cx = int(modal.x + modal.w * 0.963)
+                cy = int(modal.y + modal.h * 0.084)
+                logger.info(
+                    "Intro rules dialog detected while exiting; clicking close 'x' at (%d, %d).",
+                    cx,
+                    cy,
+                )
+                self.backend.click(cx, cy, "left")
+            else:
+                exit_btn = self.exit_button_detector(im)
+                if exit_btn is None:
+                    self._save_debug(debug_dir, im, "autocomplete_no_exit_button")
+                    return "ERROR"
+                ex, ey = exit_btn.center
+                logger.info("Clicking top-right X exit button at (%d, %d).", ex, ey)
+                self.backend.click(ex, ey, "left")
+
+            if self._sleep_abortable(menu_transition_delay):
+                return "ABORTED"
+
+        im = self.backend.capture()
+        if self.menu_reader(im).kind == expected_kind:
+            return "OK"
+        self._save_debug(debug_dir, im, "autocomplete_exit_failed")
+        return "ERROR"
+
+    def run_autocomplete(
+        self,
+        mode: str = "single",
+        dry_run: bool = False,
+        click_delay: float = 0.15,
+        max_steps: int = 200,
+        debug_dir: Path | None = None,
+        frame_wait_timeout: float = 1.0,
+        next_level_delay: float = 2.0,
+        rules_start_delay: float = 2.0,
+        modal_wait_timeout: float = 1.5,
+        menu_transition_delay: float = 1.5,
+        level_list_target: int = 10,
+    ) -> RunResult:
+        """Autocomplete all eligible sections/squares from a Level List or Grid menu screen."""
+        if mode not in ("single", "batch"):
+            raise ValueError(f"Unsupported mode: {mode!r}")
+
+        if self.backend.should_abort():
+            return RunResult(
+                outcome="ABORTED",
+                message="Aborted by user (ESC pressed).",
+            )
+
+        im, menu, aborted = self._capture_menu_state(expected_kind=None, retries=1, retry_delay=0.15)
+        if aborted:
+            return RunResult(
+                outcome="ABORTED",
+                message="Aborted by user (ESC pressed).",
+            )
+        if menu.kind == MenuScreenKind.UNKNOWN:
+            self._save_debug(debug_dir, im, "autocomplete_unknown_screen")
+            return RunResult(
+                outcome="ERROR",
+                message="Could not identify current screen as Level List or Grid.",
+            )
+
+        expected_kind = menu.kind
+        initial_eligible = sum(1 for e in menu.entries if e.status == MenuEntryStatus.ELIGIBLE)
+        if dry_run:
+            return RunResult(
+                outcome="DRY_RUN",
+                message=(
+                    f"Dry-run detected {expected_kind.value} menu with "
+                    f"{initial_eligible} eligible section(s)."
+                ),
+            )
+
+        visited: list[MenuEntry] = []
+        sections_attempted = 0
+        sections_completed = 0
+        sections_failed = 0
+        total_steps = 0
+        total_puzzles_cleared = 0
+        last_state: GameState | None = None
+
+        while True:
+            if self.backend.should_abort():
+                return RunResult(
+                    outcome="ABORTED",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message="Aborted by user (ESC pressed).",
+                )
+
+            im, menu, aborted = self._capture_menu_state(expected_kind=expected_kind)
+            if aborted:
+                return RunResult(
+                    outcome="ABORTED",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message="Aborted by user (ESC pressed).",
+                )
+            if menu.kind != expected_kind:
+                self._save_debug(debug_dir, im, "autocomplete_lost_menu")
+                return RunResult(
+                    outcome="ERROR",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message=(
+                        f"Expected {expected_kind.value} menu screen, "
+                        f"but detected {menu.kind.value}."
+                    ),
+                )
+
+            eligible = [
+                e
+                for e in menu.entries
+                if e.status == MenuEntryStatus.ELIGIBLE
+                and not any(entries_match(e, v) for v in visited)
+            ]
+            if not eligible:
+                return RunResult(
+                    outcome="AUTOCOMPLETE_DONE",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message=(
+                        f"Autocomplete finished on {expected_kind.value}: "
+                        f"{sections_attempted} attempted, {sections_completed} completed, "
+                        f"{sections_failed} failed ({total_puzzles_cleared} puzzle(s) cleared)."
+                    ),
+                )
+
+            target = eligible[0]
+            visited.append(target)
+            sections_attempted += 1
+            tx, ty = target.rect.center
+            logger.info(
+                "Autocomplete [%s] section #%d: clicking (%d, %d) (grid_pos=%s, remaining_unvisited=%d).",
+                expected_kind.value,
+                sections_attempted,
+                tx,
+                ty,
+                target.grid_pos,
+                len(eligible),
+            )
+            self.backend.click(tx, ty, "left")
+            if self._sleep_abortable(menu_transition_delay):
+                return RunResult(
+                    outcome="ABORTED",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message="Aborted by user (ESC pressed).",
+                )
+
+            # Verify we actually left the menu before invoking the puzzle solver
+            chk_im = self.backend.capture()
+            if self.menu_reader(chk_im).kind == expected_kind:
+                if self._sleep_abortable(0.5):
+                    return RunResult(
+                        outcome="ABORTED",
+                        steps=total_steps,
+                        puzzles_cleared=total_puzzles_cleared,
+                        sections_attempted=sections_attempted,
+                        sections_completed=sections_completed,
+                        sections_failed=sections_failed,
+                        last_state=last_state,
+                        message="Aborted by user (ESC pressed).",
+                    )
+                chk_im = self.backend.capture()
+                if self.menu_reader(chk_im).kind == expected_kind:
+                    logger.warning(
+                        "Section #%d at (%d, %d) did not open after clicking; skipping without retry.",
+                        sections_attempted,
+                        tx,
+                        ty,
+                    )
+                    sections_failed += 1
+                    continue
+
+            solve_kwargs: dict[str, object] = (
+                {"solve_to": level_list_target, "solve_count": None}
+                if expected_kind == MenuScreenKind.LEVEL_LIST
+                else {"solve_count": 1, "solve_to": None}
+            )
+            res = self.run(
+                mode=mode,
+                dry_run=False,
+                click_delay=click_delay,
+                max_steps=max_steps,
+                debug_dir=debug_dir,
+                frame_wait_timeout=frame_wait_timeout,
+                next_level_delay=next_level_delay,
+                rules_start_delay=rules_start_delay,
+                modal_wait_timeout=modal_wait_timeout,
+                **solve_kwargs,  # type: ignore[arg-type]
+            )
+            total_steps += res.steps
+            total_puzzles_cleared += res.puzzles_cleared
+            last_state = res.last_state
+
+            if res.outcome == "ABORTED":
+                return RunResult(
+                    outcome="ABORTED",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message="Aborted by user (ESC pressed).",
+                )
+
+            if res.outcome == "PERFECT_CLEAR":
+                sections_completed += 1
+                logger.info(
+                    "Section #%d completed (%s): %s",
+                    sections_attempted,
+                    res.outcome,
+                    res.message,
+                )
+            else:
+                sections_failed += 1
+                logger.warning(
+                    "Section #%d failed (%s): %s",
+                    sections_attempted,
+                    res.outcome,
+                    res.message,
+                )
+
+            exit_status = self._exit_to_menu(
+                expected_kind,
+                menu_transition_delay=menu_transition_delay,
+                debug_dir=debug_dir,
+            )
+            if exit_status == "ABORTED":
+                return RunResult(
+                    outcome="ABORTED",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message="Aborted by user (ESC pressed).",
+                )
+            if exit_status != "OK":
+                return RunResult(
+                    outcome="ERROR",
+                    steps=total_steps,
+                    puzzles_cleared=total_puzzles_cleared,
+                    sections_attempted=sections_attempted,
+                    sections_completed=sections_completed,
+                    sections_failed=sections_failed,
+                    last_state=last_state,
+                    message=f"Failed to return to {expected_kind.value} menu after section #{sections_attempted}.",
                 )

@@ -517,6 +517,90 @@ class SolverController:
                     break
 
                 if state.status == GameStatus.SOLVED:
+                    if multi_mode and puzzle_steps == 0:
+                        if solve_to is not None:
+                            curr_pc = state.hud.perfect_clears
+                            if curr_pc is None:
+                                self._save_debug(debug_dir, im, "missing_counter")
+                                return RunResult(
+                                    outcome="ERROR",
+                                    steps=total_steps,
+                                    puzzles_cleared=puzzles_cleared,
+                                    moves_executed=executed,
+                                    last_state=state,
+                                    message="Could not read lower-right perfect-solve counter.",
+                                )
+                            if curr_pc >= solve_to:
+                                return RunResult(
+                                    outcome="PERFECT_CLEAR",
+                                    steps=total_steps,
+                                    puzzles_cleared=puzzles_cleared,
+                                    moves_executed=executed,
+                                    last_state=state,
+                                    message=(
+                                        f"Perfect-solve counter already at {curr_pc} "
+                                        f"(target: {solve_to})."
+                                    ),
+                                )
+                        if dry_run:
+                            return RunResult(
+                                outcome="DRY_RUN",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Dry-run stopped on already-solved puzzle (would click top-right Next button).",
+                            )
+                        consecutive_next_clicks += 1
+                        if consecutive_next_clicks > 2:
+                            self._save_debug(debug_dir, im, "next_level_stuck")
+                            return RunResult(
+                                outcome="ERROR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Failed to advance past already-solved puzzle after clicking top-right Next button.",
+                            )
+                        next_btn = state.next_button
+                        if next_btn is None:
+                            self._save_debug(debug_dir, im, "no_next_button")
+                            return RunResult(
+                                outcome="ERROR",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Could not locate top-right Next button on solved puzzle.",
+                            )
+                        if self.backend.should_abort():
+                            return RunResult(
+                                outcome="ABORTED",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Aborted by user (ESC pressed).",
+                            )
+                        nx, ny = next_btn.center
+                        logger.info(
+                            "Already-solved puzzle detected; clicking top-right Next button at (%d, %d) and waiting %.1fs.",
+                            nx,
+                            ny,
+                            next_level_delay,
+                        )
+                        self.backend.click(nx, ny, "left")
+                        if self._sleep_abortable(next_level_delay):
+                            return RunResult(
+                                outcome="ABORTED",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Aborted by user (ESC pressed).",
+                            )
+                        break
+
                     if not dry_run and prev_board is not None and state.board is not None:
                         changes = _diff_boards(prev_board, state.board)
                         if changes:

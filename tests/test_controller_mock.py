@@ -35,6 +35,7 @@ class _FakeBackend:
 
     NEXT_LEVEL_RECT = Rect(350, 620, 120, 40)
     START_RECT = Rect(620, 620, 120, 40)
+    TOP_NEXT_RECT = Rect(660, 40, 45, 45)
 
     def __init__(
         self,
@@ -51,6 +52,9 @@ class _FakeBackend:
         start_on_rules_dialog: bool = False,
         include_start_button: bool = True,
         rules_dialog_stuck: bool = False,
+        start_on_solved: bool = False,
+        include_top_next_button: bool = True,
+        solved_stuck: bool = False,
         abort_on_call: int | None = None,
     ) -> None:
         self.rows = rows
@@ -69,11 +73,15 @@ class _FakeBackend:
         self.on_rules_start_dialog = start_on_rules_dialog
         self.include_start_button = include_start_button
         self.rules_dialog_stuck = rules_dialog_stuck
+        self.on_solved_board = start_on_solved
+        self.include_top_next_button = include_top_next_button
+        self.solved_stuck = solved_stuck
         self.abort_on_call = abort_on_call
         self._abort_calls = 0
         self.clicks: list[tuple[int, int, str]] = []
         self.next_level_clicks = 0
         self.start_clicks = 0
+        self.top_next_clicks = 0
         self.puzzle_index = 0
         self.geom = GridGeometry(
             rows=rows,
@@ -92,6 +100,7 @@ class _FakeBackend:
                     self.failed,
                     self.on_perfect_clear_dialog,
                     self.on_rules_start_dialog,
+                    self.on_solved_board,
                     self._solved_frames_seen,
                 )
             )
@@ -116,6 +125,20 @@ class _FakeBackend:
                     buttons=buttons,
                 ),
                 hud=HudInfo(),
+            )
+        if self.on_solved_board:
+            return GameState(
+                status=GameStatus.SOLVED,
+                dialog=DialogInfo(),
+                hud=HudInfo(
+                    rules=[RuleId.R2G],
+                    total_mines=len(self.mines),
+                    remaining_mines=0,
+                    remaining_cells=0,
+                    perfect_clears=self.perfect_clears,
+                    perfect_clears_target=self.perfect_clears_target,
+                ),
+                next_button=self.TOP_NEXT_RECT if self.include_top_next_button else None,
             )
         if self.failed:
             return GameState(
@@ -204,6 +227,16 @@ class _FakeBackend:
                 self.start_clicks += 1
                 if not self.rules_dialog_stuck:
                     self.on_rules_start_dialog = False
+            return
+        if self.on_solved_board:
+            r = self.TOP_NEXT_RECT
+            if button == "left" and r.x <= x <= r.x + r.w and r.y <= y <= r.y + r.h:
+                self.top_next_clicks += 1
+                if not self.solved_stuck:
+                    self.on_solved_board = False
+                    self.puzzle_index += 1
+                    self.revealed = set(self.init_rev)
+                    self.flagged = set()
             return
         if self.on_perfect_clear_dialog:
             r = self.NEXT_LEVEL_RECT
@@ -545,6 +578,125 @@ class TestControllerMock(unittest.TestCase):
             result = ctrl.run(mode="single", click_delay=0.0)
         self.assertEqual(result.outcome, "PERFECT_CLEAR")
         self.assertTrue(backend.started)
+        self.assertEqual(len(backend.clicks), 1)
+        sleep_mock.assert_called_once_with(2.0)
+
+    def test_solve_count_starting_on_solved_clicks_top_next_button(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(5, 5, mines, init_rev, start_on_solved=True)
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False) as sleep_mock:
+            result = ctrl.run(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.1,
+                solve_count=2,
+            )
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 2)
+        self.assertEqual(backend.top_next_clicks, 1)
+        self.assertEqual(backend.next_level_clicks, 1)
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(2.0), mock.call(2.0)])
+
+    def test_solve_to_starting_on_solved_clicks_top_next_button(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(
+            5, 5, mines, init_rev, perfect_clears=3, start_on_solved=True
+        )
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False) as sleep_mock:
+            result = ctrl.run(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.1,
+                solve_to=5,
+            )
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 2)
+        self.assertEqual(backend.top_next_clicks, 1)
+        self.assertEqual(backend.perfect_clears, 5)
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(2.0), mock.call(2.0)])
+
+    def test_solve_to_starting_on_solved_already_at_target(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(
+            5, 5, mines, init_rev, perfect_clears=5, start_on_solved=True
+        )
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        result = ctrl.run(mode="batch", click_delay=0.0, solve_to=5)
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 0)
+        self.assertEqual(backend.top_next_clicks, 0)
+        self.assertEqual(len(backend.clicks), 0)
+
+    def test_single_mode_starting_on_solved_returns_solved_without_clicking(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+        backend = _FakeBackend(5, 5, mines, init_rev, start_on_solved=True)
+        ctrl = SolverController(backend=backend, reader=_FakeReader(backend))
+        result = ctrl.run(mode="batch", click_delay=0.0)
+        self.assertEqual(result.outcome, "SOLVED")
+        self.assertEqual(backend.top_next_clicks, 0)
+        self.assertEqual(len(backend.clicks), 0)
+
+    def test_starting_on_solved_dry_run_missing_button_and_stuck(self) -> None:
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+
+        backend_dry = _FakeBackend(5, 5, mines, init_rev, start_on_solved=True)
+        ctrl_dry = SolverController(backend=backend_dry, reader=_FakeReader(backend_dry))
+        res_dry = ctrl_dry.run(mode="batch", dry_run=True, click_delay=0.0, solve_count=2)
+        self.assertEqual(res_dry.outcome, "DRY_RUN")
+        self.assertEqual(backend_dry.top_next_clicks, 0)
+
+        backend_no_btn = _FakeBackend(
+            5, 5, mines, init_rev, start_on_solved=True, include_top_next_button=False
+        )
+        ctrl_no_btn = SolverController(backend=backend_no_btn, reader=_FakeReader(backend_no_btn))
+        res_no_btn = ctrl_no_btn.run(mode="batch", click_delay=0.0, solve_count=2)
+        self.assertEqual(res_no_btn.outcome, "ERROR")
+        self.assertIn("Next button", res_no_btn.message)
+
+        backend_stuck = _FakeBackend(
+            5, 5, mines, init_rev, start_on_solved=True, solved_stuck=True
+        )
+        ctrl_stuck = SolverController(backend=backend_stuck, reader=_FakeReader(backend_stuck))
+        with mock.patch.object(ctrl_stuck, "_sleep_abortable", return_value=False) as sleep_mock:
+            res_stuck = ctrl_stuck.run(mode="batch", click_delay=0.0, solve_count=2)
+        self.assertEqual(res_stuck.outcome, "ERROR")
+        self.assertEqual(backend_stuck.top_next_clicks, 2)
+        self.assertEqual(sleep_mock.call_args_list, [mock.call(2.0), mock.call(2.0)])
+
+    def test_starting_on_solved_real_screenshot_clicks_top_next_button(self) -> None:
+        solved_im = Image.open(RULES2 / "2b-board.png")
+        pc_im = Image.open(RULES2 / "perfectclear.png")
+
+        class _RealSolvedBackend:
+            def __init__(self) -> None:
+                self.advanced = False
+                self.clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                return pc_im if self.advanced else solved_im
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                # Real >> button on rules2/2b-board.png is Rect(1991, 55, 111, 111)
+                if button == "left" and 1991 <= x <= 1991 + 111 and 55 <= y <= 55 + 111:
+                    self.advanced = True
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _RealSolvedBackend()
+        ctrl = SolverController(backend=backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False) as sleep_mock:
+            result = ctrl.run(mode="batch", click_delay=0.0, solve_to=4)
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertTrue(backend.advanced)
         self.assertEqual(len(backend.clicks), 1)
         sleep_mock.assert_called_once_with(2.0)
 

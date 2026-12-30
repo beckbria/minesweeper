@@ -8,21 +8,65 @@ from mv2_solver.models import DialogInfo, DialogKind, Rect
 from mv2_solver.vision.glyphs import find_text_lines, recognize_hud_line
 
 
-def is_next_button_yellow(im: Image.Image) -> bool:
-    """Detect whether the top-right `>>` Next Level button is highlighted yellow."""
+def find_next_button_rect(im: Image.Image) -> Rect | None:
+    """Locate the highlighted yellow top-right `>>` Next Level button, if present."""
     rgb = im.convert("RGB")
     w, h = rgb.size
     x0, y0 = int(w * 0.76), int(h * 0.01)
     x1, y1 = int(w * 0.89), int(h * 0.15)
-    crop = rgb.crop((x0, y0, x1, y1))
-    raw = crop.tobytes()
-    yellow = 0
-    for i in range(0, len(raw), 3):
-        r, g, b = raw[i], raw[i + 1], raw[i + 2]
-        if r > 180 and g > 180 and b < 60:
-            yellow += 1
-    area_ratio = yellow / max(1, w * h)
-    return area_ratio > 0.0003
+    cw, ch = x1 - x0, y1 - y0
+    if cw <= 0 or ch <= 0:
+        return None
+    raw = rgb.crop((x0, y0, x1, y1)).tobytes()
+    col_counts = [0] * cw
+    col_ymin = [ch] * cw
+    col_ymax = [-1] * cw
+    for ry in range(ch):
+        row_off = ry * cw * 3
+        for rx in range(cw):
+            i = row_off + rx * 3
+            if raw[i] > 180 and raw[i + 1] > 180 and raw[i + 2] < 60:
+                col_counts[rx] += 1
+                if ry < col_ymin[rx]:
+                    col_ymin[rx] = ry
+                if ry > col_ymax[rx]:
+                    col_ymax[rx] = ry
+    # Group horizontal runs so a thin yellow sliver on the adjacent Hint lightbulb is ignored
+    max_gap = max(2, int(w * 0.006))
+    runs: list[tuple[int, int]] = []
+    start = -1
+    for rx in range(cw + 1):
+        on = rx < cw and col_counts[rx] >= 2
+        if on and start == -1:
+            start = rx
+        elif not on and start != -1:
+            if runs and start - runs[-1][1] <= max_gap:
+                runs[-1] = (runs[-1][0], rx)
+            else:
+                runs.append((start, rx))
+            start = -1
+    min_pixels = w * h * 0.0003
+    best: Rect | None = None
+    best_px = 0
+    for s, e in runs:
+        px = sum(col_counts[s:e])
+        if px <= min_pixels:
+            continue
+        ymin = min(col_ymin[rx] for rx in range(s, e) if col_counts[rx] >= 2)
+        ymax = max(col_ymax[rx] for rx in range(s, e) if col_counts[rx] >= 2)
+        bw = e - s
+        bh = ymax - ymin + 1
+        if bw < max(8, int(w * 0.02)) or bh < max(8, int(h * 0.03)):
+            continue
+        if px > best_px:
+            best_px = px
+            best = Rect(x0 + s, y0 + ymin, bw, bh)
+    return best
+
+
+def is_next_button_yellow(im: Image.Image) -> bool:
+    """Detect whether the top-right `>>` Next Level button is highlighted yellow."""
+    return find_next_button_rect(im) is not None
 
 
 def _is_modal_bg(rgb: tuple[int, int, int]) -> bool:

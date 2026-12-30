@@ -236,6 +236,7 @@ class GameState:
     hud: HudInfo
     board: Board | None = None
     secondary_board: Board | None = None
+    next_button: Rect | None = None
     image_size: tuple[int, int] = (0, 0)
     canvas_offset: tuple[int, int] = (0, 0)
 

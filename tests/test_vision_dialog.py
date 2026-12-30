@@ -115,9 +115,49 @@ class TestVisionDialog(unittest.TestCase):
     def test_solved_boards(self) -> None:
         for fname in ["plus-board.png", "plus-board2.png", "2b-board.png", "2l-board.png", "2t-board.png"]:
             with self.subTest(file=fname):
-                st = self.reader.read(Image.open(RULES2 / fname))
+                im = Image.open(RULES2 / fname)
+                st = self.reader.read(im)
                 self.assertEqual(st.status, GameStatus.SOLVED)
                 self.assertEqual(st.dialog.kind, DialogKind.NONE)
+                self.assertIsNotNone(st.next_button)
+                assert st.next_button is not None
+                cx, cy = st.next_button.center
+                w, h = im.size
+                self.assertGreaterEqual(cx / w, 0.80)
+                self.assertLessEqual(cx / w, 0.86)
+                self.assertGreaterEqual(cy / h, 0.04)
+                self.assertLessEqual(cy / h, 0.11)
+
+    def test_solved_next_button_rescaled_and_title_bar(self) -> None:
+        rules1 = Path(__file__).resolve().parent.parent / "rules1"
+        for path in [RULES2 / "2b-board.png", rules1 / "a-board.png"]:
+            base = Image.open(path).convert("RGB")
+            native = self.reader.read(base)
+            self.assertIsNotNone(native.next_button)
+            assert native.next_button is not None
+            for sz in [None, (1280, 720), (1920, 1080), (3840, 2160)]:
+                im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+                with self.subTest(file=path.name, size=sz or base.size):
+                    st = self.reader.read(im)
+                    self.assertEqual(st.status, GameStatus.SOLVED)
+                    self.assertIsNotNone(st.next_button)
+                    assert st.next_button is not None
+                    cx, cy = st.next_button.center
+                    w, h = im.size
+                    self.assertGreaterEqual(cx / w, 0.80)
+                    self.assertLessEqual(cx / w, 0.86)
+                    self.assertGreaterEqual(cy / h, 0.04)
+                    self.assertLessEqual(cy / h, 0.11)
+
+            bar_h = 40
+            with_bar = Image.new("RGB", (base.width, base.height + bar_h), (220, 220, 220))
+            with_bar.paste(base, (0, bar_h))
+            st_bar = self.reader.read(with_bar)
+            self.assertEqual(st_bar.status, GameStatus.SOLVED)
+            self.assertEqual(st_bar.canvas_offset, (0, bar_h))
+            self.assertIsNotNone(st_bar.next_button)
+            assert st_bar.next_button is not None
+            self.assertEqual(st_bar.next_button.y, native.next_button.y + bar_h)
 
     def test_playing_boards(self) -> None:
         for fname in ["2g-board.png", "v-board.png", "2a-board.png", "2c-board.png", "2d-board.png", "2f-board.png", "2h-board.png", "2m-board.png", "2s-board.png"]:
@@ -125,6 +165,7 @@ class TestVisionDialog(unittest.TestCase):
                 st = self.reader.read(Image.open(RULES2 / fname))
                 self.assertEqual(st.status, GameStatus.PLAYING)
                 self.assertEqual(st.dialog.kind, DialogKind.NONE)
+                self.assertIsNone(st.next_button)
 
 
 if __name__ == "__main__":

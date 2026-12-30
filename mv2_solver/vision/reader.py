@@ -7,7 +7,7 @@ from PIL import Image
 from mv2_solver.models import CellState, DialogKind, GameState, GameStatus
 from mv2_solver.vision.board_detector import detect_grids, normalize_canvas
 from mv2_solver.vision.cell_classifier import classify_board, classify_secondary_board
-from mv2_solver.vision.dialog import detect_dialog
+from mv2_solver.vision.dialog import detect_dialog, find_next_button_rect
 from mv2_solver.vision.hud import parse_hud
 
 
@@ -18,6 +18,7 @@ class ScreenReader:
         orig_size = im.size
         canvas, off_x, off_y = normalize_canvas(im)
         dialog, yellow_next = detect_dialog(canvas)
+        next_button = find_next_button_rect(canvas)
         hud = parse_hud(canvas)
 
         if off_x or off_y:
@@ -25,6 +26,8 @@ class ScreenReader:
             dialog.buttons = dialog_buttons
             if dialog.modal_rect is not None:
                 dialog.modal_rect = dialog.modal_rect.offset(off_x, off_y)
+            if next_button is not None:
+                next_button = next_button.offset(off_x, off_y)
 
         if dialog.kind == DialogKind.PERFECT_CLEAR:
             return GameState(
@@ -33,6 +36,7 @@ class ScreenReader:
                 hud=hud,
                 board=None,
                 secondary_board=None,
+                next_button=next_button,
                 image_size=orig_size,
                 canvas_offset=(off_x, off_y),
             )
@@ -43,6 +47,7 @@ class ScreenReader:
                 hud=hud,
                 board=None,
                 secondary_board=None,
+                next_button=next_button,
                 image_size=orig_size,
                 canvas_offset=(off_x, off_y),
             )
@@ -53,6 +58,7 @@ class ScreenReader:
                 hud=hud,
                 board=None,
                 secondary_board=None,
+                next_button=next_button,
                 image_size=orig_size,
                 canvas_offset=(off_x, off_y),
             )
@@ -107,6 +113,7 @@ class ScreenReader:
             hud=hud,
             board=primary_board,
             secondary_board=secondary_board,
+            next_button=next_button,
             image_size=orig_size,
             canvas_offset=(off_x, off_y),
         )

@@ -89,8 +89,10 @@ def _find_modal_rect_and_bg(im: Image.Image) -> tuple[Rect, bool] | None:
     gray = rgb.convert("L")
     data = gray.tobytes()
 
-    # Step 1: Locate left and right medium-gray modal vertical borders over the middle
-    # vertical band [0.25h, 0.75h], avoiding top HUD text and boards protruding below the modal.
+    # Step 1: Collect candidate left and right medium-gray modal vertical border runs
+    # over the middle band [0.25h, 0.75h]. Multiple runs may appear when an external UI
+    # element (e.g. MV1's right-hand navigation sidebar) has a vertical border outside
+    # the modal, so we test candidate (left_x, right_x) pairs against Step 2.
     mid_y0 = int(h * 0.25)
     mid_y1 = int(h * 0.75)
     mid_h = mid_y1 - mid_y0
@@ -101,83 +103,129 @@ def _find_modal_rect_and_bg(im: Image.Image) -> tuple[Rect, bool] | None:
 
     def _is_v_border(x: int) -> bool:
         if vstep > 1:
-            sc = sum(1 for y in range(mid_y0, mid_y1, vstep) if 100 <= data[y * w + x] <= 175)
+            sc = sum(1 for y in range(mid_y0, mid_y1, vstep) if data[y * w + x] >= 100)
             if sc <= v_sample_thresh:
                 return False
-        cnt = sum(1 for y in range(mid_y0, mid_y1) if 100 <= data[y * w + x] <= 175)
-        return cnt >= mid_h * 0.80
+        bright = 0
+        gray_cnt = 0
+        for y in range(mid_y0, mid_y1):
+            v = data[y * w + x]
+            if v >= 100:
+                bright += 1
+                if v <= 175:
+                    gray_cnt += 1
+        return bright >= mid_h * 0.85 and gray_cnt >= mid_h * 0.65
 
-    left_x = -1
-    for x in range(int(w * 0.02), int(w * 0.16)):
-        if _is_v_border(x):
-            left_x = x
-            break
-    if left_x < 0:
+    def _collect_v_runs(x0: int, x1: int) -> list[tuple[int, int]]:
+        runs: list[tuple[int, int]] = []
+        start = -1
+        for x in range(x0, x1 + 1):
+            on = x < x1 and _is_v_border(x)
+            if on and start == -1:
+                start = x
+            elif not on and start != -1:
+                runs.append((start, x - 1))
+                start = -1
+        return runs
+
+    left_runs = _collect_v_runs(int(w * 0.02), int(w * 0.16))
+    right_runs = _collect_v_runs(int(w * 0.84), int(w * 0.98))
+    left_candidates: list[int] = []
+    for s, e in left_runs:
+        left_candidates.append(s)
+        if e > s:
+            left_candidates.append(e)
+    right_candidates: list[int] = []
+    for s, e in reversed(right_runs):
+        right_candidates.append(e)
+        if s < e:
+            right_candidates.append(s)
+    if not left_candidates or not right_candidates:
         return None
 
-    right_x = -1
-    for x in range(int(w * 0.98), int(w * 0.84), -1):
-        if _is_v_border(x):
-            right_x = x
-            break
-    if right_x <= left_x or (right_x - left_x) < w * 0.70:
-        return None
-
-    # Step 2: Find top & bottom modal borders spanning [left_x, right_x] continuously with
-    # connected corners so protruding board borders (e.g. dual 8x16 grids) cannot match.
-    # Standard modals sit around y=0.14..0.85; rule-combo modals sit wider around y=0.09..0.90.
-    span_w = right_x - left_x + 1
-    hstep = 8 if span_w >= 256 else 1
-    h_sample_thresh = ((span_w + hstep - 1) // hstep) * 0.80
+    # Step 2: For each (left_x, right_x) pair (widest first), find top & bottom modal
+    # borders spanning [left_x, right_x] continuously with connected corners so external
+    # sidebar edges and protruding board borders cannot match.
     corner_pad = max(2, int(w * 0.004))
+    interior_fracs = (
+        (0.03, 0.08),
+        (0.03, 0.30),
+        (0.03, 0.50),
+        (0.03, 0.70),
+        (0.03, 0.90),
+        (0.18, 0.05),
+        (0.82, 0.05),
+        (0.97, 0.50),
+        (0.97, 0.78),
+    )
 
-    def _is_h_border(y: int) -> bool:
-        off = y * w
-        if not any(data[off + x] >= 100 for x in range(left_x, min(w, left_x + corner_pad + 1))):
-            return False
-        if not any(data[off + x] >= 100 for x in range(max(0, right_x - corner_pad), right_x + 1)):
-            return False
-        row = data[off + left_x : off + right_x + 1]
-        if hstep > 1 and sum(1 for v in row[::hstep] if v >= 100) <= h_sample_thresh:
-            return False
-        if sum(1 for v in row if v >= 100) < span_w * 0.92:
-            return False
-        return sum(1 for v in row if 100 <= v <= 175) >= span_w * 0.60
+    for left_x in left_candidates:
+        for right_x in right_candidates:
+            if right_x <= left_x or (right_x - left_x) < w * 0.70:
+                continue
+            span_w = right_x - left_x + 1
+            hstep = 8 if span_w >= 256 else 1
+            h_sample_thresh = ((span_w + hstep - 1) // hstep) * 0.80
 
-    top_y = -1
-    for y in range(int(h * 0.06), int(h * 0.24)):
-        if _is_h_border(y):
-            top_y = y
-            break
-    bot_y = -1
-    for y in range(int(h * 0.94), int(h * 0.76), -1):
-        if _is_h_border(y):
-            bot_y = y
-            break
-    if top_y < 0 or bot_y <= top_y:
-        return None
+            def _is_h_border(y: int) -> bool:
+                off = y * w
+                if not any(data[off + x] >= 100 for x in range(left_x, min(w, left_x + corner_pad + 1))):
+                    return False
+                if not any(data[off + x] >= 100 for x in range(max(0, right_x - corner_pad), right_x + 1)):
+                    return False
+                row = data[off + left_x : off + right_x + 1]
+                if hstep > 1 and sum(1 for v in row[::hstep] if v >= 100) <= h_sample_thresh:
+                    return False
+                if sum(1 for v in row if v >= 100) < span_w * 0.92:
+                    return False
+                return sum(1 for v in row if 100 <= v <= 175) >= span_w * 0.60
 
-    full_h = bot_y - top_y + 1
-    if sum(1 for y in range(top_y, bot_y + 1) if data[y * w + left_x] >= 100) < full_h * 0.80:
-        return None
-    if sum(1 for y in range(top_y, bot_y + 1) if data[y * w + right_x] >= 100) < full_h * 0.80:
-        return None
+            top_y = -1
+            for y in range(int(h * 0.06), int(h * 0.24)):
+                if _is_h_border(y):
+                    top_y = y
+                    break
+            bot_y = -1
+            for y in range(int(h * 0.94), int(h * 0.76), -1):
+                if _is_h_border(y):
+                    bot_y = y
+                    break
+            if top_y < 0 or bot_y <= top_y:
+                continue
 
-    modal = Rect(left_x, top_y, right_x - left_x, bot_y - top_y)
-    # Sample interior margin points (away from top-right 'x', center illustrations, and bottom buttons)
-    samples = [
-        rgb.getpixel((int(modal.x + modal.w * 0.03), int(modal.y + modal.h * 0.08))),
-        rgb.getpixel((int(modal.x + modal.w * 0.03), int(modal.y + modal.h * 0.50))),
-        rgb.getpixel((int(modal.x + modal.w * 0.03), int(modal.y + modal.h * 0.90))),
-        rgb.getpixel((int(modal.x + modal.w * 0.97), int(modal.y + modal.h * 0.50))),
-        rgb.getpixel((int(modal.x + modal.w * 0.97), int(modal.y + modal.h * 0.78))),
-    ]
-    gray_bg = sum(1 for s in samples if _is_modal_bg(s))
-    black_bg = sum(1 for s in samples if _is_black_modal_bg(s))
-    if gray_bg < 4 and black_bg < 4:
-        return None
-    is_black_modal = black_bg >= 4 and gray_bg < 4
-    return modal, is_black_modal
+            full_h = bot_y - top_y + 1
+            if sum(1 for y in range(top_y, bot_y + 1) if data[y * w + left_x] >= 100) < full_h * 0.80:
+                continue
+            if sum(1 for y in range(top_y, bot_y + 1) if data[y * w + right_x] >= 100) < full_h * 0.80:
+                continue
+
+            # Expand to the exact outer border edges when an inner edge matched past an abutting sidebar
+            adj_left = left_x
+            while adj_left > 0 and sum(
+                1 for y in range(top_y, bot_y + 1) if data[y * w + (adj_left - 1)] >= 100
+            ) >= full_h * 0.80:
+                adj_left -= 1
+            adj_right = right_x
+            while adj_right + 1 < w and sum(
+                1 for y in range(top_y, bot_y + 1) if data[y * w + (adj_right + 1)] >= 100
+            ) >= full_h * 0.80:
+                adj_right += 1
+
+            modal = Rect(adj_left, top_y, adj_right - adj_left, bot_y - top_y)
+            # Sample interior margin points away from top-right 'x', center text/diagrams,
+            # and bottom buttons (tolerant to a translucent right-hand nav column behind the modal).
+            samples = [
+                rgb.getpixel((int(modal.x + modal.w * fx), int(modal.y + modal.h * fy)))
+                for fx, fy in interior_fracs
+            ]
+            gray_bg = sum(1 for s in samples if _is_modal_bg(s))
+            black_bg = sum(1 for s in samples if _is_black_modal_bg(s))
+            if gray_bg < 6 and black_bg < 6:
+                continue
+            is_black_modal = black_bg >= 6 and gray_bg < 6
+            return modal, is_black_modal
+
+    return None
 
 
 def _find_modal_rect(im: Image.Image) -> Rect | None:

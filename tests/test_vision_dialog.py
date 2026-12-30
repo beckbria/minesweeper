@@ -151,6 +151,47 @@ class TestVisionDialog(unittest.TestCase):
         self.assertEqual(st_bar.canvas_offset, (0, bar_h))
         self.assertEqual(st_bar.dialog.buttons["Start"].y, native_start.y + bar_h)
 
+    def test_rules_start_dialog_with_protruding_right_sidebar_border(self) -> None:
+        """MV1 right-hand nav sidebar outside the modal must not shadow the true modal border."""
+        base = Image.open(UX / "rules-start-dialog.png").convert("RGB")
+        native = self.reader.read(base)
+        modal = native.dialog.modal_rect
+        assert modal is not None
+        native_start = native.dialog.buttons["Start"]
+
+        # Simulate MV1's two-column right sidebar protruding outside modal.x + modal.w
+        # (with both gray vertical border lines at ~95% width and bright sidebar cells
+        # visible behind the translucent right interior margin).
+        mod = base.copy()
+        draw = ImageDraw.Draw(mod)
+        w, h = mod.size
+        sb_x0 = modal.x + modal.w + 1
+        sb_x1 = int(w * 0.948)
+        sb_y0 = int(h * 0.24)
+        sb_y1 = int(h * 0.76)
+        draw.rectangle((sb_x0, sb_y0, sb_x1, sb_y1), outline=(145, 145, 145), width=4)
+        for i in range(1, 7):
+            yy = sb_y0 + (sb_y1 - sb_y0) * i // 7
+            draw.line((sb_x0, yy, sb_x1, yy), fill=(240, 240, 240), width=3)
+        # Tint the right interior margin where translucent yellow MV1 nav glyphs sit behind the modal
+        draw.rectangle(
+            (int(modal.x + modal.w * 0.95), int(modal.y + modal.h * 0.45), modal.x + modal.w - 8, int(modal.y + modal.h * 0.82)),
+            fill=(78, 78, 45),
+        )
+
+        for sz in [None, (1024, 584), (1280, 720), (1920, 1080)]:
+            im = mod if sz is None else mod.resize(sz, Image.Resampling.LANCZOS)
+            with self.subTest(size=sz or mod.size):
+                self.assertTrue(has_modal_dialog(im))
+                st = self.reader.read(im)
+                self.assertEqual(st.status, GameStatus.RULES_START)
+                self.assertEqual(st.dialog.kind, DialogKind.RULES_START)
+                self.assertIn("Start", st.dialog.buttons)
+                self.assertIsNotNone(st.dialog.close_button)
+                if sz is None:
+                    self.assertAlmostEqual(st.dialog.buttons["Start"].center[0], native_start.center[0], delta=4)
+                    self.assertAlmostEqual(st.dialog.buttons["Start"].center[1], native_start.center[1], delta=4)
+
     def test_rule_combo_dialog_native_and_rescaled(self) -> None:
         base = Image.open(UX / "rules-combo-dialog.png").convert("RGB")
         self.assertEqual(detect_menu(base).kind, MenuScreenKind.UNKNOWN)

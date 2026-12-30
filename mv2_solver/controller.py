@@ -31,6 +31,9 @@ from mv2_solver.vision.reader import ScreenReader
 
 logger = logging.getLogger(__name__)
 
+FAILURE_REPORT_START = ">" * 60
+FAILURE_REPORT_END = "<" * 60
+
 
 class GameBackend(Protocol):
     """Abstraction over Win32 capture/input for easy offline testing."""
@@ -87,6 +90,7 @@ class RunResult:
     moves_executed: list[Move] = field(default_factory=list)
     last_state: GameState | None = None
     message: str = ""
+    failure_report: str | None = None
 
 
 def _images_differ(a: Image.Image, b: Image.Image) -> bool:
@@ -182,6 +186,136 @@ def _button_for_action(action: Action) -> str:
     return "left"
 
 
+def _move_belief(action: Action) -> str:
+    if action == Action.REVEAL:
+        return "EMPTY (safe)"
+    if action == Action.FLAG:
+        return "MINE"
+    if action == Action.SECONDARY_LOCK:
+        return "SECONDARY LOCK (match)"
+    if action == Action.SECONDARY_REJECT:
+        return "SECONDARY REJECT (non-match)"
+    return action.value
+
+
+def _format_move_detail(mv: Move) -> str:
+    return (
+        f"({mv.row}, {mv.col}) on {mv.board_target} board — "
+        f"believed {_move_belief(mv.action)} "
+        f"[action={mv.action.value}, button={_button_for_action(mv.action)}, reason={mv.reason!r}]"
+    )
+
+
+def _format_coloring(board: Board) -> list[str]:
+    if not any(cell.colored for row in board.cells for cell in row):
+        return []
+    for p in (0, 1):
+        if all(
+            cell.colored == ((r + c) % 2 == p)
+            for r, row in enumerate(board.cells)
+            for c, cell in enumerate(row)
+        ):
+            parity_label = "colored" if p == 0 else "uncolored"
+            return [f"Coloring: checkerboard ((0, 0) is {parity_label})"]
+    lines = ["Coloring ('#'=colored, '.'=uncolored):"]
+    for row in board.cells:
+        lines.append("".join("#" if cell.colored else "." for cell in row))
+    return lines
+
+
+def _format_board_section(label: str, state: GameState | None) -> list[str]:
+    if state is None or state.board is None:
+        return [f"{label}: <unavailable>"]
+    b = state.board
+    hud = state.hud
+    lines = [
+        f"{label} ({b.rows}x{b.cols}, rem_mines={hud.remaining_mines}/{hud.total_mines}, rem_cells={hud.remaining_cells}):",
+        b.to_ascii(),
+    ]
+    lines.extend(_format_coloring(b))
+    if state.secondary_board is not None:
+        sb = state.secondary_board
+        lines.append(f"{label} secondary ({sb.rows}x{sb.cols}):")
+        lines.append(sb.to_ascii())
+    return lines
+
+
+def format_failure_report(
+    *,
+    outcome: str,
+    message: str,
+    mode: str,
+    puzzle_steps: int,
+    current_state: GameState | None,
+    initial_state: GameState | None,
+    final_board_state: GameState | None,
+    clicked_moves: list[Move],
+    puzzle_moves: list[tuple[int, Move]],
+) -> str:
+    """Format a delimited diagnostic report for puzzle failures or stalls."""
+    puzzle_id = "<unknown>"
+    for st in (current_state, final_board_state, initial_state):
+        if st is not None and st.hud.puzzle_id:
+            puzzle_id = st.hud.puzzle_id
+            break
+
+    hud = None
+    for st in (final_board_state, current_state, initial_state):
+        if st is not None and st.hud.rules:
+            hud = st.hud
+            break
+    if hud is None:
+        for st in (current_state, final_board_state, initial_state):
+            if st is not None:
+                hud = st.hud
+                break
+
+    lines = [
+        FAILURE_REPORT_START,
+        f"FAILURE REPORT ({outcome})",
+        f"Message:    {message}",
+    ]
+    if current_state is not None and current_state.dialog.header_text:
+        lines.append(f"Dialog:     {current_state.dialog.header_text}")
+    lines.append(f"Puzzle ID:  {puzzle_id}")
+    if hud is not None:
+        lines.append(
+            f"Rules:      {[r.value for r in hud.rules]} (coloring={hud.has_coloring})"
+        )
+        lines.append(
+            f"Mines/Grid: total={hud.total_mines} grid_spec={hud.grid_spec} "
+            f"mode={mode} puzzle_steps={puzzle_steps}"
+        )
+    else:
+        lines.append(f"Mines/Grid: total=None grid_spec=None mode={mode} puzzle_steps={puzzle_steps}")
+
+    if len(clicked_moves) == 1:
+        lines.append("Clicked space:")
+        lines.append(f"  {_format_move_detail(clicked_moves[0])}")
+    elif len(clicked_moves) > 1:
+        lines.append("Clicked spaces (batch step — one of these triggered the error):")
+        for idx, mv in enumerate(clicked_moves, start=1):
+            lines.append(f"  {idx}. {_format_move_detail(mv)}")
+    else:
+        lines.append("Clicked space: <none>")
+
+    lines.extend(_format_board_section("Initial board", initial_state))
+    final_label = (
+        "Final board (last observed before failure)"
+        if current_state is not None and current_state.board is None and final_board_state is not None
+        else "Final board"
+    )
+    lines.extend(_format_board_section(final_label, final_board_state))
+
+    if puzzle_moves:
+        lines.append(f"Puzzle move history ({len(puzzle_moves)} move(s)):")
+        for step_no, mv in puzzle_moves:
+            lines.append(f"  Step {step_no}: {_format_move_detail(mv)}")
+
+    lines.append(FAILURE_REPORT_END)
+    return "\n".join(lines)
+
+
 class SolverController:
     """Runs the capture -> parse -> solve -> click -> verify loop."""
 
@@ -257,6 +391,33 @@ class SolverController:
         im.save(out)
         logger.info("Saved debug screenshot to %s", out)
 
+    def _emit_failure_report(
+        self,
+        *,
+        outcome: str,
+        message: str,
+        mode: str,
+        puzzle_steps: int,
+        current_state: GameState | None,
+        initial_state: GameState | None,
+        final_board_state: GameState | None,
+        clicked_moves: list[Move],
+        puzzle_moves: list[tuple[int, Move]],
+    ) -> str:
+        report = format_failure_report(
+            outcome=outcome,
+            message=message,
+            mode=mode,
+            puzzle_steps=puzzle_steps,
+            current_state=current_state,
+            initial_state=initial_state,
+            final_board_state=final_board_state,
+            clicked_moves=clicked_moves,
+            puzzle_moves=puzzle_moves,
+        )
+        logger.error("\n%s", report)
+        return report
+
     def run(
         self,
         mode: str = "single",
@@ -292,6 +453,10 @@ class SolverController:
         while True:
             prev_board: Board | None = None
             prev_sec_board: Board | None = None
+            initial_state: GameState | None = None
+            prev_board_state: GameState | None = None
+            puzzle_moves: list[tuple[int, Move]] = []
+            last_step_moves: list[Move] = []
             puzzle_steps = 0
             puzzle_start_perfect_clears: int | None = None
 
@@ -642,8 +807,18 @@ class SolverController:
                         message="Level solved (0/0 remaining, Next button highlighted).",
                     )
                 if state.status == GameStatus.FAILURE:
-                    if prev_board is not None:
-                        logger.info("Last board before failure:\n%s", prev_board.to_ascii())
+                    msg = "Failure dialog detected (clicked a mine)."
+                    report = self._emit_failure_report(
+                        outcome="FAILURE",
+                        message=msg,
+                        mode=mode,
+                        puzzle_steps=puzzle_steps,
+                        current_state=state,
+                        initial_state=initial_state,
+                        final_board_state=prev_board_state,
+                        clicked_moves=last_step_moves,
+                        puzzle_moves=puzzle_moves,
+                    )
                     self._save_debug(debug_dir, im, "failure")
                     return RunResult(
                         outcome="FAILURE",
@@ -651,10 +826,23 @@ class SolverController:
                         puzzles_cleared=puzzles_cleared,
                         moves_executed=executed,
                         last_state=state,
-                        message="Failure dialog detected (clicked a mine).",
+                        message=msg,
+                        failure_report=report,
                     )
 
                 if state.board is None or state.board.geometry is None:
+                    msg = "Could not detect game board in screenshot."
+                    report = self._emit_failure_report(
+                        outcome="ERROR",
+                        message=msg,
+                        mode=mode,
+                        puzzle_steps=puzzle_steps,
+                        current_state=state,
+                        initial_state=initial_state,
+                        final_board_state=prev_board_state,
+                        clicked_moves=[],
+                        puzzle_moves=puzzle_moves,
+                    )
                     self._save_debug(debug_dir, im, "no_board")
                     return RunResult(
                         outcome="ERROR",
@@ -662,7 +850,8 @@ class SolverController:
                         puzzles_cleared=puzzles_cleared,
                         moves_executed=executed,
                         last_state=state,
-                        message="Could not detect game board in screenshot.",
+                        message=msg,
+                        failure_report=report,
                     )
 
                 consecutive_next_clicks = 0
@@ -736,12 +925,27 @@ class SolverController:
                                 state.hud.remaining_mines,
                                 state.hud.remaining_cells,
                             )
+                if initial_state is None:
+                    initial_state = state
                 prev_board = state.board
                 prev_sec_board = state.secondary_board
+                prev_board_state = state
 
                 try:
                     moves = self.solver.find_forced_moves(state, find_all=True)
                 except SolverError as exc:
+                    msg = str(exc)
+                    report = self._emit_failure_report(
+                        outcome="ERROR",
+                        message=msg,
+                        mode=mode,
+                        puzzle_steps=puzzle_steps,
+                        current_state=state,
+                        initial_state=initial_state,
+                        final_board_state=state,
+                        clicked_moves=[],
+                        puzzle_moves=puzzle_moves,
+                    )
                     self._save_debug(debug_dir, im, "solver_error")
                     return RunResult(
                         outcome="ERROR",
@@ -749,10 +953,23 @@ class SolverController:
                         puzzles_cleared=puzzles_cleared,
                         moves_executed=executed,
                         last_state=state,
-                        message=str(exc),
+                        message=msg,
+                        failure_report=report,
                     )
 
                 if not moves:
+                    msg = "No deterministically forced moves found (refusing to guess)."
+                    report = self._emit_failure_report(
+                        outcome="STUCK",
+                        message=msg,
+                        mode=mode,
+                        puzzle_steps=puzzle_steps,
+                        current_state=state,
+                        initial_state=initial_state,
+                        final_board_state=state,
+                        clicked_moves=[],
+                        puzzle_moves=puzzle_moves,
+                    )
                     self._save_debug(debug_dir, im, "stuck")
                     return RunResult(
                         outcome="STUCK",
@@ -760,7 +977,8 @@ class SolverController:
                         puzzles_cleared=puzzles_cleared,
                         moves_executed=executed,
                         last_state=state,
-                        message="No deterministically forced moves found (refusing to guess).",
+                        message=msg,
+                        failure_report=report,
                     )
 
                 total_steps += 1
@@ -777,6 +995,7 @@ class SolverController:
                     )
 
                 to_run = moves[:1] if mode == "single" else moves
+                last_step_moves = []
                 prev_im = im
                 for mv in to_run:
                     if self.backend.should_abort():
@@ -794,13 +1013,26 @@ class SolverController:
                         else state.board
                     )
                     if target_board is None or target_board.geometry is None:
+                        msg = f"Missing geometry for target board {mv.board_target!r}."
+                        report = self._emit_failure_report(
+                            outcome="ERROR",
+                            message=msg,
+                            mode=mode,
+                            puzzle_steps=puzzle_steps,
+                            current_state=state,
+                            initial_state=initial_state,
+                            final_board_state=state,
+                            clicked_moves=[mv],
+                            puzzle_moves=puzzle_moves,
+                        )
                         return RunResult(
                             outcome="ERROR",
                             steps=total_steps,
                             puzzles_cleared=puzzles_cleared,
                             moves_executed=executed,
                             last_state=state,
-                            message=f"Missing geometry for target board {mv.board_target!r}.",
+                            message=msg,
+                            failure_report=report,
                         )
                     cx, cy = target_board.geometry.cell_center(mv.row, mv.col)
                     btn = _button_for_action(mv.action)
@@ -817,6 +1049,8 @@ class SolverController:
                     )
                     self.backend.click(cx, cy, btn)
                     executed.append(mv)
+                    last_step_moves.append(mv)
+                    puzzle_moves.append((puzzle_steps, mv))
                     if click_delay > 0:
                         time.sleep(click_delay)
 
@@ -828,13 +1062,26 @@ class SolverController:
                         break
                     time.sleep(0.05)
             else:
+                msg = f"Reached max_steps={max_steps}."
+                report = self._emit_failure_report(
+                    outcome="MAX_STEPS",
+                    message=msg,
+                    mode=mode,
+                    puzzle_steps=puzzle_steps,
+                    current_state=last_state,
+                    initial_state=initial_state,
+                    final_board_state=prev_board_state,
+                    clicked_moves=[],
+                    puzzle_moves=puzzle_moves,
+                )
                 return RunResult(
                     outcome="MAX_STEPS",
                     steps=total_steps,
                     puzzles_cleared=puzzles_cleared,
                     moves_executed=executed,
                     last_state=last_state,
-                    message=f"Reached max_steps={max_steps}.",
+                    message=msg,
+                    failure_report=report,
                 )
 
     def _capture_menu_state(

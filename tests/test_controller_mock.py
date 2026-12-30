@@ -11,8 +11,13 @@ from unittest import mock
 from PIL import Image
 
 from mv2_solver.cli import build_parser
-from mv2_solver.controller import SolverController
+from mv2_solver.controller import (
+    FAILURE_REPORT_END,
+    FAILURE_REPORT_START,
+    SolverController,
+)
 from mv2_solver.models import (
+    Action,
     Board,
     Cell,
     CellState,
@@ -22,6 +27,7 @@ from mv2_solver.models import (
     GameStatus,
     GridGeometry,
     HudInfo,
+    Move,
     Rect,
     RuleId,
 )
@@ -307,9 +313,18 @@ class TestControllerMock(unittest.TestCase):
 
         backend = _StaticFailBackend()
         ctrl = SolverController(backend=backend)
-        result = ctrl.run(mode="single", click_delay=0.0)
+        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+            result = ctrl.run(mode="single", click_delay=0.0)
         self.assertEqual(result.outcome, "FAILURE")
         self.assertEqual(backend.clicks, 0)
+        self.assertIsNotNone(result.failure_report)
+        report = result.failure_report or ""
+        self.assertTrue(report.startswith(FAILURE_REPORT_START))
+        self.assertTrue(report.endswith(FAILURE_REPORT_END))
+        self.assertIn("FAILURE REPORT (FAILURE)", report)
+        self.assertIn("Puzzle ID:  [2F][@c]5x5-10-354", report)
+        self.assertIn("You clicked a mine!", report)
+        self.assertIn(report, "\n".join(logs.output))
 
     def test_cli_parser_solve_count_and_solve_to(self) -> None:
         parser = build_parser()
@@ -833,6 +848,228 @@ class TestControllerMock(unittest.TestCase):
         self.assertGreater(backend.sec_left_clicks, 0)
         self.assertGreater(backend.sec_right_clicks, 0)
         self.assertGreater(backend.pri_clicks, 0)
+
+    def test_failure_report_on_wrong_reveal_single_mode(self) -> None:
+        geom = GridGeometry(2, 2, [0, 100, 200], [0, 100, 200])
+        init_cells = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.UNREVEALED)],
+            [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED)],
+        ]
+        step2_cells = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.CLUE, clue_value=1)],
+            [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED)],
+        ]
+        hud1 = HudInfo(rules=[RuleId.R2G], total_mines=8, remaining_mines=8, remaining_cells=3, puzzle_id="[2G]5x5-8-123")
+        hud2 = HudInfo(rules=[RuleId.R2G], total_mines=8, remaining_mines=8, remaining_cells=2, puzzle_id="[2G]5x5-8-123")
+        states = [
+            GameState(GameStatus.PLAYING, DialogInfo(), hud1, board=Board(2, 2, init_cells, geometry=geom)),
+            GameState(GameStatus.PLAYING, DialogInfo(), hud2, board=Board(2, 2, step2_cells, geometry=geom)),
+            GameState(GameStatus.FAILURE, DialogInfo(DialogKind.FAILURE, header_text="You clicked a mine!"), HudInfo(puzzle_id="[2G]5x5-8-123")),
+        ]
+        idx = [0]
+
+        class _ScriptedBackend:
+            def capture(self) -> Image.Image:
+                c = idx[0] * 40
+                return Image.new("RGB", (200, 200), (c, c, c))
+
+            def click(self, _x: int, _y: int, _b: str) -> None:
+                idx[0] += 1
+
+            def should_abort(self) -> bool:
+                return False
+
+        class _ScriptedReader:
+            def read(self, _im: Image.Image) -> GameState:
+                return states[min(idx[0], len(states) - 1)]
+
+        class _ScriptedSolver:
+            def find_forced_moves(self, _st: GameState, find_all: bool = True) -> list[Move]:
+                if idx[0] == 0:
+                    return [Move(0, 1, Action.REVEAL, reason="step1")]
+                return [Move(1, 1, Action.REVEAL, reason="bad deduction")]
+
+        ctrl = SolverController(backend=_ScriptedBackend(), reader=_ScriptedReader(), solver=_ScriptedSolver())  # type: ignore[arg-type]
+        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+            result = ctrl.run(mode="single", click_delay=0.0, frame_wait_timeout=0.0)
+        self.assertEqual(result.outcome, "FAILURE")
+        report = result.failure_report or ""
+        self.assertTrue(report.startswith(FAILURE_REPORT_START))
+        self.assertTrue(report.endswith(FAILURE_REPORT_END))
+        self.assertIn("FAILURE REPORT (FAILURE)", report)
+        self.assertIn("Puzzle ID:  [2G]5x5-8-123", report)
+        self.assertIn("Initial board (2x2, rem_mines=8/8, rem_cells=3):", report)
+        self.assertIn("Final board (last observed before failure) (2x2, rem_mines=8/8, rem_cells=2):", report)
+        self.assertIn("(1, 1) on primary board — believed EMPTY (safe)", report)
+        self.assertIn("action=REVEAL", report)
+        self.assertIn("Step 1: (0, 1)", report)
+        self.assertIn(report, "\n".join(logs.output))
+
+    def test_failure_report_on_wrong_flag_single_mode(self) -> None:
+        geom = GridGeometry(2, 2, [0, 100, 200], [0, 100, 200])
+        cells = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.UNREVEALED)],
+            [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED)],
+        ]
+        hud = HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=1, remaining_cells=3, puzzle_id="[V]2x2-1-77")
+        states = [
+            GameState(GameStatus.PLAYING, DialogInfo(), hud, board=Board(2, 2, cells, geometry=geom)),
+            GameState(GameStatus.FAILURE, DialogInfo(DialogKind.FAILURE, header_text="You flagged a safe cell!"), HudInfo(puzzle_id="[V]2x2-1-77")),
+        ]
+        idx = [0]
+
+        class _ScriptedBackend:
+            def capture(self) -> Image.Image:
+                c = idx[0] * 50
+                return Image.new("RGB", (200, 200), (c, c, c))
+
+            def click(self, _x: int, _y: int, _b: str) -> None:
+                idx[0] += 1
+
+            def should_abort(self) -> bool:
+                return False
+
+        class _ScriptedReader:
+            def read(self, _im: Image.Image) -> GameState:
+                return states[min(idx[0], len(states) - 1)]
+
+        class _ScriptedSolver:
+            def find_forced_moves(self, _st: GameState, find_all: bool = True) -> list[Move]:
+                return [Move(1, 0, Action.FLAG, reason="wrong mine")]
+
+        ctrl = SolverController(backend=_ScriptedBackend(), reader=_ScriptedReader(), solver=_ScriptedSolver())  # type: ignore[arg-type]
+        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+            result = ctrl.run(mode="single", click_delay=0.0, frame_wait_timeout=0.0)
+        self.assertEqual(result.outcome, "FAILURE")
+        report = result.failure_report or ""
+        self.assertIn("(1, 0) on primary board — believed MINE", report)
+        self.assertIn("action=FLAG", report)
+        self.assertIn("Puzzle ID:  [V]2x2-1-77", report)
+        self.assertIn(report, "\n".join(logs.output))
+
+    def test_failure_report_on_batch_mode_failure(self) -> None:
+        geom = GridGeometry(2, 2, [0, 100, 200], [0, 100, 200])
+        cells = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.UNREVEALED)],
+            [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED)],
+        ]
+        hud = HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=1, remaining_cells=3, puzzle_id="[V]2x2-1-88")
+        states = [
+            GameState(GameStatus.PLAYING, DialogInfo(), hud, board=Board(2, 2, cells, geometry=geom)),
+            GameState(GameStatus.FAILURE, DialogInfo(DialogKind.FAILURE, header_text="You clicked a mine!"), HudInfo(puzzle_id="[V]2x2-1-88")),
+        ]
+        done = [False]
+
+        class _ScriptedBackend:
+            def capture(self) -> Image.Image:
+                c = 100 if done[0] else 0
+                return Image.new("RGB", (200, 200), (c, c, c))
+
+            def click(self, _x: int, _y: int, _b: str) -> None:
+                done[0] = True
+
+            def should_abort(self) -> bool:
+                return False
+
+        class _ScriptedReader:
+            def read(self, _im: Image.Image) -> GameState:
+                return states[1 if done[0] else 0]
+
+        class _ScriptedSolver:
+            def find_forced_moves(self, _st: GameState, find_all: bool = True) -> list[Move]:
+                return [
+                    Move(0, 1, Action.REVEAL, reason="batch safe"),
+                    Move(1, 0, Action.FLAG, reason="batch mine"),
+                ]
+
+        ctrl = SolverController(backend=_ScriptedBackend(), reader=_ScriptedReader(), solver=_ScriptedSolver())  # type: ignore[arg-type]
+        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+            result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.0)
+        self.assertEqual(result.outcome, "FAILURE")
+        report = result.failure_report or ""
+        self.assertIn("Clicked spaces (batch step", report)
+        self.assertIn("1. (0, 1) on primary board — believed EMPTY (safe)", report)
+        self.assertIn("2. (1, 0) on primary board — believed MINE", report)
+        self.assertIn(report, "\n".join(logs.output))
+
+    def test_failure_report_on_stuck(self) -> None:
+        geom = GridGeometry(2, 2, [0, 100, 200], [0, 100, 200])
+        cells = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.UNREVEALED)],
+            [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED)],
+        ]
+        hud = HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=1, remaining_cells=3, puzzle_id="[V]2x2-1-99")
+        st = GameState(GameStatus.PLAYING, DialogInfo(), hud, board=Board(2, 2, cells, geometry=geom))
+
+        class _StaticBackend:
+            def capture(self) -> Image.Image:
+                return Image.new("RGB", (200, 200), (0, 0, 0))
+
+            def click(self, _x: int, _y: int, _b: str) -> None:
+                raise AssertionError("Should not click when stuck")
+
+            def should_abort(self) -> bool:
+                return False
+
+        class _StaticReader:
+            def read(self, _im: Image.Image) -> GameState:
+                return st
+
+        class _EmptySolver:
+            def find_forced_moves(self, _st: GameState, find_all: bool = True) -> list[Move]:
+                return []
+
+        ctrl = SolverController(backend=_StaticBackend(), reader=_StaticReader(), solver=_EmptySolver())  # type: ignore[arg-type]
+        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+            result = ctrl.run(mode="single", click_delay=0.0)
+        self.assertEqual(result.outcome, "STUCK")
+        report = result.failure_report or ""
+        self.assertTrue(report.startswith(FAILURE_REPORT_START))
+        self.assertTrue(report.endswith(FAILURE_REPORT_END))
+        self.assertIn("FAILURE REPORT (STUCK)", report)
+        self.assertIn("Puzzle ID:  [V]2x2-1-99", report)
+        self.assertIn("Clicked space: <none>", report)
+        self.assertIn("Initial board (2x2", report)
+        self.assertIn("Final board (2x2", report)
+        self.assertIn(report, "\n".join(logs.output))
+
+    def test_failure_report_on_solver_error(self) -> None:
+        geom = GridGeometry(2, 2, [0, 100, 200], [0, 100, 200])
+        cells = [
+            [Cell(0, 0, CellState.UNKNOWN, raw_text="X"), Cell(0, 1, CellState.UNREVEALED)],
+            [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED)],
+        ]
+        hud = HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=1, remaining_cells=3, puzzle_id="[V]2x2-1-101")
+        st = GameState(GameStatus.PLAYING, DialogInfo(), hud, board=Board(2, 2, cells, geometry=geom))
+
+        class _StaticBackend:
+            def capture(self) -> Image.Image:
+                return Image.new("RGB", (200, 200), (0, 0, 0))
+
+            def click(self, _x: int, _y: int, _b: str) -> None:
+                raise AssertionError("Should not click on solver error")
+
+            def should_abort(self) -> bool:
+                return False
+
+        class _StaticReader:
+            def read(self, _im: Image.Image) -> GameState:
+                return st
+
+        ctrl = SolverController(backend=_StaticBackend(), reader=_StaticReader())  # type: ignore[arg-type]
+        with self.assertLogs("mv2_solver.controller", level="ERROR") as logs:
+            result = ctrl.run(mode="single", click_delay=0.0)
+        self.assertEqual(result.outcome, "ERROR")
+        report = result.failure_report or ""
+        self.assertTrue(report.startswith(FAILURE_REPORT_START))
+        self.assertTrue(report.endswith(FAILURE_REPORT_END))
+        self.assertIn("FAILURE REPORT (ERROR)", report)
+        self.assertIn("Unrecognized cell at (0, 0)", report)
+        self.assertIn("Puzzle ID:  [V]2x2-1-101", report)
+        self.assertIn("Clicked space: <none>", report)
+        self.assertIn("Initial board (2x2", report)
+        self.assertIn("Final board (2x2", report)
+        self.assertIn(report, "\n".join(logs.output))
 
 
 if __name__ == "__main__":

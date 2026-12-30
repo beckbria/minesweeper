@@ -201,7 +201,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_solve = sub.add_parser("solve", help="Run the live solver against the Windows game window")
     p_solve.add_argument("--dry-run", action="store_true", help="Deduce moves without clicking")
-    p_solve.add_argument("--mode", choices=["single", "batch"], default="single")
+    p_solve.add_argument("--mode", choices=["single", "batch"], default="batch")
     p_solve.add_argument("--click-delay", type=float, default=0.15)
     p_solve.add_argument("--max-steps", type=int, default=200)
     p_solve.add_argument("--debug-dir", default=None)

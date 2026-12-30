@@ -437,7 +437,7 @@ class SolverController:
 
     def run(
         self,
-        mode: str = "single",
+        mode: str = "batch",
         dry_run: bool = False,
         click_delay: float = 0.15,
         max_steps: int = 200,
@@ -1243,7 +1243,7 @@ class SolverController:
 
     def run_autocomplete(
         self,
-        mode: str = "single",
+        mode: str = "batch",
         dry_run: bool = False,
         click_delay: float = 0.15,
         max_steps: int = 200,

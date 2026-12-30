@@ -45,7 +45,7 @@ python -m mv2_solver solve --caption "Minesweeper Variants" --dry-run
 # Single-move mode (clicks one safe move at a time, then re-reads)
 python -m mv2_solver solve --mode single
 
-# Batch mode (executes all currently provable moves per screenshot)
+# Batch mode (default; executes all currently provable moves per screenshot)
 python -m mv2_solver solve --mode batch --click-delay 0.15 --debug-dir debug_caps
 
 # Perfect-clear 3 puzzles in a row (clicks "Next Level" and waits 2s between puzzles)

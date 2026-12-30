@@ -328,6 +328,8 @@ class TestControllerMock(unittest.TestCase):
 
     def test_cli_parser_solve_count_and_solve_to(self) -> None:
         parser = build_parser()
+        self.assertEqual(parser.parse_args(["solve"]).mode, "batch")
+        self.assertEqual(parser.parse_args(["solve", "--mode", "single"]).mode, "single")
         for flag in ("--solve-count", "--solve_count"):
             for val in ("1", "20"):
                 args = parser.parse_args(["solve", flag, val])

@@ -2,13 +2,44 @@
 
 from __future__ import annotations
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from mv_solver.models import GridGeometry
 
+# Game viewport is always a centered 16:9 landscape rectangle (Godot `keep` aspect).
+_CANVAS_ASPECT = 16.0 / 9.0
+_LETTERBOX_MAX_ASPECT = 1.72
+_PILLARBOX_MIN_ASPECT = 1.82
+
+
+def _nonblack_pixel_count(
+    rgb: Image.Image, box: tuple[int, int, int, int], thresh: int = 25
+) -> int:
+    x0, y0, x1, y1 = box
+    if x1 <= x0 or y1 <= y0:
+        return 0
+    crop = rgb.crop(box)
+    r, g, b = crop.split()
+    mx = ImageChops.lighter(ImageChops.lighter(r, g), b)
+    hist = mx.histogram()
+    return sum(hist[thresh + 1 :])
+
+
+def _is_empty_black_region(
+    rgb: Image.Image,
+    box: tuple[int, int, int, int],
+    thresh: int = 25,
+    max_nonblack_frac: float = 0.003,
+) -> bool:
+    x0, y0, x1, y1 = box
+    area = max(0, x1 - x0) * max(0, y1 - y0)
+    if area == 0:
+        return True
+    return _nonblack_pixel_count(rgb, box, thresh=thresh) <= area * max_nonblack_frac
+
 
 def normalize_canvas(im: Image.Image) -> tuple[Image.Image, int, int]:
-    """Trim any full-width non-black top window title bar (e.g., windowed mode).
+    """Trim top window title bars and empty black letterbox/pillarbox regions.
 
     Returns (cropped_rgb_image, offset_x, offset_y) where offset shifts cropped
     coordinates back into the original screenshot coordinate frame.
@@ -32,8 +63,40 @@ def normalize_canvas(im: Image.Image) -> tuple[Image.Image, int, int]:
         else:
             break
     if top_trim > 0:
-        return rgb.crop((0, top_trim, w, h)), 0, top_trim
-    return rgb, 0, 0
+        rgb = rgb.crop((0, top_trim, w, h))
+        w, h = rgb.size
+
+    off_x = 0
+    off_y = top_trim
+
+    if w > 0 and h > 0:
+        aspect = w / h
+        if aspect < _LETTERBOX_MAX_ASPECT:
+            target_h = int(round(w / _CANVAS_ASPECT))
+            if 0 < target_h < h:
+                y0 = (h - target_h) // 2
+                y1 = y0 + target_h
+                if (
+                    _is_empty_black_region(rgb, (0, 0, w, y0))
+                    and _is_empty_black_region(rgb, (0, y1, w, h))
+                    and _nonblack_pixel_count(rgb, (0, y0, w, y1)) > 0
+                ):
+                    rgb = rgb.crop((0, y0, w, y1))
+                    off_y += y0
+        elif aspect > _PILLARBOX_MIN_ASPECT:
+            target_w = int(round(h * _CANVAS_ASPECT))
+            if 0 < target_w < w:
+                x0 = (w - target_w) // 2
+                x1 = x0 + target_w
+                if (
+                    _is_empty_black_region(rgb, (0, 0, x0, h))
+                    and _is_empty_black_region(rgb, (x1, 0, w, h))
+                    and _nonblack_pixel_count(rgb, (x0, 0, x1, h)) > 0
+                ):
+                    rgb = rgb.crop((x0, 0, x1, h))
+                    off_x += x0
+
+    return rgb, off_x, off_y
 
 
 def _group_centers(indices: list[int], max_gap: int = 3) -> list[int]:

@@ -1010,6 +1010,82 @@ class TestMV1MultiRulePlaythrough(unittest.TestCase):
         self.assertTrue(v_cons.propagate(st_v))
         self.assertEqual(st_v.vals[1 * 3 + 2], MINE)
 
+    def test_o_8x8_26_12362_regression_and_2x2_checkerboard(self) -> None:
+        """Regression for [O]8x8-26-12362! and Jordan-curve 2x2 checkerboard propagation."""
+        import time
+
+        # 1. Unit tests for 2x2 checkerboard prohibition in Outside [O]
+        o_cons = OutsideOConstraint(4, 4)
+        st1 = SolverState(4, 4)
+        st1.assign(1 * 4 + 1, SAFE)
+        st1.assign(2 * 4 + 2, SAFE)
+        st1.assign(1 * 4 + 2, MINE)
+        self.assertTrue(o_cons.propagate(st1))
+        self.assertEqual(st1.vals[2 * 4 + 1], SAFE)
+
+        st2 = SolverState(4, 4)
+        st2.assign(1 * 4 + 1, MINE)
+        st2.assign(2 * 4 + 2, MINE)
+        st2.assign(1 * 4 + 2, SAFE)
+        self.assertTrue(o_cons.propagate(st2))
+        self.assertEqual(st2.vals[2 * 4 + 1], MINE)
+
+        st_bad = SolverState(4, 4)
+        st_bad.assign(1 * 4 + 1, SAFE)
+        st_bad.assign(2 * 4 + 2, SAFE)
+        st_bad.assign(1 * 4 + 2, MINE)
+        st_bad.assign(2 * 4 + 1, MINE)
+        self.assertFalse(o_cons.propagate(st_bad))
+
+        # 2. Exact [O]8x8-26-12362! board from stuck failure report
+        rows, cols = 8, 8
+        cells = [[Cell(r, c, CellState.UNREVEALED) for c in range(cols)] for r in range(rows)]
+        cells[0][0] = Cell(0, 0, CellState.HIDDEN_CLUE, raw_text="?")
+        cells[2][0] = Cell(2, 0, CellState.CLUE, clue_value=1, raw_text="1")
+        cells[6][3] = Cell(6, 3, CellState.CLUE, clue_value=4, raw_text="4")
+        cells[6][4] = Cell(6, 4, CellState.CLUE, clue_value=4, raw_text="4")
+        cells[7][3] = Cell(7, 3, CellState.CLUE, clue_value=2, raw_text="2")
+        cells[7][5] = Cell(7, 5, CellState.HIDDEN_CLUE, raw_text="?")
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.O],
+                total_mines=26,
+                remaining_mines=26,
+                remaining_cells=58,
+                puzzle_id="[O]8x8-26-12362!",
+            ),
+            board=Board(rows, cols, cells),
+        )
+        solver = SolverEngine()
+        t0 = time.monotonic()
+        moves = solver.find_forced_moves(gs, find_all=True)
+        dt = time.monotonic() - t0
+        self.assertLess(dt, 1.0)
+        got = {(m.row, m.col, m.action) for m in moves}
+        expected = {
+            (5, 3, Action.FLAG),
+            (5, 4, Action.FLAG),
+            (5, 5, Action.FLAG),
+            (7, 2, Action.FLAG),
+            (7, 4, Action.FLAG),
+            (5, 2, Action.REVEAL),
+            (6, 2, Action.REVEAL),
+            (6, 5, Action.REVEAL),
+        }
+        self.assertEqual(got, expected)
+
+        # Verify every move is mathematically proven UNSAT under its opposite
+        sstate, cons = solver._init_state(gs)
+        for mv in moves:
+            alt = SAFE if mv.action == Action.FLAG else MINE
+            w, to = solver.solve_feasibility_full(
+                sstate, cons, assumptions=[(mv.row * cols + mv.col, alt)]
+            )
+            self.assertFalse(to)
+            self.assertIsNone(w, f"Move {mv} had counterexample witness!")
+
 
 if __name__ == "__main__":
     unittest.main()

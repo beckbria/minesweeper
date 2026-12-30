@@ -218,6 +218,12 @@ class OutsideOConstraint(RuleConstraint):
         for b in self.border_list:
             b_mask |= 1 << b
         self.border_mask: int = b_mask
+        tl_mask = 0
+        for r in range(rows - 1):
+            base = r * cols
+            for c in range(cols - 1):
+                tl_mask |= 1 << (base + c)
+        self.tl_mask: int = tl_mask
 
     def propagate(self, state: SolverState) -> bool:
         n = state.n
@@ -225,6 +231,40 @@ class OutsideOConstraint(RuleConstraint):
             return True
         vals = state.vals
         neigh4 = state.neigh4
+
+        # 0. Planar topology invariant (Jordan Curve Theorem):
+        #    Since SAFE cells form one 4-connected component and MINE cells all 4-connect
+        #    to the exterior border, no 2x2 checkerboard (`S M / M S` or `M S / S M`) can
+        #    ever occur in a valid `[O]` board. Enforce in O(1) bitops across all 2x2 blocks.
+        tl = self.tl_mask
+        if tl:
+            cols = self.cols
+            sm = state.safe_mask
+            mm = state.mine_mask
+            um = state.all_mask ^ sm ^ mm
+            a_s, b_s, c_s, d_s = sm, sm >> 1, sm >> cols, sm >> (cols + 1)
+            a_m, b_m, c_m, d_m = mm, mm >> 1, mm >> cols, mm >> (cols + 1)
+            if ((a_s & d_s & b_m & c_m) | (a_m & d_m & b_s & c_s)) & tl:
+                return False
+            a_u, b_u, c_u, d_u = um, um >> 1, um >> cols, um >> (cols + 1)
+            force_safe = (
+                (((a_s & d_s & b_m & c_u) & tl) << cols)
+                | (((a_s & d_s & c_m & b_u) & tl) << 1)
+                | (((b_s & c_s & a_m & d_u) & tl) << (cols + 1))
+                | ((b_s & c_s & d_m & a_u) & tl)
+            )
+            force_mine = (
+                (((a_m & d_m & b_s & c_u) & tl) << cols)
+                | (((a_m & d_m & c_s & b_u) & tl) << 1)
+                | (((b_m & c_m & a_s & d_u) & tl) << (cols + 1))
+                | ((b_m & c_m & d_s & a_u) & tl)
+            )
+            if force_safe & force_mine:
+                return False
+            if force_safe and not _assign_mask(state, force_safe, SAFE):
+                return False
+            if force_mine and not _assign_mask(state, force_mine, MINE):
+                return False
 
         # 1. All SAFE cells form a single 4-connected component
         min_safe = (n - state.total_mines) if state.total_mines is not None else None

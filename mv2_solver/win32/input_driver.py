@@ -7,25 +7,25 @@ import time
 
 from mv2_solver.win32.window import IS_WINDOWS, Win32Error, get_client_rect_screen
 
+INPUT_MOUSE = 0
+MOUSEEVENTF_MOVE = 0x0001
+MOUSEEVENTF_LEFTDOWN = 0x0002
+MOUSEEVENTF_LEFTUP = 0x0004
+MOUSEEVENTF_RIGHTDOWN = 0x0008
+MOUSEEVENTF_RIGHTUP = 0x0010
+MOUSEEVENTF_VIRTUALDESK = 0x4000
+MOUSEEVENTF_ABSOLUTE = 0x8000
+
+SM_XVIRTUALSCREEN = 76
+SM_YVIRTUALSCREEN = 77
+SM_CXVIRTUALSCREEN = 78
+SM_CYVIRTUALSCREEN = 79
+VK_ESCAPE = 0x1B
+
 if IS_WINDOWS:
     from ctypes import wintypes
 
     user32 = ctypes.windll.user32
-
-    INPUT_MOUSE = 0
-    MOUSEEVENTF_MOVE = 0x0001
-    MOUSEEVENTF_LEFTDOWN = 0x0002
-    MOUSEEVENTF_LEFTUP = 0x0004
-    MOUSEEVENTF_RIGHTDOWN = 0x0008
-    MOUSEEVENTF_RIGHTUP = 0x0010
-    MOUSEEVENTF_VIRTUALDESK = 0x4000
-    MOUSEEVENTF_ABSOLUTE = 0x8000
-
-    SM_XVIRTUALSCREEN = 76
-    SM_YVIRTUALSCREEN = 77
-    SM_CXVIRTUALSCREEN = 78
-    SM_CYVIRTUALSCREEN = 79
-    VK_ESCAPE = 0x1B
 
     ULONG_PTR = ctypes.c_uint64 if ctypes.sizeof(ctypes.c_void_p) == 8 else ctypes.c_uint32
 
@@ -97,6 +97,13 @@ if IS_WINDOWS:
         nx = int(round((screen_x - vx) * 65535.0 / max(1, vw - 1)))
         ny = int(round((screen_y - vy) * 65535.0 / max(1, vh - 1)))
         return max(0, min(65535, nx)), max(0, min(65535, ny))
+else:
+
+    def _send_mouse(flags: int, abs_x: int = 0, abs_y: int = 0) -> None:
+        raise Win32Error("SendInput is only available on Windows.")
+
+    def _to_virtual_abs(screen_x: int, screen_y: int) -> tuple[int, int]:
+        raise Win32Error("SendInput is only available on Windows.")
 
 
 def click_client(
@@ -122,11 +129,11 @@ def click_client(
     up_flag = MOUSEEVENTF_LEFTUP if button == "left" else MOUSEEVENTF_RIGHTUP
 
     _send_mouse(move_flags, ax, ay)
-    time.sleep(0.030)
-    _send_mouse(down_flag)
-    time.sleep(0.025)
-    _send_mouse(up_flag)
-    time.sleep(0.025)
+    time.sleep(0.060)
+    _send_mouse(move_flags | down_flag, ax, ay)
+    time.sleep(0.040)
+    _send_mouse(move_flags | up_flag, ax, ay)
+    time.sleep(0.040)
 
     # Park cursor in a neutral area so cell hover highlight doesn't affect OCR
     if park_pos is None:

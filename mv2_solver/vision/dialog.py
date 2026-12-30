@@ -191,6 +191,11 @@ def _find_modal_buttons(gray: Image.Image, modal: Rect) -> list[Rect]:
     return buttons
 
 
+def has_modal_dialog(im: Image.Image) -> bool:
+    """Fast check for whether a modal dialog backdrop/border is present (no OCR)."""
+    return _find_modal_rect(im) is not None
+
+
 def detect_dialog(im: Image.Image) -> tuple[DialogInfo, bool]:
     """Detect modal dialog (Rules start / Failure / Perfect clear) and yellow Next button state."""
     yellow_next = is_next_button_yellow(im)

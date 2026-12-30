@@ -8,6 +8,8 @@ from contextlib import redirect_stderr
 from unittest import mock
 
 from mv2_solver.cli import build_parser, main
+from mv2_solver.models import Rect
+from mv2_solver.win32 import input_driver
 from mv2_solver.win32.window import (
     MV1_CAPTION,
     MV2_CAPTION,
@@ -116,6 +118,54 @@ class TestCliGameSelection(unittest.TestCase):
                 rc2 = main(["capture", "out.png", "--game", "1"])
         self.assertEqual(rc2, 2)
         self.assertIn("Could not find game window", buf2.getvalue())
+
+
+class TestInputDriverClick(unittest.TestCase):
+    def test_click_client_anchors_button_events_and_waits(self) -> None:
+        move_flags = (
+            input_driver.MOUSEEVENTF_MOVE
+            | input_driver.MOUSEEVENTF_ABSOLUTE
+            | input_driver.MOUSEEVENTF_VIRTUALDESK
+        )
+        for button, down_flag, up_flag in (
+            ("left", input_driver.MOUSEEVENTF_LEFTDOWN, input_driver.MOUSEEVENTF_LEFTUP),
+            ("right", input_driver.MOUSEEVENTF_RIGHTDOWN, input_driver.MOUSEEVENTF_RIGHTUP),
+        ):
+            with self.subTest(button=button):
+                sent: list[tuple[int, int, int]] = []
+                sleeps: list[float] = []
+
+                def fake_to_abs(sx: int, sy: int) -> tuple[int, int]:
+                    return (sx * 10, sy * 20)
+
+                def fake_send(flags: int, abs_x: int = 0, abs_y: int = 0) -> None:
+                    sent.append((flags, abs_x, abs_y))
+
+                with (
+                    mock.patch.object(input_driver, "IS_WINDOWS", True),
+                    mock.patch.object(
+                        input_driver,
+                        "get_client_rect_screen",
+                        return_value=Rect(100, 50, 1000, 500),
+                    ),
+                    mock.patch.object(input_driver, "_to_virtual_abs", side_effect=fake_to_abs),
+                    mock.patch.object(input_driver, "_send_mouse", side_effect=fake_send),
+                    mock.patch.object(input_driver.time, "sleep", side_effect=sleeps.append),
+                ):
+                    input_driver.click_client(1234, 200, 300, button=button)
+
+                ax, ay = (100 + 200) * 10, (50 + 300) * 20
+                px, py = (100 + 500) * 10, (50 + 60) * 20
+                self.assertEqual(
+                    sent,
+                    [
+                        (move_flags, ax, ay),
+                        (move_flags | down_flag, ax, ay),
+                        (move_flags | up_flag, ax, ay),
+                        (move_flags, px, py),
+                    ],
+                )
+                self.assertEqual(sleeps, [0.060, 0.040, 0.040])
 
 
 if __name__ == "__main__":

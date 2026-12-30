@@ -516,6 +516,88 @@ class TestPhase3PlaythroughsAndGuards(unittest.TestCase):
         with self.assertRaises(UnsupportedRuleError):
             Bridge2BConstraint(5, 5, total_mines=12)
 
+    def test_2a_6x6_14_644_regression(self) -> None:
+        def parse_board(grid_str: str, total_mines: int, rem_mines: int, rem_cells: int) -> GameState:
+            lines = [line.strip().split() for line in grid_str.strip().splitlines()]
+            rows, cols = len(lines), len(lines[0])
+            cells: list[list[Cell]] = []
+            for r in range(rows):
+                row: list[Cell] = []
+                for c in range(cols):
+                    s = lines[r][c]
+                    if s == ".":
+                        row.append(Cell(r, c, CellState.UNREVEALED))
+                    elif s == "F":
+                        row.append(Cell(r, c, CellState.FLAG))
+                    elif s == "?":
+                        row.append(Cell(r, c, CellState.HIDDEN_CLUE))
+                    else:
+                        row.append(Cell(r, c, CellState.CLUE, clue_value=int(s)))
+                cells.append(row)
+            return GameState(
+                status=GameStatus.PLAYING,
+                dialog=DialogInfo(),
+                hud=HudInfo(
+                    rules=[RuleId.R2A],
+                    total_mines=total_mines,
+                    remaining_mines=rem_mines,
+                    remaining_cells=rem_cells,
+                ),
+                board=Board(rows, cols, cells),
+            )
+
+        solver = SolverEngine(default_node_limit=100_000)
+
+        gs_pre_step3 = parse_board(
+            """
+            . . . . . ?
+            . . . . . .
+            . . 2 . . .
+            . ? 4 . ? .
+            . F F 6 2 .
+            . . 5 F F 2
+            """,
+            total_mines=14,
+            rem_mines=10,
+            rem_cells=23,
+        )
+        moves_pre = {(m.action, m.row, m.col) for m in solver.find_forced_moves(gs_pre_step3, find_all=True)}
+        self.assertEqual(
+            moves_pre,
+            {
+                (Action.REVEAL, 2, 3),
+                (Action.REVEAL, 4, 5),
+                (Action.REVEAL, 5, 0),
+                (Action.FLAG, 3, 3),
+            },
+        )
+
+        gs_post_partial = parse_board(
+            """
+            . . . . . ?
+            . . . . . .
+            . . 2 5 . .
+            . ? 4 . ? .
+            . F F 6 2 4
+            . . 5 F F 2
+            """,
+            total_mines=14,
+            rem_mines=10,
+            rem_cells=21,
+        )
+        moves_post = {(m.action, m.row, m.col) for m in solver.find_forced_moves(gs_post_partial, find_all=True)}
+        self.assertEqual(
+            moves_post,
+            {
+                (Action.REVEAL, 1, 3),
+                (Action.REVEAL, 5, 0),
+                (Action.FLAG, 2, 4),
+                (Action.FLAG, 2, 5),
+                (Action.FLAG, 3, 3),
+                (Action.FLAG, 3, 5),
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

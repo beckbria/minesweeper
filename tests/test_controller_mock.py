@@ -1071,6 +1071,143 @@ class TestControllerMock(unittest.TestCase):
         self.assertIn("Final board (2x2", report)
         self.assertIn(report, "\n".join(logs.output))
 
+    def test_batch_stops_early_when_click_produces_no_visual_change(self) -> None:
+        geom = GridGeometry(2, 2, [0, 100, 200], [0, 100, 200])
+        cells_init = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.UNREVEALED)],
+            [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED)],
+        ]
+        cells_after_first = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.CLUE, clue_value=1)],
+            [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED)],
+        ]
+        cells_after_flag = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.CLUE, clue_value=1)],
+            [Cell(1, 0, CellState.FLAG), Cell(1, 1, CellState.UNREVEALED)],
+        ]
+        hud1 = HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=1, remaining_cells=3)
+        hud2 = HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=1, remaining_cells=2)
+        hud3 = HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=0, remaining_cells=1)
+        st_init = GameState(GameStatus.PLAYING, DialogInfo(), hud1, board=Board(2, 2, cells_init, geometry=geom))
+        st_after_first = GameState(GameStatus.PLAYING, DialogInfo(), hud2, board=Board(2, 2, cells_after_first, geometry=geom))
+        st_after_flag = GameState(GameStatus.PLAYING, DialogInfo(), hud3, board=Board(2, 2, cells_after_flag, geometry=geom))
+        st_done = GameState(GameStatus.PERFECT_CLEAR, DialogInfo(DialogKind.PERFECT_CLEAR, header_text="Perfect clear!"), HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=0, remaining_cells=0))
+
+        class _DropFirstBackend:
+            def __init__(self) -> None:
+                self.clicks: list[tuple[int, int, str]] = []
+                self.stage = 0  # 0=init, 1=after (0,1), 2=after (1,0), 3=done
+                self.dropped_once = False
+
+            def capture(self) -> Image.Image:
+                v = self.stage * 50
+                return Image.new("RGB", (200, 200), (v, v, v))
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                if not self.dropped_once:
+                    # Drop the very first click (no visual change)
+                    self.dropped_once = True
+                    return
+                self.stage += 1
+
+            def should_abort(self) -> bool:
+                return False
+
+        class _StageReader:
+            def __init__(self, backend: _DropFirstBackend) -> None:
+                self.backend = backend
+
+            def read(self, _im: Image.Image) -> GameState:
+                return [st_init, st_after_first, st_after_flag, st_done][self.backend.stage]
+
+        class _BatchSolver:
+            def find_forced_moves(self, st: GameState, find_all: bool = True) -> list[Move]:
+                if st is st_init:
+                    return [
+                        Move(0, 1, Action.REVEAL, reason="safe"),
+                        Move(1, 0, Action.FLAG, reason="mine"),
+                    ]
+                if st is st_after_first:
+                    return [Move(1, 0, Action.FLAG, reason="mine")]
+                if st is st_after_flag:
+                    return [Move(1, 1, Action.REVEAL, reason="safe")]
+                return []
+
+        backend = _DropFirstBackend()
+        ctrl = SolverController(backend=backend, reader=_StageReader(backend), solver=_BatchSolver())  # type: ignore[arg-type]
+        with self.assertLogs("mv2_solver.controller", level="WARNING") as logs:
+            result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.05)
+
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        # Dropped (0, 1), stopped batch before (1, 0), re-read init, then executed (0, 1), (1, 0), (1, 1).
+        self.assertEqual(
+            backend.clicks,
+            [
+                (150, 50, "left"),   # dropped
+                (150, 50, "left"),   # retried after re-sync
+                (50, 150, "right"),  # (1, 0)
+                (150, 150, "left"),  # (1, 1)
+            ],
+        )
+        self.assertTrue(any("stopping batch early" in msg for msg in logs.output))
+
+    def test_batch_stops_early_when_modal_dialog_appears_mid_batch(self) -> None:
+        failure_im = Image.open(RULES2 / "failure.png").convert("RGB")
+        geom = GridGeometry(2, 2, [0, 100, 200], [0, 100, 200])
+        cells = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.UNREVEALED)],
+            [Cell(1, 0, CellState.UNREVEALED), Cell(1, 1, CellState.UNREVEALED)],
+        ]
+        hud = HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=1, remaining_cells=3, puzzle_id="[V]2x2-1-55")
+        st_play = GameState(GameStatus.PLAYING, DialogInfo(), hud, board=Board(2, 2, cells, geometry=geom))
+        st_fail = GameState(
+            GameStatus.FAILURE,
+            DialogInfo(DialogKind.FAILURE, header_text="You marked a wrong mine!"),
+            HudInfo(puzzle_id="[V]2x2-1-55"),
+        )
+
+        class _ModalAfterFirstBackend:
+            def __init__(self) -> None:
+                self.clicks: list[tuple[int, int, str]] = []
+                self.failed = False
+
+            def capture(self) -> Image.Image:
+                if self.failed:
+                    return failure_im
+                return Image.new("RGB", failure_im.size, (0, 0, 0))
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                self.failed = True
+
+            def should_abort(self) -> bool:
+                return False
+
+        class _ModalReader:
+            def __init__(self, backend: _ModalAfterFirstBackend) -> None:
+                self.backend = backend
+
+            def read(self, _im: Image.Image) -> GameState:
+                return st_fail if self.backend.failed else st_play
+
+        class _TwoMoveSolver:
+            def find_forced_moves(self, _st: GameState, find_all: bool = True) -> list[Move]:
+                return [
+                    Move(0, 1, Action.REVEAL, reason="first"),
+                    Move(1, 0, Action.FLAG, reason="second"),
+                ]
+
+        backend = _ModalAfterFirstBackend()
+        ctrl = SolverController(backend=backend, reader=_ModalReader(backend), solver=_TwoMoveSolver())  # type: ignore[arg-type]
+        with self.assertLogs("mv2_solver.controller", level="ERROR"):
+            result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.1)
+
+        self.assertEqual(result.outcome, "FAILURE")
+        self.assertEqual(result.message, "Failure dialog detected (You marked a wrong mine!).")
+        self.assertEqual(len(backend.clicks), 1)
+        self.assertEqual(backend.clicks[0], (150, 50, "left"))
+
 
 if __name__ == "__main__":
     unittest.main()

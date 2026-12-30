@@ -26,6 +26,8 @@ from mv2_solver.models import (
 )
 from mv2_solver.solver.base import SolverError
 from mv2_solver.solver.engine import SolverEngine
+from mv2_solver.vision.board_detector import normalize_canvas
+from mv2_solver.vision.dialog import has_modal_dialog
 from mv2_solver.vision.menu import detect_exit_button, detect_menu, entries_match
 from mv2_solver.vision.reader import ScreenReader
 
@@ -807,7 +809,11 @@ class SolverController:
                         message="Level solved (0/0 remaining, Next button highlighted).",
                     )
                 if state.status == GameStatus.FAILURE:
-                    msg = "Failure dialog detected (clicked a mine)."
+                    msg = (
+                        f"Failure dialog detected ({state.dialog.header_text})."
+                        if state.dialog.header_text
+                        else "Failure dialog detected (clicked a mine)."
+                    )
                     report = self._emit_failure_report(
                         outcome="FAILURE",
                         message=msg,
@@ -997,7 +1003,7 @@ class SolverController:
                 to_run = moves[:1] if mode == "single" else moves
                 last_step_moves = []
                 prev_im = im
-                for mv in to_run:
+                for move_idx, mv in enumerate(to_run):
                     if self.backend.should_abort():
                         return RunResult(
                             outcome="ABORTED",
@@ -1051,16 +1057,49 @@ class SolverController:
                     executed.append(mv)
                     last_step_moves.append(mv)
                     puzzle_moves.append((puzzle_steps, mv))
+
+                    # Wait briefly for visual frame update after each click
+                    if frame_wait_timeout > 0:
+                        deadline = time.monotonic() + frame_wait_timeout
+                        frame_changed = False
+                        while time.monotonic() < deadline:
+                            if self.backend.should_abort():
+                                return RunResult(
+                                    outcome="ABORTED",
+                                    steps=total_steps,
+                                    puzzles_cleared=puzzles_cleared,
+                                    moves_executed=executed,
+                                    last_state=state,
+                                    message="Aborted by user (ESC pressed).",
+                                )
+                            next_im = self.backend.capture()
+                            if _images_differ(prev_im, next_im):
+                                prev_im = next_im
+                                frame_changed = True
+                                break
+                            time.sleep(0.03)
+                        if move_idx + 1 < len(to_run):
+                            if not frame_changed:
+                                logger.warning(
+                                    "No visual change detected after %s (%d, %d); "
+                                    "stopping batch early to re-sync board state.",
+                                    mv.action.value,
+                                    mv.row,
+                                    mv.col,
+                                )
+                                break
+                            if has_modal_dialog(normalize_canvas(prev_im)[0]):
+                                logger.info(
+                                    "Modal dialog detected mid-batch after %s (%d, %d); "
+                                    "stopping batch early.",
+                                    mv.action.value,
+                                    mv.row,
+                                    mv.col,
+                                )
+                                break
+
                     if click_delay > 0:
                         time.sleep(click_delay)
-
-                # Wait briefly for visual frame update before re-reading
-                deadline = time.monotonic() + frame_wait_timeout
-                while time.monotonic() < deadline:
-                    next_im = self.backend.capture()
-                    if _images_differ(prev_im, next_im):
-                        break
-                    time.sleep(0.05)
             else:
                 msg = f"Reached max_steps={max_steps}."
                 report = self._emit_failure_report(

@@ -15,3 +15,7 @@ venv/
 
 # Local debug captures
 debug_caps/
+
+# Shells
+*.sh
+*.bat

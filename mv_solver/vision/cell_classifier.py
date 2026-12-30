@@ -1795,6 +1795,24 @@ def classify_board(
             row_cells.append(cell)
         cells.append(row_cells)
     is_checker = has_coloring or (colored_count >= (grid.rows * grid.cols) // 4)
+    # On checkerboard-colored boards ([@c]), a cell that is transiently hover-highlighted
+    # or mid-click animation can shift its background luminance outside [45, 108].
+    # When >= 85% of the grid agrees with one checkerboard parity, snap outlier cells.
+    total_cells = grid.rows * grid.cols
+    if has_coloring and total_cells >= 9:
+        agree0 = sum(
+            1
+            for r in range(grid.rows)
+            for c in range(grid.cols)
+            if cells[r][c].colored == ((r + c) % 2 == 0)
+        )
+        agree1 = total_cells - agree0
+        best_parity = 0 if agree0 >= agree1 else 1
+        if max(agree0, agree1) >= total_cells * 0.85:
+            for r in range(grid.rows):
+                for c in range(grid.cols):
+                    cells[r][c].colored = (r + c) % 2 == best_parity
+            is_checker = True
     return Board(
         rows=grid.rows,
         cols=grid.cols,

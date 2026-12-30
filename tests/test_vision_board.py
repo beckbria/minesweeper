@@ -676,6 +676,39 @@ class TestVisionBoard(unittest.TestCase):
                             self.assertEqual(cell.liar_marked, sup_kind == "±", f"2A ({r},{c})")
                             self.assertEqual(cell.raw_text, f"{exp_val}{sup_kind}", f"2A ({r},{c})")
 
+    def test_checkerboard_coloring_snaps_hovered_outlier_cell(self) -> None:
+        """Hover-highlighted cell on a [@c] checkerboard board must retain its true parity."""
+        from PIL import ImageDraw
+
+        from mv_solver.models import GridGeometry, RuleId
+        from mv_solver.vision.cell_classifier import classify_board
+
+        cell_sz = 60
+        rows, cols = 8, 8
+        im = Image.new("RGB", (cols * cell_sz + 20, rows * cell_sz + 20), (0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        xs = [10 + c * cell_sz for c in range(cols + 1)]
+        ys = [10 + r * cell_sz for r in range(rows + 1)]
+        for r in range(rows):
+            for c in range(cols):
+                bg = 76 if (r + c) % 2 == 1 else 0
+                if (r, c) == (5, 0):
+                    bg = 128  # simulated bright hover/click flash on a colored cell
+                elif (r, c) == (2, 2):
+                    bg = 52  # simulated dim hover highlight on an uncolored cell
+                draw.rectangle((xs[c], ys[r], xs[c + 1], ys[r + 1]), fill=(bg, bg, bg))
+        for x in xs:
+            draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+        for y in ys:
+            draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+        grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+        board = classify_board(im, grid, has_coloring=True, rules=[RuleId.R2X])
+        self.assertTrue(board.is_checkerboard)
+        for r in range(rows):
+            for c in range(cols):
+                self.assertEqual(board.cell(r, c).colored, (r + c) % 2 == 1, f"({r},{c})")
+
 
 if __name__ == "__main__":
     unittest.main()

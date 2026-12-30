@@ -27,7 +27,7 @@ from mv_solver.models import (
     Rect,
     RuleId,
 )
-from mv_solver.solver.base import SolverError
+from mv_solver.solver.base import SolverError, UnsatisfiableBoardError
 from mv_solver.solver.engine import SolverEngine
 from mv_solver.vision.board_detector import normalize_canvas
 from mv_solver.vision.cell_classifier import classify_secondary_cell
@@ -572,6 +572,7 @@ class SolverController:
             last_step_moves: list[Move] = []
             puzzle_steps = 0
             puzzle_start_perfect_clears: int | None = None
+            unsat_retries = 0
 
             for _ in range(1, max_steps + 1):
                 if self.backend.should_abort():
@@ -1150,6 +1151,31 @@ class SolverController:
                 try:
                     moves = self.solver.find_forced_moves(state, find_all=True)
                 except SolverError as exc:
+                    if (
+                        isinstance(exc, UnsatisfiableBoardError)
+                        and not dry_run
+                        and puzzle_steps > 0
+                        and unsat_retries < 3
+                    ):
+                        unsat_retries += 1
+                        logger.warning(
+                            "Transient board contradiction after step %d (%s); "
+                            "re-capturing (attempt %d/3) to allow animations/modals to settle.",
+                            puzzle_steps,
+                            exc,
+                            unsat_retries,
+                        )
+                        retry_wait = 0.2 if (click_delay > 0 or frame_wait_timeout > 0) else 0.0
+                        if self._sleep_abortable(retry_wait):
+                            return RunResult(
+                                outcome="ABORTED",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Aborted by user (ESC pressed).",
+                            )
+                        continue
                     msg = str(exc)
                     report = self._emit_failure_report(
                         outcome="ERROR",
@@ -1173,6 +1199,7 @@ class SolverController:
                         failure_report=report,
                     )
 
+                unsat_retries = 0
                 if not moves:
                     msg = "No deterministically forced moves found (refusing to guess)."
                     report = self._emit_failure_report(

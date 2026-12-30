@@ -1674,6 +1674,89 @@ class TestControllerMock(unittest.TestCase):
         self.assertEqual(backend.clicks, [(140, 60, "left")])
         self.assertTrue(any("skipping SECONDARY_REJECT (0, 1)" in msg for msg in logs.output))
 
+    def test_transient_unsat_after_final_move_retries_into_perfect_clear(self) -> None:
+        """A transient post-click contradiction before Perfect clear settles must retry, not abort."""
+        from mv_solver.solver.base import UnsatisfiableBoardError
+
+        geom = GridGeometry(2, 2, [0, 100, 200], [0, 100, 200])
+        cells_play = [
+            [Cell(0, 0, CellState.CLUE, clue_value=1), Cell(0, 1, CellState.UNREVEALED)],
+            [Cell(1, 0, CellState.CLUE, clue_value=1), Cell(1, 1, CellState.CLUE, clue_value=1)],
+        ]
+        st_play = GameState(
+            GameStatus.PLAYING,
+            DialogInfo(),
+            HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=1, remaining_cells=1, perfect_clears=3, perfect_clears_target=10),
+            board=Board(2, 2, cells_play, geometry=geom),
+        )
+        # Simulated mid-animation transient frame that contradicts rules
+        st_transient = GameState(
+            GameStatus.PLAYING,
+            DialogInfo(),
+            HudInfo(rules=[RuleId.V], total_mines=1, remaining_mines=1, remaining_cells=1, perfect_clears=3, perfect_clears_target=10),
+            board=Board(2, 2, cells_play, geometry=geom),
+        )
+        st_clear = GameState(
+            GameStatus.PERFECT_CLEAR,
+            DialogInfo(
+                kind=DialogKind.PERFECT_CLEAR,
+                header_text="Perfect clear!",
+                buttons={"Next Level": Rect(100, 140, 60, 20)},
+            ),
+            HudInfo(perfect_clears=4, perfect_clears_target=10),
+        )
+
+        class _TransientBackend:
+            def __init__(self) -> None:
+                self.clicks: list[tuple[int, int, str]] = []
+                self.captures = 0
+
+            def capture(self) -> Image.Image:
+                self.captures += 1
+                # Return distinct pixels after click so frame_wait sees change
+                val = 0 if not self.clicks else min(255, self.captures * 30)
+                return Image.new("RGB", (200, 200), (val, val, val))
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+
+            def should_abort(self) -> bool:
+                return False
+
+        class _TransientReader:
+            def __init__(self, backend: _TransientBackend) -> None:
+                self.backend = backend
+                self.post_click_reads = 0
+
+            def read(self, _im: Image.Image) -> GameState:
+                if not self.backend.clicks:
+                    return st_play
+                self.post_click_reads += 1
+                # First post-click read is transient/contradictory; second settles onto Perfect clear!
+                if self.post_click_reads == 1:
+                    return st_transient
+                return st_clear
+
+        class _TransientSolver:
+            def find_forced_moves(self, st: GameState, find_all: bool = True) -> list[Move]:
+                if st is st_play:
+                    return [Move(0, 1, Action.FLAG, reason="last mine")]
+                raise UnsatisfiableBoardError("Initial board state contradicts active rules")
+
+        backend = _TransientBackend()
+        ctrl = SolverController(
+            backend=backend,
+            reader=_TransientReader(backend),
+            solver=_TransientSolver(),  # type: ignore[arg-type]
+        )
+        with self.assertLogs("mv_solver.controller", level="WARNING") as logs:
+            result = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.0, solve_to=4, next_level_delay=0.0)
+
+        self.assertEqual(result.outcome, "PERFECT_CLEAR")
+        self.assertEqual(result.puzzles_cleared, 1)
+        self.assertEqual(backend.clicks, [(150, 50, "right")])
+        self.assertTrue(any("Transient board contradiction" in msg for msg in logs.output))
+
 
 if __name__ == "__main__":
     unittest.main()

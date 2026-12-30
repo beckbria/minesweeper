@@ -25,7 +25,7 @@ def find_next_button_rect(im: Image.Image) -> Rect | None:
         row_off = ry * cw * 3
         for rx in range(cw):
             i = row_off + rx * 3
-            if raw[i] > 180 and raw[i + 1] > 180 and raw[i + 2] < 60:
+            if raw[i] > 140 and raw[i + 1] > 140 and raw[i + 2] < 60:
                 col_counts[rx] += 1
                 if ry < col_ymin[rx]:
                     col_ymin[rx] = ry
@@ -444,7 +444,11 @@ def detect_dialog(im: Image.Image) -> tuple[DialogInfo, bool]:
             start_idx = 0
     elif any(k in joined_lower for k in ("perfect", "clear")):
         kind = DialogKind.PERFECT_CLEAR
+    elif any("next" in txt or "level" in txt for txt in button_texts):
+        kind = DialogKind.PERFECT_CLEAR
     elif any(k in joined_lower for k in ("clicked", "mine", "undo", "mistake")):
+        kind = DialogKind.FAILURE
+    elif any(k in txt for txt in button_texts for k in ("undo", "why", "hint")):
         kind = DialogKind.FAILURE
     elif yellow_next and len(lines) == 1 and len(raw_buttons) == 3:
         kind = DialogKind.PERFECT_CLEAR

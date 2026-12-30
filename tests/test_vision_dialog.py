@@ -325,6 +325,35 @@ class TestVisionDialog(unittest.TestCase):
                 self.assertEqual(st.dialog.kind, DialogKind.NONE)
                 self.assertIsNone(st.next_button)
 
+    def test_perfect_clear_with_dimmed_yellow_next_and_masked_header(self) -> None:
+        """Dimmed (178,178,0) yellow >> behind modal + unreadable header must still classify PERFECT_CLEAR."""
+        base = Image.open(UX / "perfectclear.png").convert("RGB")
+        native = self.reader.read(base)
+        modal = native.dialog.modal_rect
+        assert modal is not None
+
+        mod = base.copy()
+        w, h = mod.size
+        # Dim yellow >> pixels to (178, 178, 0) as rendered under the modal overlay
+        px = mod.load()
+        assert px is not None
+        for y in range(int(h * 0.01), int(h * 0.15)):
+            for x in range(int(w * 0.76), int(w * 0.89)):
+                r, g, b = px[x, y]
+                if r > 180 and g > 180 and b < 60:
+                    px[x, y] = (178, 178, 0)
+        # Blank out header text so classification relies on button text / dimmed yellow >>
+        ImageDraw.Draw(mod).rectangle(
+            (int(modal.x + modal.w * 0.03), int(modal.y + modal.h * 0.05), int(modal.x + modal.w * 0.60), int(modal.y + modal.h * 0.25)),
+            fill=(45, 45, 45),
+        )
+
+        st = self.reader.read(mod)
+        self.assertEqual(st.status, GameStatus.PERFECT_CLEAR)
+        self.assertEqual(st.dialog.kind, DialogKind.PERFECT_CLEAR)
+        self.assertIn("Next Level", st.dialog.buttons)
+        self.assertIsNotNone(st.next_button)
+
 
 if __name__ == "__main__":
     unittest.main()

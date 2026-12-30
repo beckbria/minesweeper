@@ -568,6 +568,114 @@ class TestVisionBoard(unittest.TestCase):
                     for c in range(5):
                         self.assertEqual(st.board.cell(r, c).colored, (r + c) % 2 == 1, f"({r},{c})")
 
+    def test_2l_overlapping_upper_right_superscripts_2x_and_2a(self) -> None:
+        """Detect '?' and '±' in the upper-right corner directly above the right digit in [2L][2X] and [2L][2A]."""
+        from PIL import ImageDraw
+
+        from mv_solver.models import GridGeometry, RuleId
+        from mv_solver.vision.cell_classifier import classify_board
+        from mv_solver.vision.glyphs import get_glyph_bank
+
+        bank = get_glyph_bank()
+        by_char = {t.char: t for t in bank.board}
+        bsz = bank.size
+
+        def _render_tmpl(ch: str, target_w: int, target_h: int) -> Image.Image:
+            t = by_char[ch]
+            raw = bytes(max(0, min(255, int(round(v * 255)))) for v in t.norm_vec)
+            g = Image.frombytes("L", (bsz, bsz), raw)
+            return g.resize((target_w, target_h), Image.Resampling.BILINEAR)
+
+        def _render_pm(w: int, h: int) -> Image.Image:
+            g = Image.new("L", (w, h), 0)
+            d = ImageDraw.Draw(g)
+            st = max(1, h // 5)
+            cx = w // 2
+            d.rectangle((cx - st // 2, 0, cx + (st - 1) // 2, int(h * 0.62)), fill=255)
+            my = int(h * 0.31)
+            d.rectangle((0, my - st // 2, w - 1, my + (st - 1) // 2), fill=255)
+            d.rectangle((0, h - st, w - 1, h - 1), fill=255)
+            return g
+
+        for cell_sz in (45, 70, 108):
+            for bright in (255, 160):
+                with self.subTest(cell_sz=cell_sz, bright=bright):
+                    rows, cols = 3, 10
+                    img = Image.new("RGB", (cols * cell_sz + 20, rows * cell_sz + 20), (0, 0, 0))
+                    draw = ImageDraw.Draw(img)
+                    xs = [10 + c * cell_sz for c in range(cols + 1)]
+                    ys = [10 + r * cell_sz for r in range(rows + 1)]
+                    for r in range(rows):
+                        for c in range(cols):
+                            bg = 76 if (r + c) % 2 == 1 else 0
+                            draw.rectangle((xs[c], ys[r], xs[c + 1], ys[r + 1]), fill=(bg, bg, bg))
+                    for x in xs:
+                        draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+                    for y in ys:
+                        draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+                    dw = max(10, int(cell_sz * 0.34))
+                    dh = max(14, int(cell_sz * 0.36))
+                    dy_off = int(cell_sz * 0.33)
+                    dx1_off = int(cell_sz * 0.10)
+                    dx2_off = int(cell_sz * 0.54)
+                    q_w = max(6, int(cell_sz * 0.18))
+                    q_h = max(10, int(cell_sz * 0.27))
+                    pm_w = max(7, int(cell_sz * 0.18))
+                    pm_h = max(8, int(cell_sz * 0.20))
+                    q_g = _render_tmpl("?", q_w, q_h)
+                    pm_g = _render_pm(pm_w, pm_h)
+                    inset = max(3, int(cell_sz * 0.07))
+
+                    for c in range(cols):
+                        d1_ch = str((c + 1) % 6)
+                        d2_ch = str(c)
+                        g1 = _render_tmpl(d1_ch, dw, dh)
+                        g2 = _render_tmpl(d2_ch, dw, dh)
+                        for r, sup_kind in ((0, "?"), (1, "±"), (2, "")):
+                            x0, y0 = xs[c], ys[r]
+                            bg = 76 if (r + c) % 2 == 1 else 0
+
+                            def _paste(glyph: Image.Image, gx: int, gy: int, bg_v: int = bg) -> None:
+                                for py in range(glyph.size[1]):
+                                    for px in range(glyph.size[0]):
+                                        v = glyph.getpixel((px, py))
+                                        if v > 30:
+                                            val = bg_v + int((bright - bg_v) * v / 255)
+                                            img.putpixel((gx + px, gy + py), (val, val, val))
+
+                            _paste(g1, x0 + dx1_off, y0 + dy_off)
+                            _paste(g2, x0 + dx2_off, y0 + dy_off)
+                            if sup_kind == "?":
+                                _paste(q_g, x0 + cell_sz - q_w - inset, y0 + inset)
+                            elif sup_kind == "±":
+                                _paste(pm_g, x0 + cell_sz - pm_w - inset, y0 + inset)
+
+                    grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+
+                    b_2x = classify_board(img, grid, has_coloring=True, rules=[RuleId.R2L, RuleId.R2X])
+                    for c in range(cols):
+                        d1_i, d2_i = (c + 1) % 6, c
+                        for r, sup_kind in ((0, "?"), (1, "±"), (2, "")):
+                            cell = b_2x.cell(r, c)
+                            self.assertEqual(cell.state, CellState.CLUE, f"2X ({r},{c}) {d1_i}{d2_i}{sup_kind}")
+                            self.assertEqual(cell.clue_pair, (d1_i, d2_i), f"2X ({r},{c}) raw={cell.raw_text}")
+                            self.assertEqual(cell.liar_marked, sup_kind == "±", f"2X ({r},{c})")
+                            self.assertEqual(cell.raw_text, f"{d1_i}{d2_i}{sup_kind}", f"2X ({r},{c})")
+
+                    b_2a = classify_board(img, grid, has_coloring=False, rules=[RuleId.R2L, RuleId.R2A])
+                    for c in range(cols):
+                        d1_i, d2_i = (c + 1) % 6, c
+                        if d1_i == 0:
+                            continue
+                        exp_val = d1_i * 10 + d2_i
+                        for r, sup_kind in ((0, "?"), (1, "±"), (2, "")):
+                            cell = b_2a.cell(r, c)
+                            self.assertEqual(cell.state, CellState.CLUE, f"2A ({r},{c}) {exp_val}{sup_kind}")
+                            self.assertEqual(cell.clue_value, exp_val, f"2A ({r},{c}) raw={cell.raw_text}")
+                            self.assertEqual(cell.liar_marked, sup_kind == "±", f"2A ({r},{c})")
+                            self.assertEqual(cell.raw_text, f"{exp_val}{sup_kind}", f"2A ({r},{c})")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -438,10 +438,178 @@ def _parse_hash_subscript_rules(sub_crop: Image.Image) -> tuple[tuple[RuleId, ..
     return (), last_label
 
 
+def _extract_2l_superscript_and_main(
+    fg_full: Image.Image,
+) -> tuple[Image.Image | None, Image.Image | None]:
+    """Split a `[2L]` cell foreground image into `(superscript_crop, main_tight)`.
+
+    Extracts an upper-right `?` (undecided) or `±` (confirmed liar) superscript both
+    when horizontally separated from a single digit and when positioned directly above
+    the rightmost digit in two-digit `[2L][2X]` or `[2L][2A]` clues.
+    """
+    iw, ih = fg_full.size
+    if iw <= 4 or ih <= 4:
+        return None, None
+    raw = fg_full.tobytes()
+
+    # Genuine [2L] superscripts sit anchored in the upper-right crown
+    # (x >= 0.70 * iw, y < 0.22 * ih), well above plain single- and two-digit clues.
+    crown_x0 = int(iw * 0.70)
+    crown_y1 = max(3, int(ih * 0.22))
+    crown_px = sum(
+        1
+        for y in range(crown_y1)
+        for x in range(crown_x0, iw)
+        if raw[y * iw + x] > 30
+    )
+    if crown_px < max(6, int(iw * ih * 0.006)):
+        return None, None
+
+    peak_fg = max(raw)
+    strong_th = max(35, int(peak_fg * 0.35))
+
+    # Upper-right search band covering the full height of '?' (hook + dot) and '±'
+    sx0 = int(iw * 0.68)
+    sy1 = min(ih, max(crown_y1 + 2, int(ih * 0.35)))
+    sw, sh = iw - sx0, sy1
+    if sw <= 2 or sh <= 2:
+        return None, None
+
+    sup_mask = [
+        1 if raw[y * iw + (sx0 + x)] > 30 else 0
+        for y in range(sh)
+        for x in range(sw)
+    ]
+
+    # Surgically sever any main-digit strokes intruding upward from y >= sy1 into the
+    # lower interface rows (y >= leak_y0), preserving superscript columns that extend
+    # upward into the crown (y < leak_y0).
+    leak_y0 = max(crown_y1, int(ih * 0.29))
+    if sy1 + 1 < ih and leak_y0 < sh:
+        leak_stack: list[int] = []
+        for x in range(sw):
+            gx = sx0 + x
+            bot_idx = (sh - 1) * sw + x
+            if (
+                sup_mask[bot_idx]
+                and raw[sy1 * iw + gx] > strong_th
+                and raw[(sy1 + 1) * iw + gx] > strong_th
+            ):
+                sup_mask[bot_idx] = 0
+                leak_stack.append(bot_idx)
+        while leak_stack:
+            cur = leak_stack.pop()
+            cy, cx = divmod(cur, sw)
+            for dy, dx in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                nx, ny = cx + dx, cy + dy
+                if 0 <= nx < sw and leak_y0 <= ny < sh:
+                    ni = ny * sw + nx
+                    if sup_mask[ni]:
+                        # Only protect a pixel that connects continuously upward
+                        # into the crown (no blank gap above it).
+                        col_up = all(
+                            sup_mask[ry * sw + nx] for ry in range(leak_y0 - 1, ny + 1)
+                        )
+                        if not col_up:
+                            sup_mask[ni] = 0
+                            leak_stack.append(ni)
+
+    # Extract 8-connected components inside the upper-right band
+    vis = [0] * (sw * sh)
+    comps: list[tuple[int, int, int, int, int, list[int]]] = []
+    for idx in range(sw * sh):
+        if sup_mask[idx] and not vis[idx]:
+            st = [idx]
+            vis[idx] = 1
+            mnx, mny, mxx, mxy = sw, sh, -1, -1
+            pixels: list[int] = []
+            while st:
+                cur = st.pop()
+                pixels.append(cur)
+                py, px = divmod(cur, sw)
+                if px < mnx:
+                    mnx = px
+                if px > mxx:
+                    mxx = px
+                if py < mny:
+                    mny = py
+                if py > mxy:
+                    mxy = py
+                for dy in (-1, 0, 1):
+                    for dx in (-1, 0, 1):
+                        nx, ny = px + dx, py + dy
+                        if 0 <= nx < sw and 0 <= ny < sh:
+                            ni = ny * sw + nx
+                            if sup_mask[ni] and not vis[ni]:
+                                vis[ni] = 1
+                                st.append(ni)
+            comps.append((mnx, mny, mxx + 1, mxy + 1, len(pixels), pixels))
+
+    # Anchor on components that start in the upper-right crown
+    crown_comps = [
+        comp
+        for comp in comps
+        if comp[1] < crown_y1 and comp[4] >= 4 and (sx0 + comp[2]) >= iw * 0.78
+    ]
+    if not crown_comps:
+        return None, None
+
+    # Attach any lower piece directly below the crown component ('?' dot or '±' minus bar)
+    kept = list(crown_comps)
+    kept_ids = {id(c) for c in kept}
+    c_x0 = min(c[0] for c in kept)
+    c_x1 = max(c[2] for c in kept)
+    c_y1 = max(c[3] for c in kept)
+    max_vgap = max(2, int(ih * 0.06))
+    for comp in comps:
+        if id(comp) in kept_ids:
+            continue
+        mnx, mny, mxx, mxy, area, _px = comp
+        if (
+            area >= 2
+            and mny >= c_y1 - 1
+            and mny <= c_y1 + max_vgap
+            and mnx >= c_x0 - 2
+            and mxx <= c_x1 + 2
+        ):
+            kept.append(comp)
+            kept_ids.add(id(comp))
+
+    kept_mask = bytearray(sw * sh)
+    for comp in kept:
+        for p in comp[5]:
+            kept_mask[p] = 1
+
+    bx0 = sx0 + min(c[0] for c in kept)
+    by0 = min(c[1] for c in kept)
+    bx1 = sx0 + max(c[2] for c in kept)
+    by1 = max(c[3] for c in kept)
+    sub_w = bx1 - bx0
+    sub_h = by1 - by0
+    sub_buf = bytearray(sub_w * sub_h)
+    for gy in range(by0, by1):
+        row_off = gy * iw
+        dst = (gy - by0) * sub_w
+        for gx in range(bx0, bx1):
+            if kept_mask[gy * sw + (gx - sx0)]:
+                sub_buf[dst + (gx - bx0)] = raw[row_off + gx]
+    sup_crop = Image.frombytes("L", (sub_w, sub_h), bytes(sub_buf))
+
+    main_buf = bytearray(raw)
+    for gy in range(sh):
+        row_off = gy * iw
+        for mx in range(sw):
+            if kept_mask[gy * sw + mx]:
+                main_buf[row_off + sx0 + mx] = 0
+    main_im = Image.frombytes("L", (iw, ih), bytes(main_buf))
+    main_tight = _crop_tight_fg(main_im, thresh=35)
+    return sup_crop, main_tight
+
+
 def _classify_2l_superscript(sup_img: Image.Image) -> str:
     """Distinguish a [2L] upper-right superscript: '±' (locked liar) vs '?' (undecided)."""
     sw, sh = sup_img.size
-    if sw <= 1 or sh <= 1:
+    if sw < 3 or sh < 4:
         return ""
     raw = sup_img.tobytes()
     peak = max(raw)
@@ -466,14 +634,15 @@ def _classify_2l_superscript(sup_img: Image.Image) -> str:
         / sw
     )
 
-    # '±' has two full-width horizontal bars (middle '+' bar and bottom '-' bar).
+    # '±' has two full-width horizontal bars (middle '+' bar and bottom '-' bar)
+    # and a roughly square aspect ratio (unlike a thin vertical digit fragment).
     # Check this before '?' template/topology matching because a separated '+' and '-'
     # also has a horizontal blank gap that mimics '?' topology.
-    if bot_max_w >= 0.75 and mid_max_w >= 0.75:
+    if sw >= 4 and (sw / sh) >= 0.50 and bot_max_w >= 0.75 and mid_max_w >= 0.75:
         return "±"
     s_ch, s_sc = recognize_board_glyph(sup_img, allow_radical=False, allow_question=True)
     # '?' has a narrow bottom dot and matches the '?' glyph template/topology.
-    if (s_ch == "?" and s_sc > 0.35) or bot_max_w < 0.65:
+    if sh >= 5 and ((s_ch == "?" and s_sc > 0.35) or bot_max_w < 0.65):
         return "?"
     return ""
 
@@ -636,7 +805,37 @@ def _classify_cell(
                 dimmed=dimmed,
             )
         if is_2l:
-            # [2L][2X]: two digits + optional upper-right '±' (confirmed liar) or '?' (undecided)
+            # [2L][2X]: two digits + optional upper-right '±' (confirmed liar) or '?' (undecided).
+            # Extract upper-right corner superscript in 2D first so '?' / '±' positioned directly
+            # above the rightmost digit is cleanly separated before horizontal segmentation.
+            sup_crop, main_tight = _extract_2l_superscript_and_main(fg_full)
+            sup_detected = ""
+            if sup_crop is not None and main_tight is not None:
+                sup_detected = _classify_2l_superscript(sup_crop)
+                if sup_detected in ("±", "?"):
+                    for split_th in (80, 110, 135, 70):
+                        boxes = segment_text_line(
+                            main_tight, thresh=80, do_strip=False, split_thresh=split_th
+                        )
+                        if len(boxes) == 2:
+                            d1, s1 = recognize_board_glyph(
+                                main_tight.crop(boxes[0]), allow_question=False
+                            )
+                            d2, s2 = recognize_board_glyph(
+                                main_tight.crop(boxes[1]), allow_question=False
+                            )
+                            if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
+                                return Cell(
+                                    row=r,
+                                    col=c,
+                                    state=CellState.CLUE,
+                                    clue_pair=(int(d1), int(d2)),
+                                    raw_text=f"{d1}{d2}{sup_detected}",
+                                    colored=colored,
+                                    dimmed=dimmed,
+                                    liar_marked=(sup_detected == "±"),
+                                )
+            # Fallback for horizontally separated upper-right superscripts
             for split_th in (70, 95, 120, 140):
                 boxes = segment_text_line(fg_tight, thresh=60, do_strip=False, split_thresh=split_th)
                 if len(boxes) == 3:
@@ -644,7 +843,7 @@ def _classify_cell(
                     main_h = max(b0[3] - b0[1], b1[3] - b1[1])
                     main_top = min(b0[1], b1[1])
                     b2_h = b2[3] - b2[1]
-                    if b2_h <= main_h * 0.68 and b2[3] <= main_top + main_h * 0.55:
+                    if b2[1] < main_top and b2_h <= main_h * 0.68 and b2[3] <= main_top + main_h * 0.55:
                         d1, s1 = recognize_board_glyph(fg_tight.crop(b0), allow_question=False)
                         d2, s2 = recognize_board_glyph(fg_tight.crop(b1), allow_question=False)
                         if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
@@ -671,6 +870,16 @@ def _classify_cell(
                                     dimmed=dimmed,
                                     liar_marked=False,
                                 )
+            if sup_detected in ("±", "?"):
+                # Do not fall through and misread an unstripped superscript+digit as a plain pair
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.UNKNOWN,
+                    raw_text=ch_q,
+                    colored=colored,
+                    dimmed=dimmed,
+                )
         for split_th in (80, 110, 135):
             boxes = segment_text_line(fg_tight, thresh=80, do_strip=False, split_thresh=split_th)
             if len(boxes) == 2:
@@ -862,8 +1071,29 @@ def _classify_cell(
     # Rule [2L] Liar: digit clue (1 or 2 digits for [2L][2A]) with optional upper-right
     # `±` (confirmed liar) or `?` (undecided liar status) superscript
     if is_2l:
+        sup_crop, main_tight = _extract_2l_superscript_and_main(fg_full)
+        sup_detected = ""
+        if sup_crop is not None and main_tight is not None:
+            sup_detected = _classify_2l_superscript(sup_crop)
+            if sup_detected in ("±", "?"):
+                val = (
+                    _parse_multi_digit_clue(main_tight, max_val=64)
+                    if is_2a
+                    else _parse_single_digit_clue(main_tight)
+                )
+                if val is not None:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_value=val,
+                        raw_text=f"{val}{sup_detected}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=(sup_detected == "±"),
+                    )
         ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
-        if ch_q == "?" and score_q > 0.35:
+        if not sup_detected and ch_q == "?" and score_q > 0.35:
             return Cell(
                 row=r,
                 col=c,
@@ -879,7 +1109,7 @@ def _classify_cell(
                 main_h = max(b0[3] - b0[1], b1[3] - b1[1])
                 main_top = min(b0[1], b1[1])
                 b2_h = b2[3] - b2[1]
-                if b2_h <= main_h * 0.68 and b2[3] <= main_top + main_h * 0.55:
+                if b2[1] < main_top and b2_h <= main_h * 0.68 and b2[3] <= main_top + main_h * 0.55:
                     d1, s1 = recognize_board_glyph(fg_tight.crop(b0), allow_question=False)
                     d2, s2 = recognize_board_glyph(fg_tight.crop(b1), allow_question=False)
                     if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
@@ -912,7 +1142,7 @@ def _classify_cell(
                 b0, b1 = boxes[0], boxes[1]
                 b0_h = b0[3] - b0[1]
                 b1_h = b1[3] - b1[1]
-                if b1_h <= b0_h * 0.68 and b1[3] <= b0[1] + b0_h * 0.50:
+                if b1[1] < b0[1] and b1_h <= b0_h * 0.68 and b1[3] <= b0[1] + b0_h * 0.50:
                     d_ch, d_sc = recognize_board_glyph(fg_tight.crop(b0), allow_question=False)
                     if d_ch.isdigit() and d_sc > 0.35:
                         sup = _classify_2l_superscript(fg_tight.crop(b1))
@@ -938,7 +1168,7 @@ def _classify_cell(
                                 dimmed=dimmed,
                                 liar_marked=False,
                             )
-                elif is_2a:
+                elif is_2a and not sup_detected:
                     d1, s1 = recognize_board_glyph(fg_tight.crop(b0), allow_question=False)
                     d2, s2 = recognize_board_glyph(fg_tight.crop(b1), allow_question=False)
                     if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
@@ -954,6 +1184,15 @@ def _classify_cell(
                                 dimmed=dimmed,
                                 liar_marked=False,
                             )
+        if sup_detected in ("±", "?"):
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text=ch_q,
+                colored=colored,
+                dimmed=dimmed,
+            )
         ch_d, score_d = recognize_board_glyph(fg_tight, allow_question=False)
         if ch_d.isdigit() and score_d > 0.35:
             return Cell(

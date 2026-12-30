@@ -289,14 +289,40 @@ def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEn
     return (rows, cols), entries
 
 
-def _detect_level_list_boxes(canvas: Image.Image) -> list[MenuEntry]:
-    """Detect closed atomic square boxes in the main area of Level List screens."""
+def _has_selected_background(rgb: Image.Image, rect: Rect, pad_frac: float = 0.14) -> bool:
+    """Return True if a box interior has the olive-yellow active-section highlight background."""
+    pad = max(3, int(min(rect.w, rect.h) * pad_frac))
+    x0 = rect.x + pad
+    y0 = rect.y + pad
+    x1 = rect.x + rect.w - pad
+    y1 = rect.y + rect.h - pad
+    if x1 <= x0 or y1 <= y0:
+        return False
+    crop = rgb.crop((x0, y0, x1, y1))
+    cw, ch = crop.size
+    raw = crop.tobytes()
+    total = cw * ch
+    olive = 0
+    for i in range(0, len(raw), 3):
+        r, g, b = raw[i], raw[i + 1], raw[i + 2]
+        if 25 <= r <= 140 and 25 <= g <= 140 and b <= 40 and (r - b) >= 20 and (g - b) >= 20:
+            olive += 1
+    return (olive / max(1, total)) > 0.30
+
+
+def _detect_atomic_boxes(
+    canvas: Image.Image,
+    x_lo: int,
+    x_hi: int,
+    *,
+    detect_selected: bool = False,
+) -> list[MenuEntry]:
+    """Detect closed atomic square boxes in `[x_lo, x_hi)` and classify each by interior glyph."""
     w, h = canvas.size
     rgb = canvas.convert("RGB")
     gray = canvas.convert("L")
     data = gray.tobytes()
     border_thresh = 140
-    x_lo, x_hi = int(w * 0.08), int(w * 0.80)
     y_lo, y_hi = int(h * 0.02), int(h * 0.97)
     max_gap = max(2, int(round(h / 350)))
     min_seg = max(10, int(h * 0.035))
@@ -436,6 +462,7 @@ def _detect_level_list_boxes(canvas: Image.Image) -> list[MenuEntry]:
             else:
                 status = MenuEntryStatus.ELIGIBLE
             fp = _compute_glyph_fingerprint(mask, cw, ch)
+            is_selected = _has_selected_background(rgb, rect, pad_frac=0.14) if detect_selected else False
             cx, cy = rect.center
             entries.append(
                 MenuEntry(
@@ -446,9 +473,22 @@ def _detect_level_list_boxes(canvas: Image.Image) -> list[MenuEntry]:
                     grid_pos=None,
                     bright_border=True,
                     fingerprint=fp,
+                    selected=is_selected,
                 )
             )
     return entries
+
+
+def _detect_level_list_boxes(canvas: Image.Image) -> list[MenuEntry]:
+    """Detect closed atomic square boxes in the main area of Level List screens."""
+    w, _h = canvas.size
+    return _detect_atomic_boxes(canvas, int(w * 0.08), int(w * 0.80), detect_selected=False)
+
+
+def _detect_section_nav_boxes(canvas: Image.Image) -> list[MenuEntry]:
+    """Detect the right-hand section navigation grid boxes on menu screens."""
+    w, _h = canvas.size
+    return _detect_atomic_boxes(canvas, int(w * 0.80), w, detect_selected=True)
 
 
 def _offset_entry(entry: MenuEntry, dx: int, dy: int) -> MenuEntry:
@@ -462,6 +502,7 @@ def _offset_entry(entry: MenuEntry, dx: int, dy: int) -> MenuEntry:
         grid_pos=entry.grid_pos,
         bright_border=entry.bright_border,
         fingerprint=entry.fingerprint,
+        selected=entry.selected,
     )
 
 
@@ -484,25 +525,31 @@ def detect_menu(im: Image.Image) -> MenuState:
     grid_res = _detect_menu_grid(canvas)
     if grid_res is not None:
         grid_shape, entries = grid_res
+        nav_sections = _detect_section_nav_boxes(canvas)
         if off_x or off_y:
             entries = [_offset_entry(e, off_x, off_y) for e in entries]
+            nav_sections = [_offset_entry(e, off_x, off_y) for e in nav_sections]
         return MenuState(
             kind=MenuScreenKind.GRID,
             entries=entries,
             grid_shape=grid_shape,
             image_size=orig_size,
             canvas_offset=(off_x, off_y),
+            nav_sections=nav_sections,
         )
 
     boxes = _detect_level_list_boxes(canvas)
     if boxes:
+        nav_sections = _detect_section_nav_boxes(canvas)
         if off_x or off_y:
             boxes = [_offset_entry(e, off_x, off_y) for e in boxes]
+            nav_sections = [_offset_entry(e, off_x, off_y) for e in nav_sections]
         return MenuState(
             kind=MenuScreenKind.LEVEL_LIST,
             entries=boxes,
             image_size=orig_size,
             canvas_offset=(off_x, off_y),
+            nav_sections=nav_sections,
         )
 
     return MenuState(

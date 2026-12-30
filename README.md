@@ -56,6 +56,9 @@ python -m mv_solver solve --mode batch --solve-to 10
 
 # Autocomplete every eligible section in a Level List or Grid menu
 python -m mv_solver solve --mode batch --autocomplete
+
+# Autocomplete the current section, then navigate to and autocomplete every remaining unsolved section
+python -m mv_solver solve --mode batch --fullauto
 ```
 
 Press **`ESC`** at any time during live solving to abort cleanly.

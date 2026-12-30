@@ -524,5 +524,363 @@ class TestAutocompleteMock(unittest.TestCase):
         self.assertEqual(len(backend.clicks), 4)
 
 
+@dataclass
+class _NavSectionSpec:
+    nav_id: str
+    nav_rect: Rect
+    menu_kind: MenuScreenKind
+    sub_sections: dict[str, _SectionSpec]
+    initial_status: MenuEntryStatus = MenuEntryStatus.ELIGIBLE
+    initially_locked_subs: set[str] | None = None
+    unlocks_nav: list[str] | None = None
+    unswitchable: bool = False
+
+
+class _FakeFullautoBackend:
+    """Multi-section menu backend simulating right-hand section navigation + inner puzzle solving."""
+
+    def __init__(
+        self,
+        nav_specs: list[_NavSectionSpec],
+        initial_nav_id: str,
+        abort_on_click: int | None = None,
+    ) -> None:
+        self.nav_specs = {s.nav_id: s for s in nav_specs}
+        self.nav_order = [s.nav_id for s in nav_specs]
+        self.nav_status: dict[str, MenuEntryStatus] = {s.nav_id: s.initial_status for s in nav_specs}
+        self.sub_backends: dict[str, _FakeAutocompleteBackend] = {
+            s.nav_id: _FakeAutocompleteBackend(
+                s.menu_kind,
+                s.sub_sections,
+                initially_locked=s.initially_locked_subs,
+            )
+            for s in nav_specs
+        }
+        self.current_nav_id = initial_nav_id
+        self.abort_on_click = abort_on_click
+        self.clicks: list[tuple[int, int, str]] = []
+        self.nav_clicks: list[str] = []
+        self.entered_nav_ids: list[str] = [initial_nav_id]
+
+    @property
+    def _curr(self) -> _FakeAutocompleteBackend:
+        return self.sub_backends[self.current_nav_id]
+
+    def _sync_nav_completion(self) -> None:
+        spec = self.nav_specs[self.current_nav_id]
+        sub = self._curr
+        if spec.sub_sections and all(
+            sid in sub.completed or s.entry.status == MenuEntryStatus.COMPLETED
+            for sid, s in spec.sub_sections.items()
+        ):
+            self.nav_status[self.current_nav_id] = MenuEntryStatus.COMPLETED
+            for unlock_id in spec.unlocks_nav or []:
+                if self.nav_status.get(unlock_id) == MenuEntryStatus.LOCKED:
+                    self.nav_status[unlock_id] = MenuEntryStatus.ELIGIBLE
+
+    def capture(self) -> Image.Image:
+        return self._curr.capture()
+
+    def menu_state(self) -> MenuState:
+        base = self._curr.menu_state()
+        if base.kind == MenuScreenKind.UNKNOWN:
+            return base
+        self._sync_nav_completion()
+        nav_entries: list[MenuEntry] = []
+        for nid in self.nav_order:
+            spec = self.nav_specs[nid]
+            r = spec.nav_rect
+            cx, cy = r.center
+            nav_entries.append(
+                MenuEntry(
+                    rect=r,
+                    status=self.nav_status[nid],
+                    norm_center=(cx / 800.0, cy / 700.0),
+                    norm_size=(r.w / 800.0, r.h / 700.0),
+                    selected=(nid == self.current_nav_id),
+                )
+            )
+        base.nav_sections = nav_entries
+        return base
+
+    def game_state(self) -> GameState:
+        return self._curr.game_state()
+
+    def click(self, x: int, y: int, button: str) -> None:
+        self.clicks.append((x, y, button))
+        if self._curr.screen == "menu" and button == "left":
+            for nid in self.nav_order:
+                spec = self.nav_specs[nid]
+                if _hit(spec.nav_rect, x, y):
+                    self.nav_clicks.append(nid)
+                    if self.nav_status[nid] == MenuEntryStatus.LOCKED or spec.unswitchable:
+                        return
+                    self.current_nav_id = nid
+                    self.entered_nav_ids.append(nid)
+                    return
+        self._curr.click(x, y, button)
+        self._sync_nav_completion()
+
+    def should_abort(self) -> bool:
+        return self.abort_on_click is not None and len(self.clicks) >= self.abort_on_click
+
+
+def _make_fullauto_controller(backend: _FakeFullautoBackend) -> SolverController:
+    class _R:
+        def read(self, _im: Image.Image) -> GameState:
+            return backend.game_state()
+
+    return SolverController(
+        backend=backend,  # type: ignore[arg-type]
+        reader=_R(),  # type: ignore[arg-type]
+        menu_reader=lambda _im: backend.menu_state(),
+        exit_button_detector=lambda _im: _FakeAutocompleteBackend.EXIT_X_RECT,
+    )
+
+
+class TestFullautoMock(unittest.TestCase):
+    def test_cli_parser_fullauto_mutual_exclusion(self) -> None:
+        parser = build_parser()
+        args = parser.parse_args(["solve", "--fullauto"])
+        self.assertTrue(args.fullauto)
+        self.assertFalse(args.autocomplete)
+        self.assertIsNone(args.solve_count)
+        self.assertIsNone(args.solve_to)
+
+        for argv in [
+            ["solve", "--fullauto", "--autocomplete"],
+            ["solve", "--fullauto", "--solve-count", "3"],
+            ["solve", "--fullauto", "--solve-to", "10"],
+        ]:
+            with self.subTest(argv=argv), redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    parser.parse_args(argv)
+
+    def test_fullauto_unknown_screen_and_dry_run_make_zero_clicks(self) -> None:
+        backend_unknown = _FakeAutocompleteBackend(MenuScreenKind.UNKNOWN, {})
+        ctrl_unknown = _FakeMenuController.make(backend_unknown)
+        res_err = ctrl_unknown.run_fullauto(menu_transition_delay=0.0)
+        self.assertEqual(res_err.outcome, "ERROR")
+        self.assertEqual(len(backend_unknown.clicks), 0)
+
+        for kind, entry in [
+            (MenuScreenKind.LEVEL_LIST, _ll_entry(0)),
+            (MenuScreenKind.GRID, _grid_entry(1, 1)),
+        ]:
+            with self.subTest(kind=kind):
+                b = _FakeFullautoBackend(
+                    [
+                        _NavSectionSpec("n0", Rect(680, 100, 40, 40), kind, {"s0": _SectionSpec(entry, "pass")}),
+                        _NavSectionSpec("n1", Rect(680, 150, 40, 40), MenuScreenKind.GRID, {}),
+                    ],
+                    initial_nav_id="n0",
+                )
+                c = _make_fullauto_controller(b)
+                res_dry = c.run_fullauto(dry_run=True, menu_transition_delay=0.0)
+                self.assertEqual(res_dry.outcome, "DRY_RUN")
+                self.assertIn("2 unsolved navigation section(s)", res_dry.message)
+                self.assertEqual(len(b.clicks), 0)
+
+    def test_fullauto_multi_section_workflow(self) -> None:
+        nav_specs = [
+            # Already completed starting section (0 eligible items) -> immediately navigates on
+            _NavSectionSpec(
+                nav_id="nav0_done",
+                nav_rect=Rect(680, 100, 40, 40),
+                menu_kind=MenuScreenKind.LEVEL_LIST,
+                sub_sections={"y0": _SectionSpec(_ll_entry(0, MenuEntryStatus.COMPLETED), "pass")},
+                initial_status=MenuEntryStatus.COMPLETED,
+            ),
+            # Unsolved LEVEL_LIST with 1 pass + 1 fail -> remains ELIGIBLE after finishing, must not re-enter
+            _NavSectionSpec(
+                nav_id="nav1_ll_mixed",
+                nav_rect=Rect(680, 150, 40, 40),
+                menu_kind=MenuScreenKind.LEVEL_LIST,
+                sub_sections={
+                    "ll_ok": _SectionSpec(_ll_entry(0), "pass", initial_clears=9),
+                    "ll_fail": _SectionSpec(_ll_entry(1), "fail", initial_clears=2),
+                },
+                initial_status=MenuEntryStatus.ELIGIBLE,
+            ),
+            # Yellow completed section -> must be skipped
+            _NavSectionSpec(
+                nav_id="nav2_yellow",
+                nav_rect=Rect(725, 150, 40, 40),
+                menu_kind=MenuScreenKind.LEVEL_LIST,
+                sub_sections={"ll_skip": _SectionSpec(_ll_entry(0), "pass")},
+                initial_status=MenuEntryStatus.COMPLETED,
+            ),
+            # Unsolved GRID section -> tests LEVEL_LIST -> GRID switch and unlocks nav5_unlocked
+            _NavSectionSpec(
+                nav_id="nav3_grid",
+                nav_rect=Rect(680, 200, 40, 40),
+                menu_kind=MenuScreenKind.GRID,
+                sub_sections={
+                    "g_ok": _SectionSpec(_grid_entry(1, 1), "pass", initial_clears=0),
+                },
+                initial_status=MenuEntryStatus.ELIGIBLE,
+                unlocks_nav=["nav5_unlocked"],
+            ),
+            # Unswitchable nav icon -> clicked once, skipped cleanly
+            _NavSectionSpec(
+                nav_id="nav4_unswitchable",
+                nav_rect=Rect(725, 200, 40, 40),
+                menu_kind=MenuScreenKind.GRID,
+                sub_sections={"g_bad": _SectionSpec(_grid_entry(1, 1), "pass")},
+                initial_status=MenuEntryStatus.ELIGIBLE,
+                unswitchable=True,
+            ),
+            # Initially locked -> unlocked by completing nav3_grid, then navigated to and solved
+            _NavSectionSpec(
+                nav_id="nav5_unlocked",
+                nav_rect=Rect(680, 250, 40, 40),
+                menu_kind=MenuScreenKind.LEVEL_LIST,
+                sub_sections={
+                    "ll_u": _SectionSpec(_ll_entry(0), "pass", initial_clears=9),
+                },
+                initial_status=MenuEntryStatus.LOCKED,
+            ),
+            # Permanently locked -> must never be clicked
+            _NavSectionSpec(
+                nav_id="nav6_locked",
+                nav_rect=Rect(725, 250, 40, 40),
+                menu_kind=MenuScreenKind.GRID,
+                sub_sections={},
+                initial_status=MenuEntryStatus.LOCKED,
+            ),
+        ]
+        backend = _FakeFullautoBackend(nav_specs, initial_nav_id="nav0_done")
+        ctrl = _make_fullauto_controller(backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl.run_fullauto(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+            )
+
+        self.assertEqual(res.outcome, "FULLAUTO_DONE")
+        self.assertEqual(
+            backend.entered_nav_ids,
+            ["nav0_done", "nav1_ll_mixed", "nav3_grid", "nav5_unlocked"],
+        )
+        self.assertEqual(
+            backend.nav_clicks,
+            ["nav1_ll_mixed", "nav3_grid", "nav4_unswitchable", "nav5_unlocked"],
+        )
+        self.assertNotIn("nav2_yellow", backend.nav_clicks)
+        self.assertNotIn("nav6_locked", backend.nav_clicks)
+        self.assertEqual(res.nav_sections_visited, 4)
+        self.assertEqual(res.sections_attempted, 4)  # ll_ok, ll_fail, g_ok, ll_u
+        self.assertEqual(res.sections_completed, 3)  # ll_ok, g_ok, ll_u
+        self.assertEqual(res.sections_failed, 1)  # ll_fail
+        self.assertEqual(res.puzzles_cleared, 3)
+
+    def test_fullauto_esc_abort_stops_cleanly(self) -> None:
+        nav_specs = [
+            _NavSectionSpec(
+                nav_id="n0",
+                nav_rect=Rect(680, 100, 40, 40),
+                menu_kind=MenuScreenKind.LEVEL_LIST,
+                sub_sections={},
+                initial_status=MenuEntryStatus.COMPLETED,
+            ),
+            _NavSectionSpec(
+                nav_id="n1",
+                nav_rect=Rect(680, 150, 40, 40),
+                menu_kind=MenuScreenKind.LEVEL_LIST,
+                sub_sections={"s1": _SectionSpec(_ll_entry(0), "pass")},
+                initial_status=MenuEntryStatus.ELIGIBLE,
+            ),
+        ]
+        backend = _FakeFullautoBackend(nav_specs, initial_nav_id="n0", abort_on_click=1)
+        ctrl = _make_fullauto_controller(backend)
+        res = ctrl.run_fullauto(
+            mode="batch",
+            click_delay=0.0,
+            menu_transition_delay=0.0,
+            rules_start_delay=0.0,
+            next_level_delay=0.0,
+        )
+        self.assertEqual(res.outcome, "ABORTED")
+
+    def test_real_screenshot_fullauto_navigation(self) -> None:
+        ll_full = Image.open(UX / "level-list-full.png").convert("RGB")
+        menu_initial = detect_menu(ll_full)
+        first_unsolved_nav = next(
+            s for s in menu_initial.nav_sections if s.status == MenuEntryStatus.ELIGIBLE and not s.selected
+        )
+
+        # Build a second screenshot representing the newly selected section (`first_unsolved_nav`)
+        # with all sidebar sections now completed (yellow) and highlight moved to `first_unsolved_nav`.
+        all_done = ll_full.copy()
+        selected_orig = next(s for s in menu_initial.nav_sections if s.selected)
+        yellow_sample = next(
+            s for s in menu_initial.nav_sections if s.status == MenuEntryStatus.COMPLETED and not s.selected
+        )
+        ys_pad = 8
+        yellow_tile = ll_full.crop((
+            yellow_sample.rect.x + ys_pad,
+            yellow_sample.rect.y + ys_pad,
+            yellow_sample.rect.x + yellow_sample.rect.w - ys_pad,
+            yellow_sample.rect.y + yellow_sample.rect.h - ys_pad,
+        ))
+        selected_tile = ll_full.crop((
+            selected_orig.rect.x + ys_pad,
+            selected_orig.rect.y + ys_pad,
+            selected_orig.rect.x + selected_orig.rect.w - ys_pad,
+            selected_orig.rect.y + selected_orig.rect.h - ys_pad,
+        ))
+        # Clear highlight from originally selected slot
+        all_done.paste(
+            yellow_tile.resize(
+                (selected_orig.rect.w - 2 * ys_pad, selected_orig.rect.h - 2 * ys_pad),
+                Image.Resampling.LANCZOS,
+            ),
+            (selected_orig.rect.x + ys_pad, selected_orig.rect.y + ys_pad),
+        )
+        for s in menu_initial.nav_sections:
+            if s.status == MenuEntryStatus.ELIGIBLE:
+                tile = selected_tile if s == first_unsolved_nav else yellow_tile
+                resized = tile.resize(
+                    (s.rect.w - 2 * ys_pad, s.rect.h - 2 * ys_pad),
+                    Image.Resampling.LANCZOS,
+                )
+                all_done.paste(resized, (s.rect.x + ys_pad, s.rect.y + ys_pad))
+
+        class _RealNavBackend:
+            def __init__(self) -> None:
+                self.switched = False
+                self.clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                return all_done if self.switched else ll_full
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                if button == "left" and _hit(first_unsolved_nav.rect, x, y):
+                    self.switched = True
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _RealNavBackend()
+        ctrl = SolverController(backend=backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl.run_fullauto(
+                mode="batch",
+                click_delay=0.0,
+                menu_transition_delay=0.0,
+            )
+
+        self.assertEqual(res.outcome, "FULLAUTO_DONE")
+        self.assertTrue(backend.switched)
+        self.assertEqual(res.nav_sections_visited, 2)
+        self.assertEqual(len(backend.clicks), 1)
+        self.assertEqual(backend.clicks[0], (*first_unsolved_nav.rect.center, "left"))
+
+
 if __name__ == "__main__":
     unittest.main()

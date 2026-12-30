@@ -112,6 +112,34 @@ class TestVisionMenu(unittest.TestCase):
                 self.assertEqual(shifted.canvas_offset, (0, bar_h))
                 self.assertEqual(len(shifted.entries), len(native.entries))
                 self.assertEqual(shifted.entries[0].rect.y, native.entries[0].rect.y + bar_h)
+                self.assertEqual(len(shifted.nav_sections), len(native.nav_sections))
+                self.assertEqual(
+                    shifted.nav_sections[0].rect.y, native.nav_sections[0].rect.y + bar_h
+                )
+
+    def test_section_navigation_sidebar_detection(self) -> None:
+        cases = [
+            ("level-list-full.png", 14, 5, 2, 7, 0),
+            ("level-list-unsolved.png", 9, 0, 7, 2, 0),
+            ("extra-levels.png", 14, 5, 2, 7, 4),
+            ("grid-unsolved.png", 14, 5, 2, 7, 7),
+            ("grid-solved.png", 14, 5, 2, 7, 6),
+        ]
+        for fname, total, comp, locked, elig, sel_idx in cases:
+            base = Image.open(UX / fname).convert("RGB")
+            for sz in [None, (1920, 1080), (1280, 720)]:
+                im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
+                with self.subTest(file=fname, size=sz or base.size):
+                    ms = detect_menu(im)
+                    self.assertEqual(len(ms.nav_sections), total)
+                    cnts = self._counts(ms.nav_sections)
+                    self.assertEqual(cnts[MenuEntryStatus.COMPLETED], comp)
+                    self.assertEqual(cnts[MenuEntryStatus.LOCKED], locked)
+                    self.assertEqual(cnts[MenuEntryStatus.ELIGIBLE], elig)
+                    selected_indices = [i for i, s in enumerate(ms.nav_sections) if s.selected]
+                    self.assertEqual(selected_indices, [sel_idx])
+                    for s in ms.nav_sections:
+                        self.assertGreaterEqual(s.rect.center[0], im.width * 0.80)
 
     def test_synthetic_locked_cell_in_grid(self) -> None:
         base = Image.open(UX / "grid-unsolved.png").convert("RGB")

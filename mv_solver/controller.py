@@ -83,12 +83,13 @@ class Win32Backend:
 
 @dataclass
 class RunResult:
-    outcome: str  # PERFECT_CLEAR, SOLVED, FAILURE, DRY_RUN, STUCK, ABORTED, ERROR, MAX_STEPS, AUTOCOMPLETE_DONE
+    outcome: str  # PERFECT_CLEAR, SOLVED, FAILURE, DRY_RUN, STUCK, ABORTED, ERROR, MAX_STEPS, AUTOCOMPLETE_DONE, FULLAUTO_DONE
     steps: int = 0
     puzzles_cleared: int = 0
     sections_attempted: int = 0
     sections_completed: int = 0
     sections_failed: int = 0
+    nav_sections_visited: int = 0
     moves_executed: list[Move] = field(default_factory=list)
     last_state: GameState | None = None
     message: str = ""
@@ -1493,3 +1494,213 @@ class SolverController:
                     last_state=last_state,
                     message=f"Failed to return to {expected_kind.value} menu after section #{sections_attempted}.",
                 )
+
+    def run_fullauto(
+        self,
+        mode: str = "batch",
+        dry_run: bool = False,
+        click_delay: float = 0.15,
+        max_steps: int = 200,
+        debug_dir: Path | None = None,
+        frame_wait_timeout: float = 1.0,
+        next_level_delay: float = 2.0,
+        rules_start_delay: float = 2.0,
+        modal_wait_timeout: float = 1.5,
+        menu_transition_delay: float = 1.5,
+        level_list_target: int = 10,
+    ) -> RunResult:
+        """Autocomplete the current section, then navigate to each remaining unsolved section."""
+        if mode not in ("single", "batch"):
+            raise ValueError(f"Unsupported mode: {mode!r}")
+
+        if self.backend.should_abort():
+            return RunResult(
+                outcome="ABORTED",
+                message="Aborted by user (ESC pressed).",
+            )
+
+        im, menu, aborted = self._capture_menu_state(expected_kind=None, retries=1, retry_delay=0.15)
+        if aborted:
+            return RunResult(
+                outcome="ABORTED",
+                message="Aborted by user (ESC pressed).",
+            )
+        if menu.kind == MenuScreenKind.UNKNOWN:
+            self._save_debug(debug_dir, im, "fullauto_unknown_screen")
+            return RunResult(
+                outcome="ERROR",
+                message="Could not identify current screen as Level List or Grid.",
+            )
+
+        if dry_run:
+            initial_eligible = sum(1 for e in menu.entries if e.status == MenuEntryStatus.ELIGIBLE)
+            unsolved_nav = sum(1 for s in menu.nav_sections if s.status == MenuEntryStatus.ELIGIBLE)
+            return RunResult(
+                outcome="DRY_RUN",
+                message=(
+                    f"Dry-run detected {menu.kind.value} menu with "
+                    f"{initial_eligible} eligible item(s) and {unsolved_nav} unsolved navigation section(s)."
+                ),
+            )
+
+        visited_nav: list[MenuEntry] = []
+        initial_selected = next((s for s in menu.nav_sections if s.selected), None)
+        if initial_selected is not None:
+            visited_nav.append(initial_selected)
+
+        nav_sections_visited = 0
+        total_steps = 0
+        total_puzzles_cleared = 0
+        total_sections_attempted = 0
+        total_sections_completed = 0
+        total_sections_failed = 0
+        last_state: GameState | None = None
+
+        def _make_result(outcome: str, message: str, failure_report: str | None = None) -> RunResult:
+            return RunResult(
+                outcome=outcome,
+                steps=total_steps,
+                puzzles_cleared=total_puzzles_cleared,
+                sections_attempted=total_sections_attempted,
+                sections_completed=total_sections_completed,
+                sections_failed=total_sections_failed,
+                nav_sections_visited=nav_sections_visited,
+                last_state=last_state,
+                message=message,
+                failure_report=failure_report,
+            )
+
+        while True:
+            if self.backend.should_abort():
+                return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+
+            nav_sections_visited += 1
+            logger.info(
+                "Fullauto starting autocomplete on navigation section #%d (%s).",
+                nav_sections_visited,
+                menu.kind.value,
+            )
+            res = self.run_autocomplete(
+                mode=mode,
+                dry_run=False,
+                click_delay=click_delay,
+                max_steps=max_steps,
+                debug_dir=debug_dir,
+                frame_wait_timeout=frame_wait_timeout,
+                next_level_delay=next_level_delay,
+                rules_start_delay=rules_start_delay,
+                modal_wait_timeout=modal_wait_timeout,
+                menu_transition_delay=menu_transition_delay,
+                level_list_target=level_list_target,
+            )
+            total_steps += res.steps
+            total_puzzles_cleared += res.puzzles_cleared
+            total_sections_attempted += res.sections_attempted
+            total_sections_completed += res.sections_completed
+            total_sections_failed += res.sections_failed
+            if res.last_state is not None:
+                last_state = res.last_state
+
+            if res.outcome == "ABORTED":
+                return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+            if res.outcome != "AUTOCOMPLETE_DONE":
+                return _make_result(res.outcome, res.message, failure_report=res.failure_report)
+
+            if self.backend.should_abort():
+                return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+
+            im, menu, aborted = self._capture_menu_state(expected_kind=None)
+            if aborted:
+                return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+            if menu.kind == MenuScreenKind.UNKNOWN:
+                self._save_debug(debug_dir, im, "fullauto_lost_menu")
+                return _make_result(
+                    "ERROR",
+                    "Lost menu screen while scanning section navigation.",
+                )
+
+            curr_selected = next((s for s in menu.nav_sections if s.selected), None)
+            if curr_selected is not None and not any(entries_match(curr_selected, v) for v in visited_nav):
+                visited_nav.append(curr_selected)
+
+            while True:
+                if self.backend.should_abort():
+                    return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+
+                next_nav_candidates = [
+                    s
+                    for s in menu.nav_sections
+                    if s.status == MenuEntryStatus.ELIGIBLE
+                    and not s.selected
+                    and not any(entries_match(s, v) for v in visited_nav)
+                ]
+                if not next_nav_candidates:
+                    return _make_result(
+                        "FULLAUTO_DONE",
+                        (
+                            f"Fullauto finished after {nav_sections_visited} navigation section(s): "
+                            f"{total_sections_attempted} attempted, {total_sections_completed} completed, "
+                            f"{total_sections_failed} failed ({total_puzzles_cleared} puzzle(s) cleared)."
+                        ),
+                    )
+
+                nav_target = next_nav_candidates[0]
+                visited_nav.append(nav_target)
+                prev_selected = next((s for s in menu.nav_sections if s.selected), None)
+                nx, ny = nav_target.rect.center
+                logger.info(
+                    "Fullauto navigating to next unsolved section at (%d, %d) (remaining_unvisited=%d).",
+                    nx,
+                    ny,
+                    len(next_nav_candidates),
+                )
+                self.backend.click(nx, ny, "left")
+                if self._sleep_abortable(menu_transition_delay):
+                    return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+
+                im, new_menu, aborted = self._capture_menu_state(expected_kind=None)
+                if aborted:
+                    return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                if new_menu.kind == MenuScreenKind.UNKNOWN:
+                    self._save_debug(debug_dir, im, "fullauto_nav_unknown_screen")
+                    return _make_result(
+                        "ERROR",
+                        "Could not identify menu screen after clicking section navigation icon.",
+                    )
+
+                new_selected = next((s for s in new_menu.nav_sections if s.selected), None)
+                if (
+                    prev_selected is not None
+                    and new_selected is not None
+                    and entries_match(new_selected, prev_selected)
+                    and not entries_match(new_selected, nav_target)
+                ):
+                    if self._sleep_abortable(0.5):
+                        return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                    im, new_menu, aborted = self._capture_menu_state(expected_kind=None)
+                    if aborted:
+                        return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                    if new_menu.kind == MenuScreenKind.UNKNOWN:
+                        self._save_debug(debug_dir, im, "fullauto_nav_unknown_screen")
+                        return _make_result(
+                            "ERROR",
+                            "Could not identify menu screen after clicking section navigation icon.",
+                        )
+                    new_selected = next((s for s in new_menu.nav_sections if s.selected), None)
+                    if (
+                        new_selected is not None
+                        and entries_match(new_selected, prev_selected)
+                        and not entries_match(new_selected, nav_target)
+                    ):
+                        logger.warning(
+                            "Navigation section at (%d, %d) did not switch after clicking; skipping.",
+                            nx,
+                            ny,
+                        )
+                        menu = new_menu
+                        continue
+
+                menu = new_menu
+                if new_selected is not None and not any(entries_match(new_selected, v) for v in visited_nav):
+                    visited_nav.append(new_selected)
+                break

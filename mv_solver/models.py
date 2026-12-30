@@ -308,6 +308,7 @@ class MenuEntry:
     grid_pos: tuple[int, int] | None = None
     bright_border: bool = True
     fingerprint: tuple[int, ...] = ()
+    selected: bool = False
 
 
 @dataclass
@@ -317,3 +318,4 @@ class MenuState:
     grid_shape: tuple[int, int] | None = None
     image_size: tuple[int, int] = (0, 0)
     canvas_offset: tuple[int, int] = (0, 0)
+    nav_sections: list[MenuEntry] = field(default_factory=list)

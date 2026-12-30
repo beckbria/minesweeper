@@ -281,7 +281,15 @@ def _read_perfect_clear_counter(im: Image.Image) -> tuple[int | None, int | None
     crop = im.crop(
         (int(w * 0.78), int(h * 0.90), int(w * 0.995), int(h * 0.99))
     ).convert("L")
-    peak = max(crop.tobytes(), default=0)
+    raw = crop.tobytes()
+    if not raw:
+        return None, None, []
+    # The lower-right HUD sits on a pure-black background; an elevated median luminance
+    # indicates an overlay/popup (e.g. Steam achievement notification) obstructing the counter.
+    sorted_px = sorted(raw)
+    if sorted_px[len(sorted_px) // 2] > 20:
+        return None, None, []
+    peak = sorted_px[-1]
     if 50 < peak < 245:
         scale = 255.0 / peak
         crop = crop.point(lambda p: min(255, int(p * scale)))

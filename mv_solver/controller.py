@@ -495,6 +495,35 @@ class SolverController:
             )
         return im, state
 
+    def _wait_for_perfect_counter(
+        self,
+        im: Image.Image,
+        state: GameState,
+        *,
+        delay: float = 5.0,
+        retries: int = 2,
+    ) -> tuple[Image.Image, GameState, bool]:
+        """Wait and re-capture when the lower-right perfect-solve counter is obstructed (e.g. Steam toast).
+
+        Returns `(im, state, aborted)`.
+        """
+        if state.hud.perfect_clears is not None or retries <= 0:
+            return im, state, False
+        for attempt in range(1, retries + 1):
+            logger.warning(
+                "Lower-right perfect-solve counter obstructed or unreadable; "
+                "waiting %.1fs before retry %d/%d.",
+                delay,
+                attempt,
+                retries,
+            )
+            if self._sleep_abortable(delay):
+                return im, state, True
+            im, state = self._capture_consistent_state(require_perfect_counter=True)
+            if state.hud.perfect_clears is not None:
+                return im, state, False
+        return im, state, False
+
     def _save_debug(self, debug_dir: Path | None, im: Image.Image, label: str) -> None:
         if debug_dir is None:
             return
@@ -544,6 +573,8 @@ class SolverController:
         rules_start_delay: float = 2.0,
         rule_combo_delay: float = 1.0,
         modal_wait_timeout: float = 1.5,
+        counter_retry_delay: float = 5.0,
+        counter_retries: int = 2,
     ) -> RunResult:
         if mode not in ("single", "batch"):
             raise ValueError(f"Unsupported mode: {mode!r}")
@@ -806,6 +837,22 @@ class SolverController:
                             )
 
                     if solve_to is not None:
+                        if state.hud.perfect_clears is None:
+                            im, state, aborted = self._wait_for_perfect_counter(
+                                im, state, delay=counter_retry_delay, retries=counter_retries
+                            )
+                            last_state = state
+                            if aborted:
+                                return RunResult(
+                                    outcome="ABORTED",
+                                    steps=total_steps,
+                                    puzzles_cleared=puzzles_cleared,
+                                    moves_executed=executed,
+                                    last_state=state,
+                                    message="Aborted by user (ESC pressed).",
+                                )
+                            if state.status != GameStatus.PERFECT_CLEAR:
+                                continue
                         curr_pc = state.hud.perfect_clears
                         if curr_pc is None:
                             self._save_debug(debug_dir, im, "missing_counter")
@@ -920,6 +967,22 @@ class SolverController:
                 if state.status == GameStatus.SOLVED:
                     if multi_mode and puzzle_steps == 0:
                         if solve_to is not None:
+                            if state.hud.perfect_clears is None:
+                                im, state, aborted = self._wait_for_perfect_counter(
+                                    im, state, delay=counter_retry_delay, retries=counter_retries
+                                )
+                                last_state = state
+                                if aborted:
+                                    return RunResult(
+                                        outcome="ABORTED",
+                                        steps=total_steps,
+                                        puzzles_cleared=puzzles_cleared,
+                                        moves_executed=executed,
+                                        last_state=state,
+                                        message="Aborted by user (ESC pressed).",
+                                    )
+                                if state.status != GameStatus.SOLVED:
+                                    continue
                             curr_pc = state.hud.perfect_clears
                             if curr_pc is None:
                                 self._save_debug(debug_dir, im, "missing_counter")
@@ -1074,6 +1137,22 @@ class SolverController:
                 consecutive_next_clicks = 0
 
                 if solve_to is not None and puzzle_steps == 0:
+                    if state.hud.perfect_clears is None:
+                        im, state, aborted = self._wait_for_perfect_counter(
+                            im, state, delay=counter_retry_delay, retries=counter_retries
+                        )
+                        last_state = state
+                        if aborted:
+                            return RunResult(
+                                outcome="ABORTED",
+                                steps=total_steps,
+                                puzzles_cleared=puzzles_cleared,
+                                moves_executed=executed,
+                                last_state=state,
+                                message="Aborted by user (ESC pressed).",
+                            )
+                        if state.status != GameStatus.PLAYING or state.board is None or state.board.geometry is None:
+                            continue
                     curr_pc = state.hud.perfect_clears
                     if curr_pc is None:
                         self._save_debug(debug_dir, im, "missing_counter")

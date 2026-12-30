@@ -507,7 +507,11 @@ class TestControllerMock(unittest.TestCase):
         backend_no_cnt = _FakeBackend(5, 5, mines, init_rev, perfect_clears=None)
         ctrl_no_cnt = SolverController(backend=backend_no_cnt, reader=_FakeReader(backend_no_cnt))
         res_no_cnt = ctrl_no_cnt.run(
-            mode="batch", click_delay=0.0, frame_wait_timeout=0.1, solve_to=5
+            mode="batch",
+            click_delay=0.0,
+            frame_wait_timeout=0.1,
+            solve_to=5,
+            counter_retry_delay=0.0,
         )
         self.assertEqual(res_no_cnt.outcome, "ERROR")
         self.assertIn("counter", res_no_cnt.message.lower())
@@ -1756,6 +1760,56 @@ class TestControllerMock(unittest.TestCase):
         self.assertEqual(result.puzzles_cleared, 1)
         self.assertEqual(backend.clicks, [(150, 50, "right")])
         self.assertTrue(any("Transient board contradiction" in msg for msg in logs.output))
+
+    def test_obstructed_perfect_counter_waits_5s_up_to_twice_and_recovers(self) -> None:
+        """When lower-right counter is obstructed (e.g. Steam toast), wait 5s up to twice."""
+        from unittest.mock import patch
+
+        mines = {(0, 1), (1, 0), (1, 1), (2, 1), (3, 2), (3, 3), (4, 2), (4, 3)}
+        init_rev = {(0, 3), (2, 0), (2, 3), (4, 0), (4, 4)}
+
+        # Case 1: Obstructed on initial capture and 1st retry, clears on 2nd 5s retry -> succeeds
+        backend = _FakeBackend(5, 5, mines, init_rev, perfect_clears=5, start_on_perfect_clear=True)
+        sleep_calls: list[float] = []
+
+        class _ObstructedReader(_FakeReader):
+            def __init__(self, b: _FakeBackend) -> None:
+                super().__init__(b)
+                self.waits_seen = 0
+
+            def read(self, im: Image.Image) -> GameState:
+                st = super().read(im)
+                if len(sleep_calls) < 2:
+                    st.hud.perfect_clears = None
+                    st.hud.perfect_clears_target = None
+                return st
+
+        ctrl = SolverController(backend=backend, reader=_ObstructedReader(backend))
+        with patch.object(ctrl, "_sleep_abortable", side_effect=lambda s: sleep_calls.append(s) or False):
+            with patch("mv_solver.controller.time.sleep", return_value=None):
+                res = ctrl.run(mode="batch", click_delay=0.0, solve_to=5, next_level_delay=0.0)
+        self.assertEqual(res.outcome, "PERFECT_CLEAR")
+        self.assertEqual(sleep_calls, [5.0, 5.0])
+
+        # Case 2: Still obstructed after 2 retries -> waits 5s twice and returns ERROR
+        backend_perm = _FakeBackend(5, 5, mines, init_rev, perfect_clears=None, start_on_perfect_clear=True)
+        sleep_calls_2: list[float] = []
+        ctrl_perm = SolverController(backend=backend_perm, reader=_FakeReader(backend_perm))
+        with patch.object(ctrl_perm, "_sleep_abortable", side_effect=lambda s: sleep_calls_2.append(s) or False):
+            with patch("mv_solver.controller.time.sleep", return_value=None):
+                res_perm = ctrl_perm.run(mode="batch", click_delay=0.0, solve_to=5, next_level_delay=0.0)
+        self.assertEqual(res_perm.outcome, "ERROR")
+        self.assertIn("counter", res_perm.message.lower())
+        self.assertEqual(sleep_calls_2, [5.0, 5.0])
+
+        # Case 3: ESC abort during the 5s counter wait stops immediately
+        backend_abort = _FakeBackend(5, 5, mines, init_rev, perfect_clears=None, start_on_perfect_clear=True)
+        ctrl_abort = SolverController(backend=backend_abort, reader=_FakeReader(backend_abort))
+        with patch.object(ctrl_abort, "_sleep_abortable", return_value=True) as mock_sleep:
+            with patch("mv_solver.controller.time.sleep", return_value=None):
+                res_abort = ctrl_abort.run(mode="batch", click_delay=0.0, solve_to=5)
+        self.assertEqual(res_abort.outcome, "ABORTED")
+        mock_sleep.assert_called_once_with(5.0)
 
 
 if __name__ == "__main__":

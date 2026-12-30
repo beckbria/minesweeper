@@ -117,6 +117,23 @@ class TestVisionHud(unittest.TestCase):
                 hud = parse_hud(test_im)
                 self.assertEqual((hud.perfect_clears, hud.perfect_clears_target), (10, 10), f"raw={hud.raw_lines}")
 
+    def test_obstructed_perfect_clear_counter_returns_none(self) -> None:
+        """A Steam achievement popup covering the lower-right corner must return perfect_clears=None."""
+        from PIL import ImageDraw
+
+        im = Image.open(RULES2 / "v-board.png").convert("RGB")
+        w, h = im.size
+        # Overlay a Steam-like dark-slate notification card in the lower-right corner
+        ImageDraw.Draw(im).rectangle(
+            (int(w * 0.76), int(h * 0.85), w, h),
+            fill=(38, 44, 54),
+            outline=(90, 105, 125),
+            width=3,
+        )
+        hud = parse_hud(im)
+        self.assertIsNone(hud.perfect_clears)
+        self.assertIsNone(hud.perfect_clears_target)
+
     def test_multiresolution_hud(self) -> None:
         files = [
             "2g-board.png",

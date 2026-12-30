@@ -88,46 +88,79 @@ def _find_modal_rect_and_bg(im: Image.Image) -> tuple[Rect, bool] | None:
 
     gray = rgb.convert("L")
     data = gray.tobytes()
-    step = 8 if w >= 256 else 1
-    sample_thresh = ((w + step - 1) // step) * 0.60
-    full_thresh = w * 0.70
 
-    # Find top & bottom medium-gray modal border lines spanning > 70% width.
+    # Step 1: Locate left and right medium-gray modal vertical borders over the middle
+    # vertical band [0.25h, 0.75h], avoiding top HUD text and boards protruding below the modal.
+    mid_y0 = int(h * 0.25)
+    mid_y1 = int(h * 0.75)
+    mid_h = mid_y1 - mid_y0
+    if mid_h <= 0:
+        return None
+    vstep = 8 if mid_h >= 128 else 1
+    v_sample_thresh = ((mid_h + vstep - 1) // vstep) * 0.70
+
+    def _is_v_border(x: int) -> bool:
+        if vstep > 1:
+            sc = sum(1 for y in range(mid_y0, mid_y1, vstep) if 100 <= data[y * w + x] <= 175)
+            if sc <= v_sample_thresh:
+                return False
+        cnt = sum(1 for y in range(mid_y0, mid_y1) if 100 <= data[y * w + x] <= 175)
+        return cnt >= mid_h * 0.80
+
+    left_x = -1
+    for x in range(int(w * 0.02), int(w * 0.16)):
+        if _is_v_border(x):
+            left_x = x
+            break
+    if left_x < 0:
+        return None
+
+    right_x = -1
+    for x in range(int(w * 0.98), int(w * 0.84), -1):
+        if _is_v_border(x):
+            right_x = x
+            break
+    if right_x <= left_x or (right_x - left_x) < w * 0.70:
+        return None
+
+    # Step 2: Find top & bottom modal borders spanning [left_x, right_x] continuously with
+    # connected corners so protruding board borders (e.g. dual 8x16 grids) cannot match.
     # Standard modals sit around y=0.14..0.85; rule-combo modals sit wider around y=0.09..0.90.
+    span_w = right_x - left_x + 1
+    hstep = 8 if span_w >= 256 else 1
+    h_sample_thresh = ((span_w + hstep - 1) // hstep) * 0.80
+    corner_pad = max(2, int(w * 0.004))
+
+    def _is_h_border(y: int) -> bool:
+        off = y * w
+        if not any(data[off + x] >= 100 for x in range(left_x, min(w, left_x + corner_pad + 1))):
+            return False
+        if not any(data[off + x] >= 100 for x in range(max(0, right_x - corner_pad), right_x + 1)):
+            return False
+        row = data[off + left_x : off + right_x + 1]
+        if hstep > 1 and sum(1 for v in row[::hstep] if v >= 100) <= h_sample_thresh:
+            return False
+        if sum(1 for v in row if v >= 100) < span_w * 0.92:
+            return False
+        return sum(1 for v in row if 100 <= v <= 175) >= span_w * 0.60
+
     top_y = -1
     for y in range(int(h * 0.06), int(h * 0.24)):
-        row = data[y * w : (y + 1) * w]
-        if step > 1 and sum(1 for v in row[::step] if 100 <= v <= 175) <= sample_thresh:
-            continue
-        if sum(1 for v in row if 100 <= v <= 175) > full_thresh:
+        if _is_h_border(y):
             top_y = y
             break
     bot_y = -1
     for y in range(int(h * 0.94), int(h * 0.76), -1):
-        row = data[y * w : (y + 1) * w]
-        if step > 1 and sum(1 for v in row[::step] if 100 <= v <= 175) <= sample_thresh:
-            continue
-        if sum(1 for v in row if 100 <= v <= 175) > full_thresh:
+        if _is_h_border(y):
             bot_y = y
             break
     if top_y < 0 or bot_y <= top_y:
         return None
 
-    # Find left & right borders
-    left_x = -1
-    span = bot_y - top_y + 1
-    for x in range(int(w * 0.02), int(w * 0.16)):
-        cnt = sum(1 for y in range(top_y, bot_y + 1) if 100 <= data[y * w + x] <= 175)
-        if cnt > span * 0.70:
-            left_x = x
-            break
-    right_x = -1
-    for x in range(int(w * 0.98), int(w * 0.84), -1):
-        cnt = sum(1 for y in range(top_y, bot_y + 1) if 100 <= data[y * w + x] <= 175)
-        if cnt > span * 0.70:
-            right_x = x
-            break
-    if left_x < 0 or right_x <= left_x:
+    full_h = bot_y - top_y + 1
+    if sum(1 for y in range(top_y, bot_y + 1) if data[y * w + left_x] >= 100) < full_h * 0.80:
+        return None
+    if sum(1 for y in range(top_y, bot_y + 1) if data[y * w + right_x] >= 100) < full_h * 0.80:
         return None
 
     modal = Rect(left_x, top_y, right_x - left_x, bot_y - top_y)
@@ -156,8 +189,8 @@ def _find_modal_buttons(gray: Image.Image, modal: Rect) -> list[Rect]:
     """Detect solid gray button rectangles along the bottom of the modal dialog."""
     w, h = gray.size
     data = gray.tobytes()
-    y_lo = int(modal.y + modal.h * 0.855)
-    y_hi = int(modal.y + modal.h * 0.945)
+    y_lo = int(modal.y + modal.h * 0.865)
+    y_hi = int(modal.y + modal.h * 0.935)
     x_lo = int(modal.x + modal.w * 0.05)
     x_hi = int(modal.x + modal.w * 0.99)
 
@@ -217,6 +250,82 @@ def _find_modal_buttons(gray: Image.Image, modal: Rect) -> list[Rect]:
             by0, by1 = best_run
             buttons.append(Rect(bx0, by0, bx1 - bx0, by1 - by0))
     return buttons
+
+
+def _find_modal_close_button(gray: Image.Image, modal: Rect) -> Rect | None:
+    """Detect the upper-right gray `'x'` close button inside a modal dialog, if present."""
+    w, h = gray.size
+    data = gray.tobytes()
+    y_lo = int(modal.y + modal.h * 0.055)
+    y_hi = int(modal.y + modal.h * 0.115)
+    x_lo = int(modal.x + modal.w * 0.91)
+    x_hi = min(w, int(modal.x + modal.w * 0.99))
+    scan_h = max(1, y_hi - y_lo)
+    if x_hi <= x_lo or y_hi <= y_lo:
+        return None
+
+    col_fill = [
+        sum(1 for y in range(y_lo, y_hi) if data[y * w + x] >= 65) >= scan_h * 0.75
+        for x in range(x_lo, x_hi)
+    ]
+    max_gap = max(1, int(modal.w * 0.002))
+    raw_runs: list[tuple[int, int]] = []
+    start = -1
+    for i in range(len(col_fill) + 1):
+        on = i < len(col_fill) and col_fill[i]
+        if on and start == -1:
+            start = i
+        elif not on and start != -1:
+            if raw_runs and start - raw_runs[-1][1] <= max_gap:
+                raw_runs[-1] = (raw_runs[-1][0], i)
+            else:
+                raw_runs.append((start, i))
+            start = -1
+
+    min_w = max(10, int(modal.w * 0.015))
+    max_w = max(min_w + 1, int(modal.w * 0.06))
+    min_h = max(12, int(modal.h * 0.04))
+    max_h = max(min_h + 1, int(modal.h * 0.12))
+    vy_lo = max(0, int(modal.y + modal.h * 0.02))
+    vy_hi = min(h, int(modal.y + modal.h * 0.16))
+
+    # Prefer the rightmost matching close button in the upper-right corner
+    for s, e in reversed(raw_runs):
+        bw = e - s
+        if not (min_w <= bw <= max_w):
+            continue
+        bx0 = x_lo + s
+        bx1 = x_lo + e
+        best_run: tuple[int, int] | None = None
+        rstart = -1
+        for y in range(vy_lo, vy_hi + 1):
+            if y < vy_hi:
+                roff = y * w
+                on = sum(1 for x in range(bx0, bx1) if data[roff + x] >= 65) >= bw * 0.80
+            else:
+                on = False
+            if on and rstart == -1:
+                rstart = y
+            elif not on and rstart != -1:
+                if best_run is None or (y - rstart) > (best_run[1] - best_run[0]):
+                    best_run = (rstart, y)
+                rstart = -1
+        if best_run is None:
+            continue
+        by0, by1 = best_run
+        bh = by1 - by0
+        if not (min_h <= bh <= max_h):
+            continue
+        if not (0.50 <= bw / bh <= 1.40):
+            continue
+        crop_bytes = gray.crop((bx0, by0, bx1, by1)).tobytes()
+        if not crop_bytes:
+            continue
+        white_frac = sum(1 for v in crop_bytes if v >= 180) / len(crop_bytes)
+        if white_frac < 0.02:
+            continue
+        return Rect(bx0, by0, bw, bh)
+    return None
 
 
 def has_modal_dialog(im: Image.Image) -> bool:
@@ -340,12 +449,15 @@ def detect_dialog(im: Image.Image) -> tuple[DialogInfo, bool]:
                 else:
                     buttons[f"button_{idx}"] = rect
 
+    close_button = None if is_black_modal else _find_modal_close_button(gray, modal)
+
     return (
         DialogInfo(
             kind=kind,
             header_text=header_text,
             modal_rect=modal,
             buttons=buttons,
+            close_button=close_button,
         ),
         yellow_next,
     )

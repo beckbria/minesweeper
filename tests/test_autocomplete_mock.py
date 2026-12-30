@@ -982,6 +982,70 @@ class TestFullautoMock(unittest.TestCase):
         self.assertEqual(exit_backend.phase, "menu")
         self.assertEqual(len(exit_backend.clicks), 2)
 
+    def test_exit_to_menu_perfect_clear_missing_back_clicks_dialog_close_x(self) -> None:
+        from PIL import ImageDraw
+
+        ll_full = Image.open(UX / "level-list-full.png").convert("RGB")
+        board_im = Image.open(RULES2 / "2g-board.png").convert("RGB")
+        pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
+
+        reader = ScreenReader()
+        pc_state = reader.read(pc_im)
+        assert pc_state.dialog.close_button is not None
+        assert pc_state.dialog.modal_rect is not None
+        dialog_close_x = pc_state.dialog.close_button
+        exit_btn = detect_exit_button(board_im)
+        assert exit_btn is not None
+        # Ensure dialog close 'x' and puzzle top-right 'X' are distinct targets
+        self.assertFalse(_hit(exit_btn, *dialog_close_x.center))
+
+        # Mask out all bottom buttons on Perfect clear dialog so "Back" is absent
+        pc_no_buttons = pc_im.copy()
+        draw = ImageDraw.Draw(pc_no_buttons)
+        for btn_rect in pc_state.dialog.buttons.values():
+            draw.rectangle(
+                (btn_rect.x - 4, btn_rect.y - 4, btn_rect.x + btn_rect.w + 4, btn_rect.y + btn_rect.h + 4),
+                fill=(45, 45, 45),
+            )
+        st_no_btns = reader.read(pc_no_buttons)
+        self.assertEqual(st_no_btns.status, GameStatus.PERFECT_CLEAR)
+        self.assertNotIn("Back", st_no_btns.dialog.buttons)
+        self.assertIsNotNone(st_no_btns.dialog.close_button)
+
+        class _NoBackPerfectClearBackend:
+            def __init__(self) -> None:
+                self.phase = "perfect"
+                self.clicks: list[tuple[int, int, str]] = []
+
+            def capture(self) -> Image.Image:
+                return {
+                    "perfect": pc_no_buttons,
+                    "board": board_im,
+                    "menu": ll_full,
+                }[self.phase]
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                # While modal is open, only clicking the dialog's own close 'x' dismisses it;
+                # clicking the background puzzle exit X does nothing.
+                if self.phase == "perfect" and _hit(dialog_close_x, x, y):
+                    self.phase = "board"
+                elif self.phase == "board" and _hit(exit_btn, x, y):
+                    self.phase = "menu"
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _NoBackPerfectClearBackend()
+        ctrl = SolverController(backend=backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl._exit_to_menu(MenuScreenKind.LEVEL_LIST, menu_transition_delay=0.0)
+        self.assertEqual(res, "OK")
+        self.assertEqual(backend.phase, "menu")
+        self.assertEqual(len(backend.clicks), 2)
+        self.assertTrue(_hit(dialog_close_x, backend.clicks[0][0], backend.clicks[0][1]))
+        self.assertTrue(_hit(exit_btn, backend.clicks[1][0], backend.clicks[1][1]))
+
 
 if __name__ == "__main__":
     unittest.main()

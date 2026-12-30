@@ -278,6 +278,7 @@ class DialogInfo:
     header_text: str = ""
     modal_rect: Rect | None = None
     buttons: dict[str, Rect] = field(default_factory=dict)
+    close_button: Rect | None = None
 
 
 @dataclass

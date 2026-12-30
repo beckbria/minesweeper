@@ -49,6 +49,55 @@ class TestVisionDialog(unittest.TestCase):
                 self.assertLessEqual(abs(nxt.h - rst.h), 2)
                 self.assertLessEqual(abs(nxt.h - bck.h), 2)
                 self.assertGreater(nxt.h, im.size[1] * 0.04)
+                self.assertIsNotNone(st.dialog.close_button)
+                assert st.dialog.close_button is not None
+                assert st.dialog.modal_rect is not None
+                cb_cx, cb_cy = st.dialog.close_button.center
+                m = st.dialog.modal_rect
+                self.assertGreaterEqual((cb_cx - m.x) / m.w, 0.94)
+                self.assertLessEqual((cb_cx - m.x) / m.w, 0.99)
+                self.assertGreaterEqual((cb_cy - m.y) / m.h, 0.04)
+                self.assertLessEqual((cb_cy - m.y) / m.h, 0.13)
+
+    def test_perfect_clear_modal_ignores_protruding_board_bottom_border(self) -> None:
+        """Wide dual/single boards protruding below the modal must not shift bot_y or hide buttons."""
+        base = Image.open(UX / "perfectclear.png").convert("RGB")
+        native = self.reader.read(base)
+        assert native.dialog.modal_rect is not None
+        w, h = base.size
+
+        # Case 1: Dual-board bottom border below modal (y ≈ 0.877) with >70% gray width across two halves
+        dual = base.copy()
+        draw = ImageDraw.Draw(dual)
+        protrude_y = int(h * 0.877)
+        # Left board [0.125w..0.48w] + right board [0.52w..0.875w] = 0.71w total in mid-gray 100..175
+        draw.rectangle((int(w * 0.125), protrude_y - 2, int(w * 0.48), protrude_y + 2), fill=(135, 135, 135))
+        draw.rectangle((int(w * 0.52), protrude_y - 2, int(w * 0.875), protrude_y + 2), fill=(135, 135, 135))
+        # Case 2: Wide single-board bottom border below modal [0.12w..0.88w] (0.76w wide, narrower than modal)
+        single = base.copy()
+        ImageDraw.Draw(single).rectangle(
+            (int(w * 0.12), protrude_y - 2, int(w * 0.88), protrude_y + 2),
+            fill=(135, 135, 135),
+        )
+
+        for label, im in [("dual_board", dual), ("single_board", single)]:
+            with self.subTest(case=label):
+                st = self.reader.read(im)
+                self.assertEqual(st.status, GameStatus.PERFECT_CLEAR)
+                self.assertEqual(st.dialog.modal_rect, native.dialog.modal_rect)
+                self.assertIn("Next Level", st.dialog.buttons)
+                self.assertIn("Restart", st.dialog.buttons)
+                self.assertIn("Back", st.dialog.buttons)
+                self.assertIsNotNone(st.dialog.close_button)
+
+        # Verify title-bar offset shifts close_button along with buttons and modal_rect
+        bar_h = 40
+        with_bar = Image.new("RGB", (w, h + bar_h), (220, 220, 220))
+        with_bar.paste(dual, (0, bar_h))
+        st_bar = self.reader.read(with_bar)
+        assert native.dialog.close_button is not None
+        assert st_bar.dialog.close_button is not None
+        self.assertEqual(st_bar.dialog.close_button.y, native.dialog.close_button.y + bar_h)
 
     def test_rules_start_dialog_native_and_rescaled(self) -> None:
         base = Image.open(UX / "rules-start-dialog.png").convert("RGB")
@@ -113,6 +162,7 @@ class TestVisionDialog(unittest.TestCase):
                 self.assertEqual(st.status, GameStatus.RULE_COMBO)
                 self.assertEqual(st.dialog.kind, DialogKind.RULE_COMBO)
                 self.assertIn("OK", st.dialog.buttons)
+                self.assertIsNone(st.dialog.close_button)
                 self.assertIsNotNone(st.dialog.modal_rect)
                 btn = st.dialog.buttons["OK"]
                 modal = st.dialog.modal_rect

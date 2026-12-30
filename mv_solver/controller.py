@@ -15,6 +15,7 @@ from mv_solver.models import (
     Board,
     Cell,
     CellState,
+    DialogInfo,
     GameState,
     GameStatus,
     GridGeometry,
@@ -1408,6 +1409,16 @@ class SolverController:
             menu = self.menu_reader(im)
         return im, menu, False
 
+    @staticmethod
+    def _dialog_close_point(dialog: DialogInfo) -> tuple[int, int] | None:
+        """Return click coordinates for a modal dialog's upper-right `'x'` close button."""
+        if dialog.close_button is not None:
+            return dialog.close_button.center
+        if dialog.modal_rect is not None:
+            modal = dialog.modal_rect
+            return int(modal.x + modal.w * 0.963), int(modal.y + modal.h * 0.084)
+        return None
+
     def _exit_to_menu(
         self,
         expected_kind: MenuScreenKind,
@@ -1432,36 +1443,45 @@ class SolverController:
                     logger.info("Clicking 'Back' on Perfect clear dialog at (%d, %d).", bx, by)
                     self.backend.click(bx, by, "left")
                 else:
-                    exit_btn = self.exit_button_detector(im)
-                    if exit_btn is None:
-                        self._save_debug(debug_dir, im, "autocomplete_no_back_or_exit")
+                    close_pt = self._dialog_close_point(state.dialog)
+                    if close_pt is None:
+                        self._save_debug(debug_dir, im, "autocomplete_no_back_or_close")
                         return "ERROR"
-                    ex, ey = exit_btn.center
+                    cx, cy = close_pt
                     logger.info(
-                        "No 'Back' button on Perfect clear dialog; clicking top-right X at (%d, %d).",
-                        ex,
-                        ey,
+                        "No 'Back' button on Perfect clear dialog; clicking dialog close 'x' at (%d, %d).",
+                        cx,
+                        cy,
                     )
-                    self.backend.click(ex, ey, "left")
+                    self.backend.click(cx, cy, "left")
             elif state.status == GameStatus.FAILURE:
                 restart_btn = state.dialog.buttons.get("Restart")
-                if restart_btn is None:
-                    self._save_debug(debug_dir, im, "autocomplete_no_restart_button")
-                    return "ERROR"
-                rx, ry = restart_btn.center
-                logger.info(
-                    "Failure dialog detected; clicking 'Restart' at (%d, %d) before exiting.",
-                    rx,
-                    ry,
-                )
-                self.backend.click(rx, ry, "left")
+                if restart_btn is not None:
+                    rx, ry = restart_btn.center
+                    logger.info(
+                        "Failure dialog detected; clicking 'Restart' at (%d, %d) before exiting.",
+                        rx,
+                        ry,
+                    )
+                    self.backend.click(rx, ry, "left")
+                else:
+                    close_pt = self._dialog_close_point(state.dialog)
+                    if close_pt is None:
+                        self._save_debug(debug_dir, im, "autocomplete_no_restart_button")
+                        return "ERROR"
+                    cx, cy = close_pt
+                    logger.info(
+                        "Failure dialog detected without 'Restart'; clicking dialog close 'x' at (%d, %d).",
+                        cx,
+                        cy,
+                    )
+                    self.backend.click(cx, cy, "left")
             elif state.status == GameStatus.RULES_START:
-                modal = state.dialog.modal_rect
-                if modal is None:
+                close_pt = self._dialog_close_point(state.dialog)
+                if close_pt is None:
                     self._save_debug(debug_dir, im, "autocomplete_no_rules_modal")
                     return "ERROR"
-                cx = int(modal.x + modal.w * 0.963)
-                cy = int(modal.y + modal.h * 0.084)
+                cx, cy = close_pt
                 logger.info(
                     "Intro rules dialog detected while exiting; clicking close 'x' at (%d, %d).",
                     cx,

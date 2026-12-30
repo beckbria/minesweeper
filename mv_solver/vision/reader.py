@@ -26,6 +26,8 @@ class ScreenReader:
             dialog.buttons = dialog_buttons
             if dialog.modal_rect is not None:
                 dialog.modal_rect = dialog.modal_rect.offset(off_x, off_y)
+            if dialog.close_button is not None:
+                dialog.close_button = dialog.close_button.offset(off_x, off_y)
             if next_button is not None:
                 next_button = next_button.offset(off_x, off_y)
 

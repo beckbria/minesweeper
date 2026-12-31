@@ -72,19 +72,23 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             eligible = sum(1 for e in menu.entries if e.status == MenuEntryStatus.ELIGIBLE)
             completed = sum(1 for e in menu.entries if e.status == MenuEntryStatus.COMPLETED)
             locked = sum(1 for e in menu.entries if e.status == MenuEntryStatus.LOCKED)
+            hashtag_cnt = sum(1 for e in menu.entries if e.is_hashtag)
+            hashtag_info = f", hashtag={hashtag_cnt}" if hashtag_cnt else ""
             shape = f" {menu.grid_shape[0]}x{menu.grid_shape[1]}" if menu.grid_shape else ""
             print(
                 f"Menu:     {menu.kind.value}{shape} "
-                f"(eligible={eligible}, completed={completed}, locked={locked})"
+                f"(eligible={eligible}, completed={completed}, locked={locked}{hashtag_info})"
             )
             if menu.nav_sections:
                 nav_elig = sum(1 for e in menu.nav_sections if e.status == MenuEntryStatus.ELIGIBLE)
                 nav_comp = sum(1 for e in menu.nav_sections if e.status == MenuEntryStatus.COMPLETED)
                 nav_lock = sum(1 for e in menu.nav_sections if e.status == MenuEntryStatus.LOCKED)
+                nav_grid = sum(1 for e in menu.nav_sections if e.is_grid_nav)
                 nav_sel = next((i for i, e in enumerate(menu.nav_sections) if e.selected), None)
                 print(
                     f"Nav:      {len(menu.nav_sections)} sections "
-                    f"(eligible={nav_elig}, completed={nav_comp}, locked={nav_lock}, selected={nav_sel})"
+                    f"(eligible={nav_elig}, completed={nav_comp}, locked={nav_lock}, "
+                    f"grid_nav={nav_grid}, selected={nav_sel})"
                 )
 
     if state.status == GameStatus.PLAYING and state.board is not None:

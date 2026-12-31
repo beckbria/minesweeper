@@ -2237,11 +2237,21 @@ class SolverController:
         if dry_run:
             initial_eligible = sum(1 for e in menu.entries if e.status == MenuEntryStatus.ELIGIBLE)
             unsolved_nav = sum(1 for s in menu.nav_sections if s.status == MenuEntryStatus.ELIGIBLE)
+            grid_verify_nav = sum(
+                1
+                for s in menu.nav_sections
+                if s.is_grid_nav and s.status == MenuEntryStatus.COMPLETED and not s.selected
+            )
+            extra = (
+                f" and {grid_verify_nav} completed grid section(s) to verify"
+                if grid_verify_nav
+                else ""
+            )
             return RunResult(
                 outcome="DRY_RUN",
                 message=(
                     f"Dry-run detected {menu.kind.value} menu with "
-                    f"{initial_eligible} eligible item(s) and {unsolved_nav} unsolved navigation section(s)."
+                    f"{initial_eligible} eligible item(s) and {unsolved_nav} unsolved navigation section(s){extra}."
                 ),
             )
 
@@ -2337,6 +2347,17 @@ class SolverController:
                     and not s.selected
                     and not any(entries_match(s, v) for v in visited_nav)
                 ]
+                verifying_completed_grid = False
+                if not next_nav_candidates:
+                    next_nav_candidates = [
+                        s
+                        for s in menu.nav_sections
+                        if s.is_grid_nav
+                        and s.status == MenuEntryStatus.COMPLETED
+                        and not s.selected
+                        and not any(entries_match(s, v) for v in visited_nav)
+                    ]
+                    verifying_completed_grid = bool(next_nav_candidates)
                 if not next_nav_candidates:
                     return _make_result(
                         "FULLAUTO_DONE",
@@ -2351,12 +2372,20 @@ class SolverController:
                 visited_nav.append(nav_target)
                 prev_selected = next((s for s in menu.nav_sections if s.selected), None)
                 nx, ny = nav_target.rect.center
-                logger.info(
-                    "Fullauto navigating to next unsolved section at (%d, %d) (remaining_unvisited=%d).",
-                    nx,
-                    ny,
-                    len(next_nav_candidates),
-                )
+                if verifying_completed_grid:
+                    logger.info(
+                        "Fullauto verifying completed grid section at (%d, %d) (remaining_to_verify=%d).",
+                        nx,
+                        ny,
+                        len(next_nav_candidates),
+                    )
+                else:
+                    logger.info(
+                        "Fullauto navigating to next unsolved section at (%d, %d) (remaining_unvisited=%d).",
+                        nx,
+                        ny,
+                        len(next_nav_candidates),
+                    )
                 self.backend.click(nx, ny, "left")
                 if self._sleep_abortable(menu_transition_delay):
                     return _make_result("ABORTED", self._abort_message())

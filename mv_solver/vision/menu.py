@@ -14,6 +14,7 @@ from mv_solver.models import (
 )
 from mv_solver.vision.board_detector import _group_centers, normalize_canvas
 from mv_solver.vision.dialog import detect_dialog
+from mv_solver.vision.glyphs import recognize_board_glyph, segment_text_line
 
 
 def _has_hamburger_icon(canvas: Image.Image) -> bool:
@@ -163,15 +164,65 @@ def _compute_glyph_fingerprint(mask: list[list[int]], cw: int, ch: int, size: in
     return tuple(out)
 
 
+def _classify_grid_cell(
+    rgb: Image.Image,
+    data: bytes,
+    w: int,
+    h: int,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    grid_pos: tuple[int, int],
+    *,
+    is_hashtag: bool = False,
+) -> MenuEntry:
+    """Classify a single Grid menu cell (primary or hashtag column)."""
+    bw = x1 - x0
+    bh = y1 - y0
+    rect = Rect(x0, y0, bw, bh)
+    bright_frac, yellow_frac, cw, ch, mask = _extract_interior_features(
+        rgb, rect, pad_frac=0.16, bright_thresh=95
+    )
+    bright_count = int(round(bright_frac * cw * ch))
+    if yellow_frac > 0.015:
+        status = MenuEntryStatus.COMPLETED
+    elif bright_frac < 0.015:
+        status = MenuEntryStatus.ELIGIBLE
+    elif _is_lock_shape(mask, cw, ch, bright_count):
+        status = MenuEntryStatus.LOCKED
+    else:
+        # Non-yellow, non-lock interior is treated as unsolved/eligible so only yellow cells count as solved.
+        status = MenuEntryStatus.ELIGIBLE
+
+    mid_x = (x0 + x1) // 2
+    mid_y = (y0 + y1) // 2
+    top_lum = max(data[ty * w + mid_x] for ty in range(max(0, y0 - 1), min(h, y0 + 2)))
+    bot_lum = max(data[ty * w + mid_x] for ty in range(max(0, y1 - 1), min(h, y1 + 2)))
+    left_lum = max(data[mid_y * w + tx] for tx in range(max(0, x0 - 1), min(w, x0 + 2)))
+    right_lum = max(data[mid_y * w + tx] for tx in range(max(0, x1 - 1), min(w, x1 + 2)))
+    bright_border = min(top_lum, bot_lum, left_lum, right_lum) > 190
+    cx, cy = rect.center
+    return MenuEntry(
+        rect=rect,
+        status=status,
+        norm_center=(cx / max(1, w), cy / max(1, h)),
+        norm_size=(bw / max(1, w), bh / max(1, h)),
+        grid_pos=grid_pos,
+        bright_border=bright_border,
+        is_hashtag=is_hashtag,
+    )
+
+
 def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEntry]] | None:
-    """Detect the left-most large roughly-square grid on Grid menu screens."""
+    """Detect the primary grid and adjacent hashtag columns on Grid menu screens."""
     w, h = canvas.size
     rgb = canvas.convert("RGB")
     gray = canvas.convert("L")
     data = gray.tobytes()
     max_gap = max(2, int(round(h / 350)))
     y_lo, y_hi = int(h * 0.03), int(h * 0.96)
-    x_lo, x_hi = int(w * 0.10), int(w * 0.78)
+    x_lo, x_hi = int(w * 0.10), int(w * 0.80)
 
     # Vertical lines spanning >= 45% of height with lum > 70 (catches white and dimmed gray borders)
     min_v = h * 0.45
@@ -242,51 +293,131 @@ def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEn
     xs, ys = chosen
     rows = len(ys) - 1
     cols = len(xs) - 1
-    entries: list[MenuEntry] = []
+    primary_entries: list[MenuEntry] = []
 
     for r in range(1, rows):
         y0, y1 = ys[r], ys[r + 1]
-        bh = y1 - y0
         for c in range(1, cols):
             x0, x1 = xs[c], xs[c + 1]
-            bw = x1 - x0
-            rect = Rect(x0, y0, bw, bh)
-            bright_frac, yellow_frac, cw, ch, mask = _extract_interior_features(
-                rgb, rect, pad_frac=0.16, bright_thresh=95
-            )
-            bright_count = int(round(bright_frac * cw * ch))
-            if bright_frac < 0.015:
-                status = MenuEntryStatus.ELIGIBLE
-            elif yellow_frac > 0.015:
-                status = MenuEntryStatus.COMPLETED
-            elif _is_lock_shape(mask, cw, ch, bright_count):
-                status = MenuEntryStatus.LOCKED
-            else:
-                # Defensive: any other non-empty, non-lock cell is treated as completed
-                status = MenuEntryStatus.COMPLETED
-
-            mid_x = (x0 + x1) // 2
-            mid_y = (y0 + y1) // 2
-            top_lum = max(data[ty * w + mid_x] for ty in range(max(0, y0 - 1), min(h, y0 + 2)))
-            bot_lum = max(data[ty * w + mid_x] for ty in range(max(0, y1 - 1), min(h, y1 + 2)))
-            left_lum = max(data[mid_y * w + tx] for tx in range(max(0, x0 - 1), min(w, x0 + 2)))
-            right_lum = max(data[mid_y * w + tx] for tx in range(max(0, x1 - 1), min(w, x1 + 2)))
-            bright_border = min(top_lum, bot_lum, left_lum, right_lum) > 190
-            cx, cy = rect.center
-            entries.append(
-                MenuEntry(
-                    rect=rect,
-                    status=status,
-                    norm_center=(cx / max(1, w), cy / max(1, h)),
-                    norm_size=(bw / max(1, w), bh / max(1, h)),
-                    grid_pos=(r, c),
-                    bright_border=bright_border,
-                )
+            primary_entries.append(
+                _classify_grid_cell(rgb, data, w, h, x0, y0, x1, y1, (r, c), is_hashtag=False)
             )
 
-    # Sort bright-bordered cells first, then row-major (r, c)
-    entries.sort(key=lambda e: (not e.bright_border, e.grid_pos or (0, 0)))
-    return (rows, cols), entries
+    # Sort bright-bordered primary cells first, then row-major (r, c)
+    primary_entries.sort(key=lambda e: (not e.bright_border, e.grid_pos or (0, 0)))
+
+    # Detect hashtag columns (#, #') to the right of the primary grid, spanning [ys[0], ys[-1]]
+    grid_h = ys[-1] - ys[0]
+    p_cw = (xs[-1] - xs[0]) / max(1, cols)
+    p_ch = grid_h / max(1, rows)
+    hvcols = [
+        x
+        for x in range(xs[-1] + max(2, int(p_cw * 0.3)), x_hi)
+        if sum(1 for y in range(ys[0], ys[-1] + 1) if data[y * w + x] > 70) >= grid_h * 0.85
+    ]
+    hvxs = _group_centers(hvcols, max_gap=max_gap)
+    hclusters: list[list[int]] = []
+    for x in hvxs:
+        if not hclusters:
+            hclusters.append([x])
+            continue
+        prev_x = hclusters[-1][-1]
+        gap = x - prev_x
+        mid_lo = prev_x + max(2, int(gap * 0.15))
+        mid_hi = x - max(2, int(gap * 0.15))
+        span_mid = max(1, mid_hi - mid_lo)
+        bright_cnt = sum(
+            1
+            for mx in range(mid_lo, mid_hi)
+            if any(
+                data[ty * w + mx] > 70
+                for ty in range(max(0, ys[0] - band), min(h, ys[0] + band + 1))
+            )
+        )
+        if bright_cnt >= span_mid * 0.70 and 0.75 <= gap / max(1e-6, p_cw) <= 1.25:
+            hclusters[-1].append(x)
+        else:
+            hclusters.append([x])
+
+    hashtag_entries: list[MenuEntry] = []
+    hcl = next((cl for cl in hclusters if 1 <= len(cl) - 1 <= 3), None)
+    if hcl is not None:
+        hspan_x = hcl[-1] - hcl[0]
+        hhrows = [
+            y
+            for y in range(y_lo, y_hi)
+            if sum(1 for x in range(hcl[0], hcl[-1] + 1) if data[y * w + x] > 70) >= hspan_x * 0.85
+        ]
+        hys = _group_centers(hhrows, max_gap=max_gap)
+        if (
+            len(hys) == len(ys)
+            and abs(hys[0] - ys[0]) <= p_ch * 0.35
+            and abs(hys[-1] - ys[-1]) <= p_ch * 0.35
+        ):
+            for r in range(1, len(hys) - 1):
+                y0, y1 = hys[r], hys[r + 1]
+                for hc in range(0, len(hcl) - 1):
+                    x0, x1 = hcl[hc], hcl[hc + 1]
+                    hashtag_entries.append(
+                        _classify_grid_cell(
+                            rgb,
+                            data,
+                            w,
+                            h,
+                            x0,
+                            y0,
+                            x1,
+                            y1,
+                            (r, cols + hc),
+                            is_hashtag=True,
+                        )
+                    )
+            hashtag_entries.sort(
+                key=lambda e: (not e.bright_border, (e.grid_pos[1], e.grid_pos[0]) if e.grid_pos else (0, 0))
+            )
+
+    return (rows, cols), primary_entries + hashtag_entries
+
+
+def _is_grid_nav_box(rgb: Image.Image, rect: Rect, status: MenuEntryStatus) -> bool:
+    """Return True if a sidebar navigation box displays a numeric grid label (optionally followed by '!')."""
+    if status == MenuEntryStatus.LOCKED:
+        return False
+    pad = max(3, int(min(rect.w, rect.h) * 0.12))
+    x0 = rect.x + pad
+    y0 = rect.y + pad
+    x1 = rect.x + rect.w - pad
+    y1 = rect.y + rect.h - pad
+    if x1 <= x0 or y1 <= y0:
+        return False
+    crop_rgb = rgb.crop((x0, y0, x1, y1))
+    cw, ch = crop_rgb.size
+    raw = crop_rgb.tobytes()
+    fg_bytes = bytearray(cw * ch)
+    for idx in range(cw * ch):
+        pr, pg, pb = raw[idx * 3], raw[idx * 3 + 1], raw[idx * 3 + 2]
+        if max(pr, pg, pb) > 155:
+            fg_bytes[idx] = int(0.299 * pr + 0.587 * pg + 0.114 * pb)
+    fg_im = Image.frombytes("L", (cw, ch), bytes(fg_bytes))
+    boxes = segment_text_line(fg_im, thresh=100, do_strip=False, split_thresh=140)
+    if not (1 <= len(boxes) <= 3):
+        return False
+    digit_boxes = boxes
+    if len(boxes) >= 2:
+        lx0, ly0, lx1, ly1 = boxes[-1]
+        lw, lh = lx1 - lx0, ly1 - ly0
+        if lw / max(1, lh) < 0.45 and lh >= ch * 0.40:
+            digit_boxes = boxes[:-1]
+    if not digit_boxes:
+        return False
+    for bx0, by0, bx1, by1 in digit_boxes:
+        if (by1 - by0) < ch * 0.40:
+            return False
+        g = fg_im.crop((bx0, by0, bx1, by1))
+        ch_pred, score = recognize_board_glyph(g, allow_radical=False, allow_question=True)
+        if not (ch_pred.isdigit() and score >= 0.65):
+            return False
+    return True
 
 
 def _has_selected_background(rgb: Image.Image, rect: Rect, pad_frac: float = 0.14) -> bool:
@@ -463,6 +594,7 @@ def _detect_atomic_boxes(
                 status = MenuEntryStatus.ELIGIBLE
             fp = _compute_glyph_fingerprint(mask, cw, ch)
             is_selected = _has_selected_background(rgb, rect, pad_frac=0.14) if detect_selected else False
+            is_grid_nav = _is_grid_nav_box(rgb, rect, status) if detect_selected else False
             cx, cy = rect.center
             entries.append(
                 MenuEntry(
@@ -474,6 +606,7 @@ def _detect_atomic_boxes(
                     bright_border=True,
                     fingerprint=fp,
                     selected=is_selected,
+                    is_grid_nav=is_grid_nav,
                 )
             )
     return entries
@@ -503,6 +636,8 @@ def _offset_entry(entry: MenuEntry, dx: int, dy: int) -> MenuEntry:
         bright_border=entry.bright_border,
         fingerprint=entry.fingerprint,
         selected=entry.selected,
+        is_hashtag=entry.is_hashtag,
+        is_grid_nav=entry.is_grid_nav,
     )
 
 

@@ -327,6 +327,8 @@ class MenuEntry:
     bright_border: bool = True
     fingerprint: tuple[int, ...] = ()
     selected: bool = False
+    is_hashtag: bool = False
+    is_grid_nav: bool = False
 
 
 @dataclass

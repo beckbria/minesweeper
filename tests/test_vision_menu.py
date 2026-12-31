@@ -59,10 +59,23 @@ class TestVisionMenu(unittest.TestCase):
 
     def test_grid_screens_native_and_rescaled(self) -> None:
         cases = [
-            ("grid-solved.png", 50, 0, 71, 0),
-            ("grid-unsolved.png", 10, 0, 111, 39),
+            ("grid-solved.png", 57, 0, 86, 50, 0, 71, 7, 0, 15, 0, 0),
+            ("grid-unsolved.png", 10, 11, 122, 10, 0, 111, 0, 11, 11, 39, 0),
         ]
-        for fname, comp, locked, elig, bright_elig in cases:
+        for (
+            fname,
+            comp,
+            locked,
+            elig,
+            p_comp,
+            p_locked,
+            p_elig,
+            h_comp,
+            h_locked,
+            h_elig,
+            p_bright_elig,
+            h_bright_elig,
+        ) in cases:
             base = Image.open(UX / fname).convert("RGB")
             for sz in [None, (1920, 1080), (1280, 720)]:
                 im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
@@ -70,31 +83,75 @@ class TestVisionMenu(unittest.TestCase):
                     ms = detect_menu(im)
                     self.assertEqual(ms.kind, MenuScreenKind.GRID)
                     self.assertEqual(ms.grid_shape, (12, 12))
-                    self.assertEqual(len(ms.entries), 121)
+                    self.assertEqual(len(ms.entries), 143)
                     cnts = self._counts(ms.entries)
                     self.assertEqual(cnts[MenuEntryStatus.COMPLETED], comp)
                     self.assertEqual(cnts[MenuEntryStatus.LOCKED], locked)
                     self.assertEqual(cnts[MenuEntryStatus.ELIGIBLE], elig)
 
-                    # Header row 0 and col 0 must be excluded
+                    primary = [e for e in ms.entries if not e.is_hashtag]
+                    hashtag = [e for e in ms.entries if e.is_hashtag]
+                    self.assertEqual(len(primary), 121)
+                    self.assertEqual(len(hashtag), 22)
+
+                    p_cnts = self._counts(primary)
+                    self.assertEqual(p_cnts[MenuEntryStatus.COMPLETED], p_comp)
+                    self.assertEqual(p_cnts[MenuEntryStatus.LOCKED], p_locked)
+                    self.assertEqual(p_cnts[MenuEntryStatus.ELIGIBLE], p_elig)
+
+                    h_cnts = self._counts(hashtag)
+                    self.assertEqual(h_cnts[MenuEntryStatus.COMPLETED], h_comp)
+                    self.assertEqual(h_cnts[MenuEntryStatus.LOCKED], h_locked)
+                    self.assertEqual(h_cnts[MenuEntryStatus.ELIGIBLE], h_elig)
+
+                    # All primary entries must precede all hashtag entries
+                    seen_hashtag = False
                     for e in ms.entries:
+                        if e.is_hashtag:
+                            seen_hashtag = True
+                        else:
+                            self.assertFalse(seen_hashtag)
+
+                    # Header row 0 and primary col 0 must be excluded
+                    for e in primary:
                         assert e.grid_pos is not None
-                        self.assertGreaterEqual(e.grid_pos[0], 1)
-                        self.assertGreaterEqual(e.grid_pos[1], 1)
-                        # #5 / #'5 strip to the right of the 12x12 grid must be excluded
+                        self.assertTrue(1 <= e.grid_pos[0] <= 11)
+                        self.assertTrue(1 <= e.grid_pos[1] <= 11)
                         self.assertLess(e.rect.center[0], im.width * 0.65)
 
-                    elig_entries = [e for e in ms.entries if e.status == MenuEntryStatus.ELIGIBLE]
-                    actual_bright_elig = sum(1 for e in elig_entries if e.bright_border)
-                    self.assertEqual(actual_bright_elig, bright_elig)
+                    # Hashtag header row 0 must be excluded; cols are disjoint (12..13)
+                    for e in hashtag:
+                        assert e.grid_pos is not None
+                        self.assertTrue(1 <= e.grid_pos[0] <= 11)
+                        self.assertTrue(12 <= e.grid_pos[1] <= 13)
+                        self.assertGreaterEqual(e.rect.center[0], im.width * 0.65)
+                        self.assertLess(e.rect.center[0], im.width * 0.80)
 
-                    # Bright-bordered entries must be sorted before dimmed ones
-                    seen_dim = False
-                    for e in ms.entries:
-                        if not e.bright_border:
-                            seen_dim = True
-                        else:
-                            self.assertFalse(seen_dim)
+                    self.assertEqual(
+                        sum(
+                            1
+                            for e in primary
+                            if e.status == MenuEntryStatus.ELIGIBLE and e.bright_border
+                        ),
+                        p_bright_elig,
+                    )
+                    self.assertEqual(
+                        sum(
+                            1
+                            for e in hashtag
+                            if e.status == MenuEntryStatus.ELIGIBLE and e.bright_border
+                        ),
+                        h_bright_elig,
+                    )
+
+                    # Bright-bordered entries must be sorted before dimmed ones within each group
+                    for group in (primary, hashtag):
+                        seen_dim = False
+                        for e in group:
+                            if not e.bright_border:
+                                seen_dim = True
+                            else:
+                                self.assertFalse(seen_dim)
 
     def test_title_bar_offset_shifts_menu_rects(self) -> None:
         bar_h = 40
@@ -112,20 +169,28 @@ class TestVisionMenu(unittest.TestCase):
                 self.assertEqual(shifted.canvas_offset, (0, bar_h))
                 self.assertEqual(len(shifted.entries), len(native.entries))
                 self.assertEqual(shifted.entries[0].rect.y, native.entries[0].rect.y + bar_h)
+                self.assertEqual(
+                    [e.is_hashtag for e in shifted.entries],
+                    [e.is_hashtag for e in native.entries],
+                )
                 self.assertEqual(len(shifted.nav_sections), len(native.nav_sections))
                 self.assertEqual(
                     shifted.nav_sections[0].rect.y, native.nav_sections[0].rect.y + bar_h
                 )
+                self.assertEqual(
+                    [s.is_grid_nav for s in shifted.nav_sections],
+                    [s.is_grid_nav for s in native.nav_sections],
+                )
 
     def test_section_navigation_sidebar_detection(self) -> None:
         cases = [
-            ("level-list-full.png", 14, 5, 2, 7, 0),
-            ("level-list-unsolved.png", 9, 0, 7, 2, 0),
-            ("extra-levels.png", 14, 5, 2, 7, 4),
-            ("grid-unsolved.png", 14, 5, 2, 7, 7),
-            ("grid-solved.png", 14, 5, 2, 7, 6),
+            ("level-list-full.png", 14, 5, 2, 7, 0, [6, 7, 8, 9, 10, 12]),
+            ("level-list-unsolved.png", 9, 0, 7, 2, 0, []),
+            ("extra-levels.png", 14, 5, 2, 7, 4, [6, 7, 8, 9, 10, 12]),
+            ("grid-unsolved.png", 14, 5, 2, 7, 7, [6, 7, 8, 9, 10, 12]),
+            ("grid-solved.png", 14, 5, 2, 7, 6, [6, 7, 8, 9, 10, 12]),
         ]
-        for fname, total, comp, locked, elig, sel_idx in cases:
+        for fname, total, comp, locked, elig, sel_idx, grid_nav_idxs in cases:
             base = Image.open(UX / fname).convert("RGB")
             for sz in [None, (1920, 1080), (1280, 720)]:
                 im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
@@ -138,6 +203,8 @@ class TestVisionMenu(unittest.TestCase):
                     self.assertEqual(cnts[MenuEntryStatus.ELIGIBLE], elig)
                     selected_indices = [i for i, s in enumerate(ms.nav_sections) if s.selected]
                     self.assertEqual(selected_indices, [sel_idx])
+                    actual_grid_nav = [i for i, s in enumerate(ms.nav_sections) if s.is_grid_nav]
+                    self.assertEqual(actual_grid_nav, grid_nav_idxs)
                     for s in ms.nav_sections:
                         self.assertGreaterEqual(s.rect.center[0], im.width * 0.80)
 
@@ -174,6 +241,23 @@ class TestVisionMenu(unittest.TestCase):
         cnts_after = self._counts(grid_after.entries)
         self.assertEqual(cnts_after[MenuEntryStatus.LOCKED], cnts_before[MenuEntryStatus.LOCKED] + 1)
         self.assertEqual(cnts_after[MenuEntryStatus.ELIGIBLE], cnts_before[MenuEntryStatus.ELIGIBLE] - 1)
+
+    def test_synthetic_white_non_lock_cell_in_grid_is_eligible(self) -> None:
+        base = Image.open(UX / "grid-unsolved.png").convert("RGB")
+        grid_before = detect_menu(base)
+        target = next(
+            e for e in grid_before.entries if e.status == MenuEntryStatus.ELIGIBLE and e.bright_border
+        )
+        patched = base.copy()
+        draw = ImageDraw.Draw(patched)
+        cx, cy = target.rect.center
+        hw = max(6, target.rect.w // 4)
+        hh = max(2, target.rect.h // 10)
+        draw.rectangle((cx - hw, cy - hh, cx + hw, cy + hh), fill=(255, 255, 255))
+
+        grid_after = detect_menu(patched)
+        after_cell = next(e for e in grid_after.entries if e.grid_pos == target.grid_pos)
+        self.assertEqual(after_cell.status, MenuEntryStatus.ELIGIBLE)
 
     def test_unknown_on_non_menu_screens(self) -> None:
         non_menus = [

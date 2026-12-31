@@ -163,19 +163,63 @@ class SolverEngine:
         constraints: list[RuleConstraint],
         cell_rank: list[int] | None = None,
     ) -> tuple[str, int]:
-        # 1. Rule-provided secondary variable hints (e.g. tightest 2E letter or 2L liar row/col)
+        # 1. Rule-provided secondary variable hints (global MRV across all constraints)
         if state.sec_unknown_count > 0:
+            sec_vals = state.sec_vals
+            best_sec_len = 1_000_000
+            best_sec_sidx = -1
             for cons in constraints:
                 cands = cons.priority_sec_branch_candidates(state)
-                if cands:
-                    for sidx in cands:
-                        if state.sec_vals[sidx] == UNKNOWN:
-                            return ("sec", sidx)
+                if not cands:
+                    continue
+                first_u = -1
+                u_cnt = 0
+                for sidx in cands:
+                    if sec_vals[sidx] == UNKNOWN:
+                        if first_u < 0:
+                            first_u = sidx
+                        u_cnt += 1
+                if u_cnt > 0 and u_cnt < best_sec_len:
+                    best_sec_len = u_cnt
+                    best_sec_sidx = first_u
+            if best_sec_sidx >= 0:
+                return ("sec", best_sec_sidx)
 
         # 2. Rule-provided primary variable hints
         if state.unknown_count > 0:
             vals = state.vals
+            # 2a. Clue constraints: pick globally tightest candidate set (MRV + penalty)
+            best_score = 1_000_000
+            best_unks: list[int] | None = None
             for cons in constraints:
+                if not cons.is_clue_rule:
+                    continue
+                cands = cons.priority_branch_candidates(state)
+                if not cands:
+                    continue
+                unks = [idx for idx in cands if vals[idx] == UNKNOWN]
+                if not unks:
+                    continue
+                score = len(unks) + cons.branch_priority_penalty
+                if score < best_score:
+                    best_score = score
+                    best_unks = unks
+            if best_unks is not None:
+                if cell_rank is None:
+                    return ("pri", best_unks[0])
+                best_c = best_unks[0]
+                best_r = cell_rank[best_c]
+                for idx in best_unks[1:]:
+                    rk = cell_rank[idx]
+                    if rk < best_r:
+                        best_r = rk
+                        best_c = idx
+                return ("pri", best_c)
+
+            # 2b. Non-clue constraints: keep first-match priority order
+            for cons in constraints:
+                if cons.is_clue_rule:
+                    continue
                 cands = cons.priority_branch_candidates(state)
                 if cands:
                     if cell_rank is None:

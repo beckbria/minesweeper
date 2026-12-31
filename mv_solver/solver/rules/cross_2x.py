@@ -457,7 +457,12 @@ class EncryptedCross2E2XConstraint(RuleConstraint):
         return True
 
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
-        return choose_bijection_branch(state, self.k, priority_cols=self.present_letters)
+        return choose_bijection_branch(
+            state,
+            self.k,
+            priority_cols=self.present_letters,
+            priority_only=state.unknown_count > 0,
+        )
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         vals = state.vals

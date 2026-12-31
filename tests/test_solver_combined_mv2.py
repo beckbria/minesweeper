@@ -726,6 +726,203 @@ class TestCombinedMV2RegressionAndGuards(unittest.TestCase):
             self.assertFalse(to)
             self.assertIsNone(w, f"Move {mv} had counterexample witness!")
 
+    def test_2e_2hash_8x16_26_436_perf_regression(self) -> None:
+        """Performance & soundness regression for [2E][2#][@c]8x16-26-436 (initial & step 23)."""
+        def make_board(specs: dict[tuple[int, int], object]) -> Board:
+            cells: list[list[Cell]] = []
+            for r in range(8):
+                row: list[Cell] = []
+                for c in range(8):
+                    colored = (r + c) % 2 == 1
+                    tok = specs.get((r, c), ".")
+                    if tok == ".":
+                        row.append(Cell(r, c, CellState.UNREVEALED, colored=colored))
+                    elif tok == "F":
+                        row.append(Cell(r, c, CellState.FLAG, colored=colored))
+                    elif tok == "?":
+                        row.append(Cell(r, c, CellState.HIDDEN_CLUE, colored=colored, raw_text="?"))
+                    else:
+                        assert isinstance(tok, dict)
+                        row.append(Cell(r, c, CellState.CLUE, colored=colored, **tok))
+                cells.append(row)
+            return Board(8, 8, cells, is_checkerboard=True)
+
+        def make_sec(grid_str: str) -> Board:
+            lines = [ln.split() for ln in grid_str.strip().splitlines()]
+            mapping = {
+                ".": CellState.SECONDARY_UNDECIDED,
+                "X": CellState.SECONDARY_REJECTED,
+                "O": CellState.SECONDARY_LOCKED,
+            }
+            return Board(8, 8, [[Cell(r, c, mapping[lines[r][c]]) for c in range(8)] for r in range(8)])
+
+        specs1: dict[tuple[int, int], object] = {
+            (0, 0): dict(clue_letter="G", cell_rule=RuleId.R2D, raw_text="G_2D"),
+            (0, 5): dict(clue_letter="B", cell_rule=RuleId.R2A, raw_text="B_2A"),
+            (1, 0): "?",
+            (1, 6): "?",
+            (2, 2): dict(clue_letter="A", cell_rule=RuleId.R2A, raw_text="A_2A"),
+            (2, 7): dict(clue_letter="H", cell_rule=RuleId.V, raw_text="H_V"),
+            (3, 1): "?",
+            (3, 4): "?",
+            (4, 4): dict(clue_value=0, cell_rule=RuleId.R2M, raw_text="0_2M"),
+            (5, 0): "?",
+            (5, 4): dict(clue_letter="G", cell_rule=RuleId.V, raw_text="G_V"),
+            (5, 5): dict(clue_letter="H", cell_rule=RuleId.R2D, raw_text="H_2D"),
+            (5, 6): dict(clue_letter="B", cell_rule=RuleId.R2D, raw_text="B_2D"),
+            (6, 2): dict(clue_letter="C", cell_rule=RuleId.V, raw_text="C_V"),
+            (6, 6): dict(clue_pair_tokens=("C", "G"), cell_rule=RuleId.R2X, raw_text="CG_2X"),
+            (6, 7): dict(product_sq=2, cell_rule=RuleId.R2P, raw_text="√2_2P"),
+            (7, 0): "?",
+        }
+        sec1_str = "\n".join([" ".join(["."] * 8)] * 8)
+
+        specs2 = dict(specs1)
+        specs2[(0, 0)] = dict(clue_value=1, cell_rule=RuleId.R2D, raw_text="1_2D")
+        specs2[(0, 1)] = "F"
+        specs2[(3, 5)] = "F"
+        specs2[(5, 4)] = dict(clue_value=1, cell_rule=RuleId.V, raw_text="1_V")
+        specs2[(6, 2)] = dict(clue_value=2, cell_rule=RuleId.V, raw_text="2_V")
+        specs2[(6, 3)] = dict(clue_letter="H", cell_rule=RuleId.V, raw_text="H_V")
+        specs2[(6, 4)] = "?"
+        specs2[(6, 5)] = "?"
+        specs2[(6, 6)] = dict(
+            clue_pair=(1, 2), clue_pair_tokens=("1", "2"), cell_rule=RuleId.R2X, raw_text="12_2X"
+        )
+        specs2[(7, 5)] = "F"
+        specs2[(7, 6)] = "F"
+        sec2_str = """
+        . X X . . . X X
+        X X X X X X O X
+        X X O X X X X X
+        . X X . . . X .
+        . . X . . . X .
+        . . X . . . X X
+        . . X . . . X X
+        . . X . . . X X
+        """
+
+        solver = SolverEngine(default_node_limit=200_000)
+
+        gs1 = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2E, RuleId.R2HASH],
+                has_coloring=True,
+                total_mines=26,
+                puzzle_id="[2E][2#][@c]8x16-26-436",
+            ),
+            board=make_board(specs1),
+            secondary_board=make_sec(sec1_str),
+        )
+        t0 = time.monotonic()
+        moves1 = solver.find_forced_moves(gs1, find_all=True)
+        elapsed1 = time.monotonic() - t0
+        self.assertLess(elapsed1, 2.0, f"State 1 took too long: {elapsed1:.2f}s")
+
+        pri1 = {(m.row, m.col): m.action for m in moves1 if m.board_target == "primary"}
+        sec_locks1 = {(m.row, m.col) for m in moves1 if m.action == Action.SECONDARY_LOCK}
+        for rc in ((6, 3), (6, 4), (6, 5)):
+            self.assertEqual(pri1[rc], Action.REVEAL)
+        for rc in ((0, 1), (3, 3), (3, 5), (7, 5), (7, 6)):
+            self.assertEqual(pri1[rc], Action.FLAG)
+        self.assertEqual(sec_locks1, {(1, 6), (2, 2)})
+
+        gs2 = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2E, RuleId.R2HASH],
+                has_coloring=True,
+                total_mines=26,
+                puzzle_id="[2E][2#][@c]8x16-26-436",
+            ),
+            board=make_board(specs2),
+            secondary_board=make_sec(sec2_str),
+        )
+        t0 = time.monotonic()
+        moves2 = solver.find_forced_moves(gs2, find_all=True)
+        elapsed2 = time.monotonic() - t0
+        self.assertLess(elapsed2, 2.0, f"State 2 took too long: {elapsed2:.2f}s")
+
+        pri2 = {(m.row, m.col): m.action for m in moves2 if m.board_target == "primary"}
+        sec_locks2 = {(m.row, m.col) for m in moves2 if m.action == Action.SECONDARY_LOCK}
+        for rc in ((5, 1), (6, 1), (7, 1)):
+            self.assertEqual(pri2[rc], Action.REVEAL)
+        for rc in ((3, 3), (7, 4)):
+            self.assertEqual(pri2[rc], Action.FLAG)
+        self.assertEqual(sec_locks2, {(3, 7)})
+
+        for gs, moves in ((gs1, moves1), (gs2, moves2)):
+            st, cons = solver._init_state(gs)
+            for mv in moves:
+                if mv.board_target == "primary":
+                    alt = SAFE if mv.action == Action.FLAG else MINE
+                    w, to = solver.solve_feasibility_full(
+                        st, cons, assumptions=[(mv.row * 8 + mv.col, alt)]
+                    )
+                else:
+                    alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                    w, to = solver.solve_feasibility_full(
+                        st, cons, sec_assumptions=[(mv.row * 8 + mv.col, alt)]
+                    )
+                self.assertFalse(to)
+                self.assertIsNone(w, f"Move {mv} had counterexample witness!")
+
+    def test_propagate_bijection_tarjan_and_cache(self) -> None:
+        """Verify Tarjan SCC bijection propagator matches exact matching and invalidates cache on undo."""
+        from mv_solver.solver.rules.bijection import _max_matching, propagate_bijection
+
+        # Cache invalidation across assign_sec and undo_to
+        st = SolverState(1, 1, sec_rows=4, sec_cols=4)
+        self.assertTrue(propagate_bijection(st, 4))
+        self.assertEqual(st._sec_bij_clean_seq, st.sec_change_seq)
+        m = st.mark()
+        self.assertTrue(st.assign_sec(0, SAFE))
+        self.assertNotEqual(st._sec_bij_clean_seq, st.sec_change_seq)
+        self.assertTrue(propagate_bijection(st, 4))
+        self.assertEqual(st._sec_bij_clean_seq, st.sec_change_seq)
+        # Backtrack and immediately assign a conflicting row -> must NOT hit stale cache
+        st.undo_to(m)
+        self.assertNotEqual(st._sec_bij_clean_seq, st.sec_change_seq)
+        for c in range(4):
+            self.assertTrue(st.assign_sec(c, SAFE))
+        self.assertFalse(propagate_bijection(st, 4))
+
+        # Exact equivalence with edge-deletion reference on random 6x6 matrices
+        rng = random.Random(202612)
+        for _ in range(150):
+            k = 6
+            st_ref = SolverState(1, 1, sec_rows=k, sec_cols=k)
+            st_new = SolverState(1, 1, sec_rows=k, sec_cols=k)
+            p_rej = rng.uniform(0.35, 0.85)
+            for s in range(k * k):
+                if rng.random() < p_rej:
+                    st_ref.assign_sec(s, SAFE)
+                    st_new.assign_sec(s, SAFE)
+            # Reference fixpoint using _max_matching directly
+            ok_ref = True
+            matched, _ = _max_matching(k, st_ref.sec_vals)
+            if matched < k:
+                ok_ref = False
+            else:
+                for r in range(k):
+                    for c in range(k):
+                        sidx = r * k + c
+                        if st_ref.sec_vals[sidx] != UNKNOWN:
+                            continue
+                        m_in, _ = _max_matching(k, st_ref.sec_vals, skip_row=r, skip_col=c)
+                        m_out, _ = _max_matching(k, st_ref.sec_vals, forbid_edge=(r, c))
+                        if m_in < k - 1:
+                            st_ref.assign_sec(sidx, SAFE)
+                        elif m_out < k:
+                            st_ref.assign_sec(sidx, MINE)
+            ok_new = propagate_bijection(st_new, k)
+            self.assertEqual(ok_new, ok_ref)
+            if ok_ref:
+                self.assertEqual(st_new.sec_vals, st_ref.sec_vals)
+
     def test_incompatible_combinations_raise_unsupported(self) -> None:
         bad_combos = [
             [RuleId.R2E, RuleId.R2L],

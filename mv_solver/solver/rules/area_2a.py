@@ -20,30 +20,50 @@ from mv_solver.solver.rules.bijection import (
 )
 
 
-def _build_mine_components(
+def _mask_to_cells(mask: int) -> list[int]:
+    cells: list[int] = []
+    bits = mask
+    while bits:
+        lsb = bits & -bits
+        cells.append(lsb.bit_length() - 1)
+        bits ^= lsb
+    return cells
+
+
+def _build_mine_components_masked(
     state: SolverState,
-) -> tuple[list[int], list[int], list[list[int]]]:
+) -> tuple[list[int], list[int], list[list[int]], list[int]]:
     n = state.n
-    vals = state.vals
-    neigh4 = state.neigh4
+    mm = state.mine_mask
     comp_id = [-1] * n
     comp_sizes: list[int] = []
     comp_cells: list[list[int]] = []
-    for i in range(n):
-        if vals[i] == MINE and comp_id[i] == -1:
-            cid = len(comp_sizes)
-            stack = [i]
-            comp_id[i] = cid
-            cells: list[int] = []
-            while stack:
-                cur = stack.pop()
-                cells.append(cur)
-                for nb in neigh4[cur]:
-                    if vals[nb] == MINE and comp_id[nb] == -1:
-                        comp_id[nb] = cid
-                        stack.append(nb)
-            comp_sizes.append(len(cells))
-            comp_cells.append(cells)
+    comp_masks: list[int] = []
+    rem = mm
+    flood4 = state.flood4
+    while rem:
+        seed = rem & -rem
+        cmask = flood4(seed, mm)
+        rem ^= cmask
+        cid = len(comp_sizes)
+        cells: list[int] = []
+        bits = cmask
+        while bits:
+            lsb = bits & -bits
+            idx = lsb.bit_length() - 1
+            comp_id[idx] = cid
+            cells.append(idx)
+            bits ^= lsb
+        comp_sizes.append(len(cells))
+        comp_cells.append(cells)
+        comp_masks.append(cmask)
+    return comp_id, comp_sizes, comp_cells, comp_masks
+
+
+def _build_mine_components(
+    state: SolverState,
+) -> tuple[list[int], list[int], list[list[int]]]:
+    comp_id, comp_sizes, comp_cells, _comp_masks = _build_mine_components_masked(state)
     return comp_id, comp_sizes, comp_cells
 
 
@@ -131,6 +151,52 @@ def _reachability_upper_bound(
         mines_outside = state.mine_count - mines_in_reach
         max_possible = min(max_possible, state.total_mines - mines_outside)
     return reach, max_possible
+
+
+def _build_clue_pockets(
+    state: SolverState,
+    clue_indices: list[int],
+) -> tuple[list[int], list[int], list[int], list[int], list[int]]:
+    """Compute 4-connected non-SAFE pockets reachable from `clue_indices` using bitmask flood-fill."""
+    n = state.n
+    mm = state.mine_mask
+    allowed = state.all_mask ^ state.safe_mask
+    seed_all = 0
+    expand4 = state.expand4
+    for idx in clue_indices:
+        seed_all |= expand4(1 << idx)
+    seed_all &= allowed
+
+    pocket_id = [-1] * n
+    pocket_sizes: list[int] = []
+    pocket_mines: list[int] = []
+    pocket_masks: list[int] = []
+    flood4 = state.flood4
+    rem = seed_all
+    while rem:
+        seed = rem & -rem
+        pmask = flood4(seed, allowed)
+        rem &= ~pmask
+        pid = len(pocket_sizes)
+        bits = pmask
+        while bits:
+            lsb = bits & -bits
+            pocket_id[lsb.bit_length() - 1] = pid
+            bits ^= lsb
+        pocket_sizes.append(pmask.bit_count())
+        pocket_mines.append((pmask & mm).bit_count())
+        pocket_masks.append(pmask)
+
+    total_mines = state.total_mines
+    mine_count = state.mine_count
+    if total_mines is None:
+        pocket_caps = list(pocket_sizes)
+    else:
+        pocket_caps = [
+            min(sz, total_mines - (mine_count - m))
+            for sz, m in zip(pocket_sizes, pocket_mines)
+        ]
+    return pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_masks
 
 
 def _build_non_safe_pockets(
@@ -237,6 +303,7 @@ def _compute_comp_upper_bounds(
     comp_cells: list[list[int]],
     pocket_id: list[int] | None = None,
     pocket_caps: list[int] | None = None,
+    comp_masks: list[int] | None = None,
 ) -> list[int]:
     """Compute sound upper bounds on the final size of each existing MINE component."""
     num_comps = len(comp_sizes)
@@ -246,15 +313,22 @@ def _compute_comp_upper_bounds(
     neigh4 = state.neigh4
     cap_init = state.total_mines if state.total_mines is not None else state.n
     comp_max = [cap_init] * num_comps
+    unk_mask = state.all_mask ^ state.mine_mask ^ state.safe_mask
+    expand4 = state.expand4
 
     for cid, cells in enumerate(comp_cells):
         if pocket_id is not None and pocket_caps is not None:
-            pcap = pocket_caps[pocket_id[cells[0]]]
-            if pcap < comp_max[cid]:
-                comp_max[cid] = pcap
-        if all(vals[nb] != UNKNOWN for cell in cells for nb in neigh4[cell]):
-            if comp_sizes[cid] < comp_max[cid]:
-                comp_max[cid] = comp_sizes[cid]
+            pid = pocket_id[cells[0]]
+            if pid != -1:
+                pcap = pocket_caps[pid]
+                if pcap < comp_max[cid]:
+                    comp_max[cid] = pcap
+        if comp_masks is not None:
+            is_closed = (expand4(comp_masks[cid]) & unk_mask) == 0
+        else:
+            is_closed = all(vals[nb] != UNKNOWN for cell in cells for nb in neigh4[cell])
+        if is_closed and comp_sizes[cid] < comp_max[cid]:
+            comp_max[cid] = comp_sizes[cid]
 
     for _idx, adj_cids, min_sum, hi in clue_records:
         if len(adj_cids) == 1:
@@ -392,6 +466,22 @@ def _tighten_clue_upper_bound(
     return ub[full] if ub[full] < max_possible else max_possible
 
 
+def _clue_frontier_unknowns_mask(
+    state: SolverState,
+    idx: int,
+    mm: int,
+    um: int,
+) -> int:
+    """Return bitmask of UNKNOWN orthogonal neighbors of `idx` and mine components touching `idx`."""
+    expand4 = state.expand4
+    nb_mask = expand4(1 << idx)
+    adj_m = nb_mask & mm
+    if adj_m:
+        tc = state.flood4(adj_m, mm)
+        return (nb_mask | expand4(tc)) & um
+    return nb_mask & um
+
+
 def _clue_frontier_unknowns(
     state: SolverState,
     idx: int,
@@ -427,6 +517,7 @@ def _propagate_area_clue(
     min_sum: int,
     valid_areas: list[int],
     reach: list[int],
+    comp_masks: list[int] | None = None,
 ) -> tuple[bool, bool]:
     """Propagate Area rules for a clue with non-empty sorted `valid_areas`.
 
@@ -453,6 +544,18 @@ def _propagate_area_clue(
 
     # Rule 2: already at max allowed sum -> close orthogonal neighbors of clue and touching components
     if min_sum == hi:
+        if comp_masks is not None:
+            um = state.all_mask ^ state.mine_mask ^ state.safe_mask
+            cm_union = 1 << idx
+            for cid in adj_cids:
+                cm_union |= comp_masks[cid]
+            bits = state.expand4(cm_union) & um
+            while bits:
+                lsb = bits & -bits
+                if not state.assign(lsb.bit_length() - 1, SAFE):
+                    return False, False
+                bits ^= lsb
+            return True, False
         for nb in neigh4[idx]:
             if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
                 return False, False
@@ -465,24 +568,43 @@ def _propagate_area_clue(
 
     # Rule 3: merge-exclusion -> forbid any UNKNOWN touching clue or touching component
     # if making it a mine would push total connected mine area > hi
-    candidates: set[int] = set()
-    for nb in neigh4[idx]:
-        if vals[nb] == UNKNOWN:
-            candidates.add(nb)
-    for cid in adj_cids:
-        for cell in comp_cells[cid]:
-            for nb in neigh4[cell]:
-                if vals[nb] == UNKNOWN:
-                    candidates.add(nb)
-    for u in candidates:
-        merged = set(adj_cids)
-        for nb in neigh4[u]:
-            c2 = comp_id[nb]
-            if c2 != -1:
-                merged.add(c2)
-        if 1 + sum(comp_sizes[c] for c in merged) > hi:
-            if not state.assign(u, SAFE):
-                return False, False
+    if comp_masks is not None:
+        um = state.all_mask ^ state.mine_mask ^ state.safe_mask
+        cm_union = 1 << idx
+        for cid in adj_cids:
+            cm_union |= comp_masks[cid]
+        cand_bits = state.expand4(cm_union) & um
+        while cand_bits:
+            lsb = cand_bits & -cand_bits
+            u = lsb.bit_length() - 1
+            cand_bits ^= lsb
+            merged = set(adj_cids)
+            for nb in neigh4[u]:
+                c2 = comp_id[nb]
+                if c2 != -1:
+                    merged.add(c2)
+            if 1 + sum(comp_sizes[c] for c in merged) > hi:
+                if not state.assign(u, SAFE):
+                    return False, False
+    else:
+        candidates: set[int] = set()
+        for nb in neigh4[idx]:
+            if vals[nb] == UNKNOWN:
+                candidates.add(nb)
+        for cid in adj_cids:
+            for cell in comp_cells[cid]:
+                for nb in neigh4[cell]:
+                    if vals[nb] == UNKNOWN:
+                        candidates.add(nb)
+        for u in candidates:
+            merged = set(adj_cids)
+            for nb in neigh4[u]:
+                c2 = comp_id[nb]
+                if c2 != -1:
+                    merged.add(c2)
+            if 1 + sum(comp_sizes[c] for c in merged) > hi:
+                if not state.assign(u, SAFE):
+                    return False, False
 
     # Rule 4: lo > 0 and no adjacent mine yet -> force single unknown exit
     if min_sum == 0 and lo > 0:
@@ -513,6 +635,8 @@ class Area2AConstraint(RuleConstraint):
 
     rule_id = RuleId.R2A
     is_clue_rule = True
+    is_expensive = True
+    branch_priority_penalty = 6
 
     def __init__(
         self,
@@ -530,6 +654,7 @@ class Area2AConstraint(RuleConstraint):
         self.clues = list(clues)
         self.use_modulo = use_modulo
         self.flowers_colored_mask = flowers_colored_mask
+        self._clue_indices = [idx for idx, _ in self.clues]
 
     def propagate(self, state: SolverState) -> bool:
         neigh4 = state.neigh4
@@ -547,13 +672,13 @@ class Area2AConstraint(RuleConstraint):
                         if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
                             return False
 
-        comp_id, comp_sizes, comp_cells = _build_mine_components(state)
+        comp_id, comp_sizes, comp_cells, comp_masks = _build_mine_components_masked(state)
         if fmask == 0:
-            pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_cells = (
-                _build_non_safe_pockets(state)
+            pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_masks = (
+                _build_clue_pockets(state, self._clue_indices)
             )
         else:
-            pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_cells = None
+            pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_masks = None
 
         # Pass 1: per-clue reachability and initial valid area ranges
         clue_records: list[tuple[int, set[int], int, int]] = []
@@ -590,7 +715,14 @@ class Area2AConstraint(RuleConstraint):
 
         # Pass 2: cross-clue, component-cap, and pocket-cap upper-bound tightening + propagation
         comp_max = _compute_comp_upper_bounds(
-            state, clue_records, comp_id, comp_sizes, comp_cells, pocket_id, pocket_caps
+            state,
+            clue_records,
+            comp_id,
+            comp_sizes,
+            comp_cells,
+            pocket_id,
+            pocket_caps,
+            comp_masks=comp_masks,
         )
         cell_to_clues: dict[int, list[int]] = {}
         for ci, (idx, *_rest) in enumerate(clue_records):
@@ -623,13 +755,25 @@ class Area2AConstraint(RuleConstraint):
                 if not valid:
                     return False
 
-            if adj_pids is not None and pocket_sizes is not None and pocket_cells is not None:
+            if adj_pids is not None and pocket_sizes is not None and pocket_masks is not None:
                 reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
                 if reach_len == valid[0] and valid[0] > min_sum:
-                    reach = [c for pid in adj_pids for c in pocket_cells[pid]]
+                    rmask = 0
+                    for pid in adj_pids:
+                        rmask |= pocket_masks[pid]
+                    reach = _mask_to_cells(rmask)
 
             ok, topo_changed = _propagate_area_clue(
-                state, idx, adj_cids, comp_id, comp_sizes, comp_cells, min_sum, valid, reach
+                state,
+                idx,
+                adj_cids,
+                comp_id,
+                comp_sizes,
+                comp_cells,
+                min_sum,
+                valid,
+                reach,
+                comp_masks=comp_masks,
             )
             if not ok:
                 return False
@@ -653,15 +797,17 @@ class Area2AConstraint(RuleConstraint):
         return True
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
-        comp_id, _comp_sizes, comp_cells = _build_mine_components(state)
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
         best_len = 1000
-        best_unks: list[int] = []
+        best_mask = 0
         for idx, _target in self.clues:
-            unks = _clue_frontier_unknowns(state, idx, comp_id, comp_cells)
-            if unks and len(unks) < best_len:
-                best_len = len(unks)
-                best_unks = unks
-        return best_unks
+            fm = _clue_frontier_unknowns_mask(state, idx, mm, um)
+            cnt = fm.bit_count()
+            if cnt and cnt < best_len:
+                best_len = cnt
+                best_mask = fm
+        return _mask_to_cells(best_mask) if best_mask else []
 
 
 class EncryptedArea2E2AConstraint(RuleConstraint):
@@ -669,6 +815,8 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
 
     rule_id = RuleId.R2E
     is_clue_rule = True
+    is_expensive = True
+    branch_priority_penalty = 6
 
     def __init__(
         self,
@@ -725,6 +873,9 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                         f"Encrypted+Area clue at ({r}, {c}) missing clue_letter/clue_value"
                     )
         self.present_letters: list[int] = sorted(present)
+        self._clue_indices = [idx for idx, _ in self.numeric_clues] + [
+            idx for idx, _ in self.clues
+        ]
 
     def propagate(self, state: SolverState) -> bool:
         k = self.k
@@ -737,15 +888,15 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         neigh4 = state.neigh4
         vals = state.vals
         sec = state.sec_vals
-        comp_id, comp_sizes, comp_cells = _build_mine_components(state)
+        comp_id, comp_sizes, comp_cells, comp_masks = _build_mine_components_masked(state)
         use_modulo = self.use_modulo
         fmask = self.flowers_colored_mask
         if fmask == 0:
-            pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_cells = (
-                _build_non_safe_pockets(state)
+            pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_masks = (
+                _build_clue_pockets(state, self._clue_indices)
             )
         else:
-            pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_cells = None
+            pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_masks = None
 
         total_mines = state.total_mines
         mine_count = state.mine_count
@@ -828,7 +979,14 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
             )
 
         comp_max = _compute_comp_upper_bounds(
-            state, clue_records, comp_id, comp_sizes, comp_cells, pocket_id, pocket_caps
+            state,
+            clue_records,
+            comp_id,
+            comp_sizes,
+            comp_cells,
+            pocket_id,
+            pocket_caps,
+            comp_masks=comp_masks,
         )
         cell_to_clues: dict[int, list[int]] = {}
         for ci, (idx, *_rest) in enumerate(clue_records):
@@ -898,13 +1056,25 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                 if not valid:
                     return False
 
-            if adj_pids is not None and pocket_sizes is not None and pocket_cells is not None:
+            if adj_pids is not None and pocket_sizes is not None and pocket_masks is not None:
                 reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
                 if reach_len == valid[0] and valid[0] > min_sum:
-                    reach = [c for pid in adj_pids for c in pocket_cells[pid]]
+                    rmask = 0
+                    for pid in adj_pids:
+                        rmask |= pocket_masks[pid]
+                    reach = _mask_to_cells(rmask)
 
             ok, topo_changed = _propagate_area_clue(
-                state, idx, adj_cids, comp_id, comp_sizes, comp_cells, min_sum, valid, reach
+                state,
+                idx,
+                adj_cids,
+                comp_id,
+                comp_sizes,
+                comp_cells,
+                min_sum,
+                valid,
+                reach,
+                comp_masks=comp_masks,
             )
             if not ok:
                 return False
@@ -944,29 +1114,37 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         return True
 
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
-        return choose_bijection_branch(state, self.k, priority_cols=self.present_letters)
+        return choose_bijection_branch(
+            state,
+            self.k,
+            priority_cols=self.present_letters,
+            priority_only=state.unknown_count > 0,
+        )
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         sec = state.sec_vals
         k = self.k
-        comp_id, _comp_sizes, comp_cells = _build_mine_components(state)
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
         best_score = 1000
-        best_unks: list[int] = []
+        best_mask = 0
         for idx, _target in self.numeric_clues:
-            unks = _clue_frontier_unknowns(state, idx, comp_id, comp_cells)
-            if unks and 10 + len(unks) < best_score:
-                best_score = 10 + len(unks)
-                best_unks = unks
+            fm = _clue_frontier_unknowns_mask(state, idx, mm, um)
+            cnt = fm.bit_count()
+            if cnt and 10 + cnt < best_score:
+                best_score = 10 + cnt
+                best_mask = fm
         for idx, l_col in self.clues:
-            unks = _clue_frontier_unknowns(state, idx, comp_id, comp_cells)
-            if not unks:
+            fm = _clue_frontier_unknowns_mask(state, idx, mm, um)
+            cnt = fm.bit_count()
+            if not cnt:
                 continue
             allowed = sum(1 for d in range(k) if sec[d * k + l_col] != SAFE)
-            score = allowed * 10 + len(unks)
+            score = allowed * 10 + cnt
             if score < best_score:
                 best_score = score
-                best_unks = unks
-        return best_unks
+                best_mask = fm
+        return _mask_to_cells(best_mask) if best_mask else []
 
 
 class LiarArea2L2AConstraint(RuleConstraint):
@@ -974,6 +1152,8 @@ class LiarArea2L2AConstraint(RuleConstraint):
 
     rule_id = RuleId.R2L
     is_clue_rule = True
+    is_expensive = True
+    branch_priority_penalty = 6
 
     def __init__(
         self,
@@ -1009,6 +1189,7 @@ class LiarArea2L2AConstraint(RuleConstraint):
                 clue_cols.add(c)
         self.clue_rows = sorted(clue_rows)
         self.clue_cols = sorted(clue_cols)
+        self._clue_indices = [idx for idx, _ in self.clues]
 
     def propagate(self, state: SolverState) -> bool:
         k = self.k
@@ -1035,15 +1216,15 @@ class LiarArea2L2AConstraint(RuleConstraint):
             return True
 
         neigh4 = state.neigh4
-        comp_id, comp_sizes, comp_cells = _build_mine_components(state)
+        comp_id, comp_sizes, comp_cells, comp_masks = _build_mine_components_masked(state)
         use_modulo = self.use_modulo
         fmask = self.flowers_colored_mask
         if fmask == 0:
-            pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_cells = (
-                _build_non_safe_pockets(state)
+            pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_masks = (
+                _build_clue_pockets(state, self._clue_indices)
             )
         else:
-            pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_cells = None
+            pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_masks = None
 
         total_mines = state.total_mines
         mine_count = state.mine_count
@@ -1116,7 +1297,14 @@ class LiarArea2L2AConstraint(RuleConstraint):
             )
 
         comp_max = _compute_comp_upper_bounds(
-            state, clue_records, comp_id, comp_sizes, comp_cells, pocket_id, pocket_caps
+            state,
+            clue_records,
+            comp_id,
+            comp_sizes,
+            comp_cells,
+            pocket_id,
+            pocket_caps,
+            comp_masks=comp_masks,
         )
         cell_to_clues: dict[int, list[int]] = {}
         for ci, (idx, *_rest) in enumerate(clue_records):
@@ -1172,13 +1360,25 @@ class LiarArea2L2AConstraint(RuleConstraint):
                 if not valid:
                     return False
 
-            if adj_pids is not None and pocket_sizes is not None and pocket_cells is not None:
+            if adj_pids is not None and pocket_sizes is not None and pocket_masks is not None:
                 reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
                 if reach_len == valid[0] and valid[0] > min_sum:
-                    reach = [c for pid in adj_pids for c in pocket_cells[pid]]
+                    rmask = 0
+                    for pid in adj_pids:
+                        rmask |= pocket_masks[pid]
+                    reach = _mask_to_cells(rmask)
 
             ok, topo_changed = _propagate_area_clue(
-                state, idx, adj_cids, comp_id, comp_sizes, comp_cells, min_sum, valid, reach
+                state,
+                idx,
+                adj_cids,
+                comp_id,
+                comp_sizes,
+                comp_cells,
+                min_sum,
+                valid,
+                reach,
+                comp_masks=comp_masks,
             )
             if not ok:
                 return False
@@ -1222,16 +1422,18 @@ class LiarArea2L2AConstraint(RuleConstraint):
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         sec = state.sec_vals
-        comp_id, _comp_sizes, comp_cells = _build_mine_components(state)
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
         best_score = 1000
-        best_unks: list[int] = []
+        best_mask = 0
         for idx, _target in self.clues:
-            unks = _clue_frontier_unknowns(state, idx, comp_id, comp_cells)
-            if not unks:
+            fm = _clue_frontier_unknowns_mask(state, idx, mm, um)
+            cnt = fm.bit_count()
+            if not cnt:
                 continue
             status_pen = 0 if sec[idx] != UNKNOWN else 5
-            score = status_pen + len(unks)
+            score = status_pen + cnt
             if score < best_score:
                 best_score = score
-                best_unks = unks
-        return best_unks
+                best_mask = fm
+        return _mask_to_cells(best_mask) if best_mask else []

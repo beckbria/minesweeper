@@ -39,6 +39,7 @@ class Modulo2MConstraint(RuleConstraint):
 
     rule_id = RuleId.R2M
     is_clue_rule = True
+    branch_priority_penalty = 3
 
     def __init__(
         self,

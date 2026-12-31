@@ -68,6 +68,9 @@ class SolverState:
         self.sec_vals: list[int] = [UNKNOWN] * self.sec_n
         self.sec_locked_count = 0
         self.sec_rejected_count = 0
+        self.sec_change_seq: int = 0
+        self._sec_bij_clean_seq: int = -1
+        self._sec_bij_clean_k: int = 0
 
         # Trail encodes primary indices as `idx >= 0`, secondary indices as `~sidx < 0`
         self.trail: list[int] = []
@@ -125,6 +128,7 @@ class SolverState:
                     self.sec_locked_count -= 1
                 elif sv == SAFE:
                     self.sec_rejected_count -= 1
+                self.sec_change_seq += 1
 
     def assign(self, idx: int, val: int) -> bool:
         """Assign cell `idx` to SAFE (0) or MINE (1). Returns False on conflict."""
@@ -207,6 +211,7 @@ class SolverState:
         self.sec_vals[sidx] = val
         self.trail.append(~sidx)
         self.changed = True
+        self.sec_change_seq += 1
         if val == MINE:
             self.sec_locked_count += 1
         else:
@@ -227,6 +232,7 @@ class RuleConstraint(ABC):
     is_clue_rule: bool = False
     is_expensive: bool = False
     prefer_safe_branching: bool = False
+    branch_priority_penalty: int = 0
 
     @abstractmethod
     def propagate(self, state: SolverState) -> bool:

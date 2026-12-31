@@ -72,6 +72,7 @@ class Encrypted2EConstraint(RuleConstraint):
         use_deviation: bool = False,
         use_deviation_prime: bool = False,
         use_modulo: bool = False,
+        use_cell_rules: bool = False,
     ) -> None:
         board = game_state.board
         if board is None:
@@ -79,6 +80,9 @@ class Encrypted2EConstraint(RuleConstraint):
         self.use_deviation = use_deviation
         self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
+        self.use_cell_rules = use_cell_rules
+        if use_modulo:
+            self.branch_priority_penalty = 3
         sec = game_state.secondary_board
         if sec is not None:
             if sec.rows != sec.cols:
@@ -91,6 +95,7 @@ class Encrypted2EConstraint(RuleConstraint):
 
         self.clues: list[tuple[int, int, list[int]]] = []
         self.numeric_clues: list[tuple[int, int, list[int]]] = []
+        self._linear_clues: list[tuple[int, int, int]] = []
         present: set[int] = set()
         rows, cols = board.rows, board.cols
         max_num = 2 if use_modulo else 8
@@ -100,7 +105,18 @@ class Encrypted2EConstraint(RuleConstraint):
                 if cell.state != CellState.CLUE:
                     continue
                 idx = r * cols + c
-                scope = _clue_scope(rows, cols, r, c, use_deviation, use_deviation_prime)
+                if use_cell_rules:
+                    eff = cell.effective_cell_rules
+                    scope = _clue_scope(
+                        rows,
+                        cols,
+                        r,
+                        c,
+                        RuleId.R2D in eff,
+                        RuleId.R2D_PRIME in eff,
+                    )
+                else:
+                    scope = _clue_scope(rows, cols, r, c, use_deviation, use_deviation_prime)
                 if cell.clue_letter:
                     if len(cell.clue_letter) != 1:
                         raise UnsatisfiableBoardError(
@@ -113,17 +129,31 @@ class Encrypted2EConstraint(RuleConstraint):
                         )
                     self.clues.append((idx, li, scope))
                     present.add(li)
+                    if not use_modulo:
+                        self._linear_clues.append((sum(1 << nb for nb in scope), li, -1))
                 elif cell.clue_value is not None:
                     if not (0 <= cell.clue_value <= max_num):
                         raise UnsatisfiableBoardError(
                             f"Encrypted [2E] numeric clue {cell.clue_value} at ({r}, {c}) out of range"
                         )
                     self.numeric_clues.append((idx, cell.clue_value, scope))
+                    if not use_modulo:
+                        self._linear_clues.append(
+                            (sum(1 << nb for nb in scope), -1, cell.clue_value)
+                        )
                 else:
                     raise UnsatisfiableBoardError(
                         f"Encrypted [2E] clue at ({r}, {c}) missing clue_letter/clue_value (raw_text={cell.raw_text!r})"
                     )
         self.present_letters: list[int] = sorted(present)
+        self._overlap_pairs: list[tuple[int, int]] = []
+        if not use_modulo:
+            m_lc = len(self._linear_clues)
+            for i in range(m_lc):
+                mi = self._linear_clues[i][0]
+                for j in range(i + 1, m_lc):
+                    if mi & self._linear_clues[j][0]:
+                        self._overlap_pairs.append((i, j))
 
     def propagate(self, state: SolverState) -> bool:
         k = self.k
@@ -136,6 +166,213 @@ class Encrypted2EConstraint(RuleConstraint):
         vals = state.vals
         sec = state.sec_vals
         use_modulo = self.use_modulo
+
+        if not use_modulo:
+            mm = state.mine_mask
+            um = state.all_mask ^ mm ^ state.safe_mask
+            mark_before = state.mark()
+            lclues = self._linear_clues
+            u_masks: list[int] = []
+            mines_arr: list[int] = []
+            lo_rems: list[int] = []
+            hi_rems: list[int] = []
+
+            # Pass 1: single-clue bitmask propagation
+            for scope_m, l_col, target_fix in lclues:
+                m = (scope_m & mm).bit_count()
+                u_m = scope_m & um
+                u = u_m.bit_count()
+
+                if l_col < 0:
+                    target = target_fix
+                    if m > target or m + u < target:
+                        return False
+                    if u > 0:
+                        if m == target:
+                            bits = u_m
+                            while bits:
+                                lsb = bits & -bits
+                                if not state.assign(lsb.bit_length() - 1, SAFE):
+                                    return False
+                                bits ^= lsb
+                            u_m = 0
+                            u = 0
+                        elif m + u == target:
+                            bits = u_m
+                            while bits:
+                                lsb = bits & -bits
+                                if not state.assign(lsb.bit_length() - 1, MINE):
+                                    return False
+                                bits ^= lsb
+                            m += u
+                            u_m = 0
+                            u = 0
+                    lo_r = target - m
+                    hi_r = lo_r
+                else:
+                    hi_c = m + u
+                    lo_d = k
+                    hi_d = -1
+                    for d in range(k):
+                        sidx = d * k + l_col
+                        if m <= d <= hi_c:
+                            if sec[sidx] != SAFE:
+                                if d < lo_d:
+                                    lo_d = d
+                                hi_d = d
+                        else:
+                            sv = sec[sidx]
+                            if sv == MINE:
+                                return False
+                            if sv == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                                return False
+                    if hi_d < 0:
+                        return False
+                    lo_r = lo_d - m
+                    hi_r = hi_d - m
+                    if u > 0:
+                        if hi_r == 0:
+                            bits = u_m
+                            while bits:
+                                lsb = bits & -bits
+                                if not state.assign(lsb.bit_length() - 1, SAFE):
+                                    return False
+                                bits ^= lsb
+                            u_m = 0
+                            u = 0
+                        elif lo_r == u:
+                            bits = u_m
+                            while bits:
+                                lsb = bits & -bits
+                                if not state.assign(lsb.bit_length() - 1, MINE):
+                                    return False
+                                bits ^= lsb
+                            m += u
+                            lo_r = 0
+                            hi_r = 0
+                            u_m = 0
+                            u = 0
+
+                u_masks.append(u_m)
+                mines_arr.append(m)
+                lo_rems.append(lo_r)
+                hi_rems.append(hi_r)
+
+            if state.mark() > mark_before:
+                return True
+
+            # Pass 2: pairwise subset/difference propagation across overlapping clues
+            for i, j in self._overlap_pairs:
+                mi = u_masks[i]
+                mj = u_masks[j]
+                if (mi & mj) == 0:
+                    continue
+                diff_ij = mi & ~mj
+                diff_ji = mj & ~mi
+                c_ij = diff_ij.bit_count()
+                c_ji = diff_ji.bit_count()
+                li = lclues[i][1]
+                lj = lclues[j][1]
+                m_i = mines_arr[i]
+                m_j = mines_arr[j]
+
+                if li >= 0 and li == lj:
+                    delta = m_j - m_i
+                    if delta > c_ij or -delta > c_ji:
+                        return False
+                    if delta == c_ij:
+                        bits = diff_ij
+                        while bits:
+                            lsb = bits & -bits
+                            if not state.assign(lsb.bit_length() - 1, MINE):
+                                return False
+                            bits ^= lsb
+                        bits = diff_ji
+                        while bits:
+                            lsb = bits & -bits
+                            if not state.assign(lsb.bit_length() - 1, SAFE):
+                                return False
+                            bits ^= lsb
+                        if state.mark() > mark_before:
+                            return True
+                    elif -delta == c_ji:
+                        bits = diff_ji
+                        while bits:
+                            lsb = bits & -bits
+                            if not state.assign(lsb.bit_length() - 1, MINE):
+                                return False
+                            bits ^= lsb
+                        bits = diff_ij
+                        while bits:
+                            lsb = bits & -bits
+                            if not state.assign(lsb.bit_length() - 1, SAFE):
+                                return False
+                            bits ^= lsb
+                        if state.mark() > mark_before:
+                            return True
+                    continue
+
+                lo_i = lo_rems[i]
+                hi_i = hi_rems[i]
+                lo_j = lo_rems[j]
+                hi_j = hi_rems[j]
+                if lo_i - hi_j > c_ij or lo_j - hi_i > c_ji:
+                    return False
+
+                if li >= 0:
+                    min_di = m_i + lo_j - c_ji
+                    max_di = m_i + hi_j + c_ij
+                    for d in range(k):
+                        if d < min_di or d > max_di:
+                            sidx = d * k + li
+                            sv = sec[sidx]
+                            if sv == MINE:
+                                return False
+                            if sv == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                                return False
+                if lj >= 0:
+                    min_dj = m_j + lo_i - c_ij
+                    max_dj = m_j + hi_i + c_ji
+                    for d in range(k):
+                        if d < min_dj or d > max_dj:
+                            sidx = d * k + lj
+                            sv = sec[sidx]
+                            if sv == MINE:
+                                return False
+                            if sv == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                                return False
+
+                if lo_i - hi_j == c_ij:
+                    bits = diff_ij
+                    while bits:
+                        lsb = bits & -bits
+                        if not state.assign(lsb.bit_length() - 1, MINE):
+                            return False
+                        bits ^= lsb
+                    bits = diff_ji
+                    while bits:
+                        lsb = bits & -bits
+                        if not state.assign(lsb.bit_length() - 1, SAFE):
+                            return False
+                        bits ^= lsb
+                elif lo_j - hi_i == c_ji:
+                    bits = diff_ji
+                    while bits:
+                        lsb = bits & -bits
+                        if not state.assign(lsb.bit_length() - 1, MINE):
+                            return False
+                        bits ^= lsb
+                    bits = diff_ij
+                    while bits:
+                        lsb = bits & -bits
+                        if not state.assign(lsb.bit_length() - 1, SAFE):
+                            return False
+                        bits ^= lsb
+
+                if state.mark() > mark_before:
+                    return True
+
+            return True
 
         for _idx, target, scope in self.numeric_clues:
             m = 0
@@ -235,7 +472,12 @@ class Encrypted2EConstraint(RuleConstraint):
         return True
 
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
-        return choose_bijection_branch(state, self.k, priority_cols=self.present_letters)
+        return choose_bijection_branch(
+            state,
+            self.k,
+            priority_cols=self.present_letters,
+            priority_only=state.unknown_count > 0,
+        )
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         vals = state.vals

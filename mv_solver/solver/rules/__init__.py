@@ -513,6 +513,14 @@ def _build_mv2_hash_constraints(
         )
 
     by_rset: dict[frozenset[RuleId], set[tuple[int, int]]] = defaultdict(set)
+    linear_2e_coords: set[tuple[int, int]] = set()
+    linear_2e_rsets = frozenset(
+        {
+            frozenset({RuleId.R2E}),
+            frozenset({RuleId.R2E, RuleId.R2D}),
+            frozenset({RuleId.R2E, RuleId.R2D_PRIME}),
+        }
+    )
     for r in range(board.rows):
         for c in range(board.cols):
             cell = board.cell(r, c)
@@ -527,14 +535,52 @@ def _build_mv2_hash_constraints(
             # Drop redundant Vanilla [V] when paired with another rule
             if len(rset) > 1 and RuleId.V in rset:
                 rset = rset - {RuleId.V}
-            # In [2E][2#], a numeric/radical [2P] Product clue is unencrypted
-            if RuleId.R2E in rset and RuleId.R2P in rset and cell.product_sq is not None:
-                rset = rset - {RuleId.R2E}
+            # In [2E][2#], strip [2E] from unencrypted/decoded non-linear clues
+            if RuleId.R2E in extra_set:
+                if RuleId.R2P in rset and cell.product_sq is not None:
+                    rset = rset - {RuleId.R2E}
+                elif RuleId.R2M in rset and cell.clue_value is not None and not cell.clue_letter:
+                    rset = rset - {RuleId.R2E}
+                elif (
+                    RuleId.R2X in rset
+                    and cell.clue_pair is not None
+                    and (cell.clue_pair_tokens is None or all(t.isdigit() for t in cell.clue_pair_tokens))
+                ):
+                    rset = rset - {RuleId.R2E}
+                elif RuleId.R2A in rset and cell.clue_value is not None and not cell.clue_letter:
+                    rset = rset - {RuleId.R2E}
+                elif rset in linear_2e_rsets:
+                    linear_2e_coords.add((r, c))
+                    continue
             by_rset[rset].add((r, c))
+
+    def _rset_priority(rset: frozenset[RuleId]) -> tuple[int, tuple[str, ...]]:
+        if RuleId.R2P in rset:
+            pri = 0
+        elif RuleId.R2X in rset:
+            pri = 1
+        elif rset.issubset({RuleId.V, RuleId.R2D, RuleId.R2D_PRIME, RuleId.R2E}):
+            pri = 2
+        elif RuleId.R2X_PRIME in rset:
+            pri = 3
+        elif RuleId.R2M in rset:
+            pri = 4
+        elif RuleId.R2A in rset:
+            pri = 5
+        else:
+            pri = 6
+        return (pri, tuple(sorted(r.value for r in rset)))
 
     out: list[RuleConstraint] = []
     used_board_extra = False
-    for rset, coords in sorted(by_rset.items(), key=lambda kv: sorted(r.value for r in kv[0])):
+    linear_2e_added = False
+    if linear_2e_coords:
+        used_board_extra = True
+    for rset, coords in sorted(by_rset.items(), key=lambda kv: _rset_priority(kv[0])):
+        if not linear_2e_added and linear_2e_coords and _rset_priority(rset)[0] > 2:
+            sub_gs = _filter_board_clues(game_state, linear_2e_coords)
+            out.append(Encrypted2EConstraint(sub_gs, use_cell_rules=True))
+            linear_2e_added = True
         sub_gs = _filter_board_clues(game_state, coords)
         if extra_set and extra_set.issubset(rset):
             used_board_extra = True
@@ -546,6 +592,9 @@ def _build_mv2_hash_constraints(
                     sub_gs, sorted(rset, key=lambda r: r.value)
                 )
             )
+    if not linear_2e_added and linear_2e_coords:
+        sub_gs = _filter_board_clues(game_state, linear_2e_coords)
+        out.append(Encrypted2EConstraint(sub_gs, use_cell_rules=True))
 
     if extra_board_clue_rules and not used_board_extra:
         # Ensure secondary-board bijection/mask is enforced even with 0 active clues of that type

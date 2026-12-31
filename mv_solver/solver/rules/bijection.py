@@ -48,85 +48,167 @@ def _max_matching(
 def propagate_bijection(state: SolverState, k: int) -> bool:
     """Enforce exact 1 LOCKED (1) per row and per column on the k x k secondary matrix.
 
-    Returns False on contradiction. Returns True immediately after assigning any cell
-    to LOCKED (1) so the outer fixpoint loop restarts with clean row/col state.
+    Uses local unit propagation plus Régin's AllDifferent arc-consistency filter
+    (single Kuhn maximum matching + single Tarjan SCC pass) to fixpoint, cached
+    by `state.sec_change_seq`. Returns False on contradiction.
     """
+    if state._sec_bij_clean_seq == state.sec_change_seq and state._sec_bij_clean_k == k:
+        return True
+
     sec = state.sec_vals
 
-    # 1. Unit propagation on rows and columns
-    for r in range(k):
-        base = r * k
-        ones = 0
-        unks: list[int] = []
-        one_c = -1
-        for c in range(k):
-            v = sec[base + c]
-            if v == MINE:
-                ones += 1
-                one_c = c
-            elif v == UNKNOWN:
-                unks.append(c)
-        if ones > 1:
-            return False
-        if ones == 1:
-            for c in unks:
-                if not state.assign_sec(base + c, SAFE):
+    while True:
+        # 1. Local unit propagation on rows and columns to fixpoint
+        changed_unit = True
+        while changed_unit:
+            changed_unit = False
+            for r in range(k):
+                base = r * k
+                ones = 0
+                u_cnt = 0
+                u_last = -1
+                for c in range(k):
+                    v = sec[base + c]
+                    if v == MINE:
+                        ones += 1
+                    elif v == UNKNOWN:
+                        u_cnt += 1
+                        u_last = c
+                if ones > 1:
                     return False
-        elif len(unks) == 0:
-            return False
-        elif len(unks) == 1:
-            if not state.assign_sec(base + unks[0], MINE):
-                return False
-            return True
-
-    for c in range(k):
-        ones = 0
-        unks_r: list[int] = []
-        for r in range(k):
-            v = sec[r * k + c]
-            if v == MINE:
-                ones += 1
-            elif v == UNKNOWN:
-                unks_r.append(r)
-        if ones > 1:
-            return False
-        if ones == 1:
-            for r in unks_r:
-                if not state.assign_sec(r * k + c, SAFE):
+                if ones == 1:
+                    if u_cnt > 0:
+                        for c in range(k):
+                            if sec[base + c] == UNKNOWN:
+                                if not state.assign_sec(base + c, SAFE):
+                                    return False
+                                changed_unit = True
+                elif u_cnt == 0:
                     return False
-        elif len(unks_r) == 0:
-            return False
-        elif len(unks_r) == 1:
-            if not state.assign_sec(unks_r[0] * k + c, MINE):
-                return False
-            return True
-
-    # 2. Exact bipartite-matching arc consistency (Hall's theorem / mandatory & forbidden edges)
-    matched, match_col = _max_matching(k, sec)
-    if matched < k:
-        return False
-
-    for r in range(k):
-        base = r * k
-        for c in range(k):
-            sidx = base + c
-            if sec[sidx] != UNKNOWN:
-                continue
-            # Can (r, c) be 1? Only if remaining (k-1)x(k-1) submatrix has a perfect matching.
-            m_excl, _ = _max_matching(k, sec, skip_row=r, skip_col=c)
-            if m_excl < k - 1:
-                if not state.assign_sec(sidx, SAFE):
-                    return False
-                continue
-            # Can (r, c) be 0? If it is in the current matching, check if another matching avoids it.
-            if match_col[c] == r:
-                m_forb, _ = _max_matching(k, sec, forbid_edge=(r, c))
-                if m_forb < k:
-                    if not state.assign_sec(sidx, MINE):
+                elif u_cnt == 1:
+                    if not state.assign_sec(base + u_last, MINE):
                         return False
-                    return True
+                    changed_unit = True
 
-    return True
+            for c in range(k):
+                ones = 0
+                u_cnt = 0
+                u_last = -1
+                for r in range(k):
+                    v = sec[r * k + c]
+                    if v == MINE:
+                        ones += 1
+                    elif v == UNKNOWN:
+                        u_cnt += 1
+                        u_last = r
+                if ones > 1:
+                    return False
+                if ones == 1:
+                    if u_cnt > 0:
+                        for r in range(k):
+                            if sec[r * k + c] == UNKNOWN:
+                                if not state.assign_sec(r * k + c, SAFE):
+                                    return False
+                                changed_unit = True
+                elif u_cnt == 0:
+                    return False
+                elif u_cnt == 1:
+                    if not state.assign_sec(u_last * k + c, MINE):
+                        return False
+                    changed_unit = True
+
+        if state.sec_unknown_count == 0:
+            state._sec_bij_clean_seq = state.sec_change_seq
+            state._sec_bij_clean_k = k
+            return True
+
+        # 2. Régin's exact AllDifferent arc consistency (1 max matching + 1 Tarjan SCC)
+        match_col = [-1] * k
+        match_row = [-1] * k
+        for r in range(k):
+            base = r * k
+            for c in range(k):
+                if sec[base + c] == MINE:
+                    if match_col[c] != -1:
+                        return False
+                    match_col[c] = r
+                    match_row[r] = c
+                    break
+
+        def aug(r: int, seen: list[bool]) -> bool:
+            base = r * k
+            for c in range(k):
+                if seen[c] or sec[base + c] == SAFE:
+                    continue
+                seen[c] = True
+                mc = match_col[c]
+                if mc == -1 or aug(mc, seen):
+                    match_col[c] = r
+                    match_row[r] = c
+                    return True
+            return False
+
+        for r in range(k):
+            if match_row[r] == -1:
+                if not aug(r, [False] * k):
+                    return False
+
+        # Tarjan SCC on directed graph of rows: r -> match_col[c] for allowed c != match_row[r]
+        idx_arr = [-1] * k
+        low = [0] * k
+        on_stack = [False] * k
+        stack: list[int] = []
+        scc = [-1] * k
+        timer = 0
+        scc_cnt = 0
+
+        def strongconnect(v: int) -> None:
+            nonlocal timer, scc_cnt
+            idx_arr[v] = low[v] = timer
+            timer += 1
+            stack.append(v)
+            on_stack[v] = True
+            base = v * k
+            mv = match_row[v]
+            for c in range(k):
+                if c != mv and sec[base + c] != SAFE:
+                    w = match_col[c]
+                    if idx_arr[w] == -1:
+                        strongconnect(w)
+                        if low[w] < low[v]:
+                            low[v] = low[w]
+                    elif on_stack[w]:
+                        if idx_arr[w] < low[v]:
+                            low[v] = idx_arr[w]
+            if low[v] == idx_arr[v]:
+                while True:
+                    w = stack.pop()
+                    on_stack[w] = False
+                    scc[w] = scc_cnt
+                    if w == v:
+                        break
+                scc_cnt += 1
+
+        for r in range(k):
+            if idx_arr[r] == -1:
+                strongconnect(r)
+
+        pruned = False
+        for r in range(k):
+            base = r * k
+            sr = scc[r]
+            mr = match_row[r]
+            for c in range(k):
+                if c != mr and sec[base + c] == UNKNOWN:
+                    if scc[match_col[c]] != sr:
+                        if not state.assign_sec(base + c, SAFE):
+                            return False
+                        pruned = True
+
+        if not pruned:
+            state._sec_bij_clean_seq = state.sec_change_seq
+            state._sec_bij_clean_k = k
+            return True
 
 
 def check_bijection_complete(state: SolverState, k: int) -> bool:
@@ -151,6 +233,7 @@ def choose_bijection_branch(
     k: int,
     priority_cols: list[int] | None = None,
     priority_rows: list[int] | None = None,
+    priority_only: bool = False,
 ) -> list[int]:
     """Return UNKNOWN secondary indices from the tightest unassigned row or column."""
     sec = state.sec_vals
@@ -161,6 +244,8 @@ def choose_bijection_branch(
     prows = set(priority_rows or ())
 
     for c in range(k):
+        if priority_only and c not in pcols:
+            continue
         unks = [r * k + c for r in range(k) if sec[r * k + c] == UNKNOWN]
         if len(unks) >= 2:
             key = (0 if c in pcols else 1, len(unks))
@@ -169,6 +254,8 @@ def choose_bijection_branch(
                 best_unks = unks
 
     for r in range(k):
+        if priority_only and r not in prows:
+            continue
         base = r * k
         unks = [base + c for c in range(k) if sec[base + c] == UNKNOWN]
         if len(unks) >= 2:

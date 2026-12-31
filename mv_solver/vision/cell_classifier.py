@@ -442,13 +442,66 @@ def _extract_hash_subscript_and_main(
 
     # Subscript letters sit flush with the bottom baseline (gy1 >= 0.94*ih),
     # cleanly separating them from main digits (including 2-row Wall clues at <=0.92*ih).
-    letter_cands = [
-        comp
-        for comp in comps
-        if comp[4] >= min_letter_area
-        and (comp[3] - comp[1]) >= min_letter_h
-        and (sy0 + comp[3]) >= ih * 0.94
-    ]
+    # If a descending main-digit stroke (e.g. the lower bowl of `3` in a 2-row `[W]`
+    # clue) touches the left edge of a subscript letter (e.g. `W`) below `leak_rows`,
+    # trim the merged main-digit overhang at the vertical intensity valley so both the
+    # subscript and the main digit remain intact.
+    letter_cands: list[tuple[int, int, int, int, int, list[int]]] = []
+    for comp in comps:
+        mnx, mny, mxx, mxy, area, pixels = comp
+        if not (
+            area >= min_letter_area
+            and (mxy - mny) >= min_letter_h
+            and (sy0 + mxy) >= ih * 0.94
+        ):
+            continue
+        sub_h = mxy - mny
+        base_y = max(mny, mxy - max(1, int(sub_h * 0.15)))
+        base_xs = [p % sw for p in pixels if p // sw >= base_y]
+        if base_xs:
+            base_x0 = min(base_xs)
+            overhang = base_x0 - mnx
+            if overhang > max(3, int(sub_h * 0.55)) and sy0 >= 2:
+                has_main_descent = any(
+                    raw[(sy0 - 1) * iw + (sx0 + x)] > 30
+                    and raw[(sy0 - 2) * iw + (sx0 + x)] > 30
+                    for x in range(mnx, base_x0)
+                )
+                if has_main_descent:
+                    x_lo = max(mnx + 1, base_x0 - max(2, int(round(sub_h * 0.50))))
+                    x_hi = base_x0
+                    col_sums: dict[int, int] = {}
+                    for p in pixels:
+                        py, px = divmod(p, sw)
+                        if x_lo <= px <= x_hi:
+                            col_sums[px] = col_sums.get(px, 0) + raw[(sy0 + py) * iw + (sx0 + px)]
+                    cut_x = min(
+                        range(x_lo, x_hi + 1),
+                        key=lambda x: (
+                            1
+                            if (
+                                raw[(sy0 - 1) * iw + (sx0 + x)] > 30
+                                and raw[(sy0 - 2) * iw + (sx0 + x)] > 30
+                            )
+                            else 0,
+                            col_sums.get(x, 0),
+                            -x,
+                        ),
+                    )
+                    trimmed = [p for p in pixels if (p % sw) >= cut_x]
+                    if len(trimmed) >= min_letter_area:
+                        txs = [p % sw for p in trimmed]
+                        tys = [p // sw for p in trimmed]
+                        if (max(tys) + 1 - min(tys)) >= min_letter_h:
+                            comp = (
+                                min(txs),
+                                min(tys),
+                                max(txs) + 1,
+                                max(tys) + 1,
+                                len(trimmed),
+                                trimmed,
+                            )
+        letter_cands.append(comp)
 
     kept: list[tuple[int, int, int, int, int, list[int]]] = []
     if letter_cands:

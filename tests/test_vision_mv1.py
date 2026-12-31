@@ -339,6 +339,114 @@ class TestVisionMV1(unittest.TestCase):
                     self.assertEqual(cell.cell_rule, RuleId.W)
                     self.assertEqual(cell.wall_lengths, exp_wt)
 
+    def test_hash_unannotated_four_segment_wall_1111(self) -> None:
+        """Regression for [B][#][@c]7x7-21-11443!: unannotated `1 1 / 1 1` in `[#]` is `1 1 1 1_W`."""
+        from PIL import ImageDraw
+        from mv_solver.models import GridGeometry
+        from mv_solver.vision.cell_classifier import classify_board
+        from mv_solver.vision.glyphs import get_glyph_bank
+
+        bank = get_glyph_bank()
+        sub_map = {t.char: t for t in bank.hash_subscripts}
+        dig_map = {t.char: t for t in bank.board}
+
+        def render_tmpl(tmpl, w: int, h: int, scale: float = 1.0) -> Image.Image:
+            raw = bytes(min(255, max(0, int(round(v * 255 * scale)))) for v in tmpl.norm_vec)
+            return Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+
+        def paste_gray(dst: Image.Image, src: Image.Image, gx: int, gy: int) -> None:
+            for py in range(src.size[1]):
+                for px in range(src.size[0]):
+                    v = src.getpixel((px, py))
+                    if v > 35:
+                        cur = dst.getpixel((gx + px, gy + py))[0]
+                        nv = max(cur, v)
+                        dst.putpixel((gx + px, gy + py), (nv, nv, nv))
+
+        for cell_sz in (100, 50):
+            with self.subTest(cell_sz=cell_sz):
+                rows, cols = 1, 5
+                im = Image.new("RGB", (cols * cell_sz + 40, rows * cell_sz + 40), (0, 0, 0))
+                draw = ImageDraw.Draw(im)
+                ox, oy = 20, 20
+                xs = [ox + c * cell_sz for c in range(cols + 1)]
+                ys = [oy + r * cell_sz for r in range(rows + 1)]
+                for c in range(cols):
+                    if c % 2 == 1:
+                        draw.rectangle([xs[c], ys[0], xs[c + 1], ys[1]], fill=(76, 76, 76))
+                for x in xs:
+                    draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+                for y in ys:
+                    draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+                s = cell_sz / 100.0
+                dw, dh = max(8, int(round(20 * s))), max(14, int(round(36 * s)))
+
+                # Col 0 (black bg, bright): unannotated 2x2 `1 1 / 1 1`
+                # Col 1 (gray bg, bright): unannotated 2x2 `1 1 / 1 1` (matches (5,4) in screenshot)
+                # Col 2 (black bg, dimmed): unannotated 2x2 `1 1 / 1 1`
+                for c, brightness in ((0, 1.0), (1, 1.0), (2, 0.55)):
+                    x0, y0 = xs[c], ys[0]
+                    one = render_tmpl(dig_map["1"], dw, dh, scale=brightness)
+                    paste_gray(im, one, x0 + int(round(22 * s)), y0 + int(round(12 * s)))
+                    paste_gray(im, one, x0 + int(round(56 * s)), y0 + int(round(12 * s)))
+                    paste_gray(im, one, x0 + int(round(22 * s)), y0 + int(round(54 * s)))
+                    paste_gray(im, one, x0 + int(round(56 * s)), y0 + int(round(54 * s)))
+
+                # Col 3 (gray bg, bright): control `11_M` must still parse as 11_M, not Wall
+                x0, y0 = xs[3], ys[0]
+                one_m = render_tmpl(dig_map["1"], dw, max(16, int(round(44 * s))), scale=1.0)
+                paste_gray(im, one_m, x0 + int(round(22 * s)), y0 + int(round(20 * s)))
+                paste_gray(im, one_m, x0 + int(round(52 * s)), y0 + int(round(20 * s)))
+                sub_h = max(10, int(round(20 * s)))
+                sub_w = max(12, int(round(sub_h * sub_map["M"].aspect)))
+                paste_gray(
+                    im,
+                    render_tmpl(sub_map["M"], sub_w, sub_h),
+                    x0 + cell_sz - int(round(5 * s)) - sub_w,
+                    y0 + cell_sz - int(round(4 * s)) - sub_h,
+                )
+
+                # Col 4 (black bg, bright): control `1 1 / 1_W` must still parse as (1, 1, 1) W
+                x0, y0 = xs[4], ys[0]
+                one_w = render_tmpl(
+                    dig_map["1"], dw, max(14, int(round(34 * s))), scale=1.0
+                )
+                paste_gray(im, one_w, x0 + int(round(22 * s)), y0 + int(round(12 * s)))
+                paste_gray(im, one_w, x0 + int(round(56 * s)), y0 + int(round(12 * s)))
+                paste_gray(im, one_w, x0 + int(round(38 * s)), y0 + int(round(54 * s)))
+                sub_w_h = max(10, int(round(21 * s)))
+                sub_w_w = max(14, int(round(sub_w_h * sub_map["W"].aspect)))
+                paste_gray(
+                    im,
+                    render_tmpl(sub_map["W"], sub_w_w, sub_w_h),
+                    x0 + cell_sz - int(round(4 * s)) - sub_w_w,
+                    y0 + cell_sz - int(round(3 * s)) - sub_w_h,
+                )
+
+                grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+                board = classify_board(im, grid, has_coloring=True, rules=[RuleId.HASH])
+                self.assertEqual(board.count_state(CellState.UNKNOWN), 0)
+                for c in (0, 1, 2):
+                    cell = board.cell(0, c)
+                    self.assertEqual(cell.state, CellState.CLUE)
+                    self.assertEqual(cell.cell_rule, RuleId.W)
+                    self.assertEqual(cell.effective_cell_rules, (RuleId.W,))
+                    self.assertEqual(cell.wall_lengths, (1, 1, 1, 1))
+                    self.assertEqual(cell.raw_text, "1 1 1 1_W")
+                ctrl_m = board.cell(0, 3)
+                self.assertEqual(ctrl_m.state, CellState.CLUE)
+                self.assertEqual(ctrl_m.cell_rule, RuleId.M)
+                self.assertEqual(ctrl_m.clue_value, 11)
+                self.assertEqual(ctrl_m.raw_text, "11_M")
+                ctrl_w = board.cell(0, 4)
+                self.assertEqual(ctrl_w.state, CellState.CLUE)
+                self.assertEqual(ctrl_w.cell_rule, RuleId.W)
+                self.assertEqual(ctrl_w.wall_lengths, (1, 1, 1))
+                self.assertEqual(ctrl_w.raw_text, "1 1 1_W")
+
 
 if __name__ == "__main__":
     unittest.main()

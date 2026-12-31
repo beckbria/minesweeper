@@ -316,6 +316,36 @@ def _parse_wall_clue(fg_tight: Image.Image) -> tuple[int, ...] | None:
     return wt
 
 
+def _is_unannotated_hash_wall_1111(fg_tight: Image.Image) -> bool:
+    """Return True if a `[#]` cell foreground is an unannotated 2x2 `1 1 / 1 1` `[W]` clue."""
+    fw, fh = fg_tight.size
+    if fw < 6 or fh < 10:
+        return False
+    min_digit_h = max(4, int(fh * 0.22))
+    row_spans = find_text_lines(fg_tight, thresh=55, min_line_height=min_digit_h)
+    if len(row_spans) != 2:
+        return False
+    for ry0, ry1 in row_spans:
+        row_im = fg_tight.crop((0, ry0, fw, ry1))
+        matched_pair = False
+        for split_th in (65, 90, 115, 140):
+            boxes = segment_text_line(
+                row_im, thresh=50, do_strip=False, split_thresh=split_th
+            )
+            if len(boxes) != 2:
+                continue
+            if any((b[3] - b[1]) < min_digit_h for b in boxes):
+                continue
+            d0, s0 = recognize_board_glyph(row_im.crop(boxes[0]), allow_question=False)
+            d1, s1 = recognize_board_glyph(row_im.crop(boxes[1]), allow_question=False)
+            if d0 == "1" and d1 == "1" and s0 > 0.35 and s1 > 0.35:
+                matched_pair = True
+                break
+        if not matched_pair:
+            return False
+    return True
+
+
 def _parse_eyesight_prime_clue(
     fg_tight: Image.Image, max_diff: int
 ) -> tuple[int, str | None] | None:
@@ -1545,6 +1575,20 @@ def _classify_cell(
 
     # MV1 Rule [#] / [#'] Hashtag: per-cell rule tag(s) in bottom-right corner
     if is_hash:
+        # Special case: a 4-segment [W] Wall clue (`1 1` / `1 1`) fills the cell
+        # in a 2x2 layout and may omit its bottom-right `W` annotation.
+        if _is_unannotated_hash_wall_1111(fg_tight):
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.CLUE,
+                wall_lengths=(1, 1, 1, 1),
+                cell_rule=RuleId.W,
+                cell_rules=(RuleId.W,),
+                raw_text="1 1 1 1_W",
+                colored=colored,
+                dimmed=dimmed,
+            )
         corner_x0, corner_y0 = int(cw * 0.65), int(ch * 0.75)
         corner_px = sum(
             1

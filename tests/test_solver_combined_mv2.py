@@ -456,6 +456,82 @@ class TestCombinedMV2RegressionAndGuards(unittest.TestCase):
             self.assertFalse(to)
             self.assertIsNone(w, f"Move {mv} had counterexample witness!")
 
+    def test_2f_2l_2p_8x8_fast_forced_moves_regression(self) -> None:
+        """Regression for [2F][2L][2P][@c]8x16-26-19: must solve quickly without stalling."""
+        pcells = [
+            [Cell(r, c, CellState.UNREVEALED, colored=((r + c) % 2 == 1)) for c in range(8)]
+            for r in range(8)
+        ]
+        clues: dict[tuple[int, int], tuple[int, str]] = {
+            (0, 3): (4, "2?"),
+            (0, 4): (8, "2√2"),
+            (0, 5): (10, "√10?"),
+            (1, 4): (4, "2?"),
+            (4, 1): (4, "2?"),
+            (5, 1): (1, "1?"),
+            (6, 5): (1, "1?"),
+            (7, 6): (4, "2?"),
+        }
+        for (r, c), (psq, txt) in clues.items():
+            pcells[r][c] = Cell(
+                r, c, CellState.CLUE, product_sq=psq, raw_text=txt, colored=((r + c) % 2 == 1)
+            )
+        for r, c in ((3, 6), (4, 3), (6, 1)):
+            pcells[r][c] = Cell(
+                r, c, CellState.HIDDEN_CLUE, raw_text="?", colored=((r + c) % 2 == 1)
+            )
+        scells = [
+            [Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text=".") for c in range(8)]
+            for r in range(8)
+        ]
+        for r, c in ((0, 4), (3, 6), (4, 3), (5, 0), (5, 2), (6, 1)):
+            scells[r][c] = Cell(r, c, CellState.SECONDARY_REJECTED, raw_text="X")
+
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2F, RuleId.R2P, RuleId.R2L],
+                has_coloring=True,
+                total_mines=26,
+                remaining_mines=26,
+                remaining_cells=53,
+                puzzle_id="[2F][2L][2P][@c]8x16-26-19",
+            ),
+            board=Board(8, 8, pcells, is_checkerboard=True),
+            secondary_board=Board(8, 8, scells),
+        )
+        solver = SolverEngine(default_node_limit=200_000)
+        t0 = time.monotonic()
+        moves = solver.find_forced_moves(gs, find_all=True)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 5.0, f"[2F][2L][2P] regression took too long: {elapsed:.2f}s")
+
+        pri_moves = {(m.row, m.col): m.action for m in moves if m.board_target == "primary"}
+        sec_rejs = {(m.row, m.col) for m in moves if m.action == Action.SECONDARY_REJECT}
+        self.assertEqual(pri_moves[(0, 7)], Action.REVEAL)
+        self.assertEqual(pri_moves[(2, 5)], Action.REVEAL)
+        self.assertEqual(pri_moves[(0, 6)], Action.REVEAL)
+        self.assertEqual(pri_moves[(1, 3)], Action.FLAG)
+        self.assertEqual(pri_moves[(1, 6)], Action.FLAG)
+        self.assertTrue({(0, 5), (0, 1), (1, 3), (1, 6)}.issubset(sec_rejs))
+
+        # Verify every returned move is mathematically proven UNSAT under its opposite
+        sstate, cons = solver._init_state(gs)
+        for mv in moves:
+            if mv.board_target == "primary":
+                alt = SAFE if mv.action == Action.FLAG else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, assumptions=[(mv.row * 8 + mv.col, alt)]
+                )
+            else:
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, sec_assumptions=[(mv.row * 8 + mv.col, alt)]
+                )
+            self.assertFalse(to)
+            self.assertIsNone(w, f"Move {mv} had counterexample witness!")
+
     def test_incompatible_combinations_raise_unsupported(self) -> None:
         bad_combos = [
             [RuleId.R2E, RuleId.R2L],

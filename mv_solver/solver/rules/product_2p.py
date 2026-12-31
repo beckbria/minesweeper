@@ -206,7 +206,8 @@ class Product2PConstraint(RuleConstraint):
                     raise UnsatisfiableBoardError(
                         f"Product [2P] clue {cell.raw_text!r} (sq={cell.product_sq}) at ({r}, {c}) is unachievable"
                     )
-                self.clues.append((r * cols + c, cell.product_sq, rings, valid_pairs))
+                max_k = max(k2 for _k1, k2 in valid_pairs)
+                self.clues.append((r * cols + c, cell.product_sq, rings[: max_k + 1], valid_pairs))
 
     def propagate(self, state: SolverState) -> bool:
         vals = state.vals
@@ -231,8 +232,20 @@ class Product2PConstraint(RuleConstraint):
         best_len = 1000
         best_unks: list[int] = []
         for _idx, _psq, rings, valid_pairs in self.clues:
-            max_k = max(k2 for _k1, k2 in valid_pairs)
+            r_m, r_u, pref_m = _ring_counts(vals, rings)
+            feas = _feasible_ring_pairs(valid_pairs, r_m, r_u, pref_m)
+            if not feas:
+                continue
+            if len(feas) == 1:
+                k1, k2 = feas[0]
+                if all(r_u[j] == 0 for j in range(k2)) and (
+                    r_m[k1] >= 2 if k1 == k2 else (r_m[k1] == 1 and r_m[k2] >= 1)
+                ):
+                    continue
+            max_k = max(k2 for _k1, k2 in feas)
             for j in range(max_k + 1):
+                if r_u[j] == 0:
+                    continue
                 unks = [ci for ci in rings[j] if vals[ci] == UNKNOWN]
                 if unks and len(unks) < best_len:
                     best_len = len(unks)
@@ -334,7 +347,10 @@ class LiarProduct2L2PConstraint(RuleConstraint):
                         f"Liar+Product [2L][2P] clue {cell.raw_text!r} (sq={psq}, off={poff}) "
                         f"at ({r}, {c}) is unachievable as both truth and liar"
                     )
-                self.clues.append((r * self.k + c, rings, truth_pairs, liar_pairs, truth_sqs, liar_sqs))
+                max_k = max(k2 for _k1, k2 in (truth_pairs + liar_pairs))
+                self.clues.append(
+                    (r * self.k + c, rings[: max_k + 1], truth_pairs, liar_pairs, truth_sqs, liar_sqs)
+                )
                 clue_rows.add(r)
                 clue_cols.add(c)
 
@@ -422,6 +438,11 @@ class LiarProduct2L2PConstraint(RuleConstraint):
         return True
 
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
+        # Defer secondary liar-grid branching until primary cells are assigned;
+        # primary clue-ring branching resolves clue liar statuses directly and
+        # avoids multiplying primary search by k! irrelevant liar permutations.
+        if state.unknown_count > 0:
+            return []
         return choose_bijection_branch(
             state,
             self.k,
@@ -436,16 +457,28 @@ class LiarProduct2L2PConstraint(RuleConstraint):
         best_unks: list[int] = []
         for idx, rings, truth_pairs, liar_pairs, _ts, _ls in self.clues:
             sv = sec[idx]
-            pairs = (
-                truth_pairs
-                if sv == SAFE
-                else (liar_pairs if sv == MINE else (truth_pairs + liar_pairs))
-            )
-            if not pairs:
+            r_m, r_u, pref_m = _ring_counts(vals, rings)
+            if sv == SAFE:
+                feas = _feasible_ring_pairs(truth_pairs, r_m, r_u, pref_m)
+            elif sv == MINE:
+                feas = _feasible_ring_pairs(liar_pairs, r_m, r_u, pref_m)
+            else:
+                feas = _feasible_ring_pairs(
+                    truth_pairs, r_m, r_u, pref_m
+                ) + _feasible_ring_pairs(liar_pairs, r_m, r_u, pref_m)
+            if not feas:
                 continue
-            max_k = max(k2 for _k1, k2 in pairs)
+            if sv != UNKNOWN and len(feas) == 1:
+                k1, k2 = feas[0]
+                if all(r_u[j] == 0 for j in range(k2)) and (
+                    r_m[k1] >= 2 if k1 == k2 else (r_m[k1] == 1 and r_m[k2] >= 1)
+                ):
+                    continue
+            max_k = max(k2 for _k1, k2 in feas)
             status_pen = 0 if sv != UNKNOWN else 5
             for j in range(max_k + 1):
+                if r_u[j] == 0:
+                    continue
                 unks = [ci for ci in rings[j] if vals[ci] == UNKNOWN]
                 if unks and status_pen + len(unks) < best_score:
                     best_score = status_pen + len(unks)

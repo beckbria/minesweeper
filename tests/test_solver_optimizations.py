@@ -15,7 +15,7 @@ from mv_solver.models import (
     HudInfo,
     RuleId,
 )
-from mv_solver.solver.base import MINE, SAFE, UNKNOWN, SolverState
+from mv_solver.solver.base import MINE, SAFE, UNKNOWN, SolverState, UnsatisfiableBoardError
 from mv_solver.solver.engine import SolverEngine
 from mv_solver.solver.rules import build_constraints
 from mv_solver.solver.rules.bijection import choose_liar_clue_branch
@@ -437,6 +437,94 @@ class TestFinding3PairwiseLinearDiffs(unittest.TestCase):
         gs_2i.board.cells[0][2] = Cell(0, 2, CellState.HIDDEN_CLUE)
         st_2i, _ = solver._init_state(gs_2i)
         self.assertEqual(st_2i.vals[1 * 4 + 2], MINE)
+
+
+class TestFinding4AreaCrossRuleComponentCaps(unittest.TestCase):
+    def test_2l_2a_2g_instant_liar_and_truth_detection_at_root(self) -> None:
+        """Under [2L][2A][2G], multiples of 4 are instant truth-tellers and ±1 off are instant liars."""
+        solver = SolverEngine()
+        sec = _make_sec_board(6, 6)
+        gs = _make_game_state(
+            6,
+            6,
+            [RuleId.R2G, RuleId.R2L, RuleId.R2A],
+            total_mines=8,
+            clues={(1, 1): 4, (2, 2): 3},
+            secondary_board=sec,
+        )
+        st, _cons = solver._init_state(gs)
+        # (1, 1)=4 cannot be a liar (3 and 5 not multiples of 4) -> SAFE (truth-teller) at root
+        self.assertEqual(st.sec_vals[1 * 6 + 1], SAFE)
+        # (2, 2)=3 cannot be a truth-teller (3 not multiple of 4) -> MINE (liar) at root
+        self.assertEqual(st.sec_vals[2 * 6 + 2], MINE)
+
+    def test_2e_2a_2g_rejects_non_multiples_of_4_on_cipher_at_root(self) -> None:
+        """Under [2E][2A][2G], letter clues reject all cipher digits not divisible by 4 at root."""
+        solver = SolverEngine()
+        sec = _make_sec_board(6, 6)
+        cells = [[Cell(r, c, CellState.UNREVEALED) for c in range(6)] for r in range(6)]
+        cells[2][2] = Cell(2, 2, CellState.CLUE, clue_letter="A")
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2G, RuleId.R2E, RuleId.R2A],
+                total_mines=8,
+                remaining_mines=8,
+                remaining_cells=35,
+            ),
+            board=Board(6, 6, cells),
+            secondary_board=sec,
+        )
+        st, _cons = solver._init_state(gs)
+        # Column 0 ('A') on 6x6 cipher board: only digits 0 and 4 are multiples of 4
+        for d in (1, 2, 3, 5):
+            self.assertEqual(st.sec_vals[d * 6 + 0], SAFE)
+
+    def test_2a_2gprime_and_u_singleton_caps(self) -> None:
+        """[2A][2G'] rejects non-multiples of 3 and caps single-neighbor area at 3; [2A][U] caps at 1."""
+        solver = SolverEngine()
+        # Non-multiple of 3 under [2A][2G'] -> immediately UNSAT at root
+        gs_bad = _make_game_state(5, 5, [RuleId.R2G_PRIME, RuleId.R2A], total_mines=6, clues={(2, 2): 2})
+        with self.assertRaises(UnsatisfiableBoardError):
+            solver._init_state(gs_bad)
+
+        # Clue (0, 0)=6 under [2A][2G'] with (0, 1) SAFE leaves only 1 non-SAFE neighbor (1, 0),
+        # which can contribute at most 3 < 6 -> UNSAT at root!
+        gs_cap = _make_game_state(
+            5, 5, [RuleId.R2G_PRIME, RuleId.R2A], total_mines=6, clues={(0, 0): 6, (0, 1): 0}
+        )
+        with self.assertRaises(UnsatisfiableBoardError):
+            solver._init_state(gs_cap)
+
+        # [2A][U] (exact_component_size = 1): corner clue (0, 0) has only 2 orthogonal neighbors -> max area 2
+        gs_u = _make_game_state(4, 4, [RuleId.U, RuleId.R2A], total_mines=4, clues={(0, 0): 3})
+        with self.assertRaises(UnsatisfiableBoardError):
+            solver._init_state(gs_u)
+
+    def test_2f_2a_per_neighbor_reachability_subset_caps(self) -> None:
+        """Under [2F][2A], per-neighbor Flowers reachability tightens clue upper bounds."""
+        solver = SolverEngine()
+        # 5x5 checkerboard with [2F][2A]. Colored cells have (r+c)%2 == 1.
+        # Put clue (0, 0) = 5 (uncolored); its two neighbors are (0, 1) and (1, 0) — both COLORED!
+        # Wall off (0, 2), (1, 1), (2, 0) as hidden clues (SAFE) except leave (1, 1) uncolored UNREVEALED
+        # and wall off (1, 2) and (2, 1) SAFE so:
+        # - (0, 1) colored can only connect to (1, 1) -> reach <= 2
+        # - (1, 0) colored can only connect to (1, 1) -> reach <= 2
+        # Combined cap <= 4 < 5 -> UNSAT at root!
+        gs = _make_game_state(
+            5,
+            5,
+            [RuleId.R2F, RuleId.R2A],
+            total_mines=6,
+            clues={(0, 0): 5},
+            checkerboard=True,
+        )
+        assert gs.board is not None
+        for r, c in ((0, 2), (2, 0), (1, 2), (2, 1)):
+            gs.board.cells[r][c] = Cell(r, c, CellState.HIDDEN_CLUE, colored=((r + c) % 2 == 1))
+        with self.assertRaises(UnsatisfiableBoardError):
+            solver._init_state(gs)
 
 
 if __name__ == "__main__":

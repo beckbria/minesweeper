@@ -205,6 +205,19 @@ def _colored_bitmask(game_state: GameState) -> int:
     return mask
 
 
+def _area_exact_component_size(active_rules: list[RuleId] | set[RuleId]) -> int | None:
+    """Return exact 4-connected mine component size implied by active global rules, or None."""
+    if RuleId.R2G in active_rules:
+        return GROUP_SIZE
+    if RuleId.R2G_PRIME in active_rules:
+        return GROUP_PRIME_SIZE
+    if RuleId.D in active_rules:
+        return 2
+    if RuleId.U in active_rules:
+        return 1
+    return None
+
+
 def _build_wall_clues(game_state: GameState, filter_rule: RuleId | None = None) -> list[tuple[int, tuple[int, ...]]]:
     board = game_state.board
     if board is None:
@@ -503,7 +516,12 @@ def _build_single_mv2_clue_constraint(
         return VanillaClueConstraint(build_clue_list(game_state))
     if clue_rule == RuleId.R2A:
         fmask = _colored_bitmask(game_state) if RuleId.R2F in active_rules else 0
-        return Area2AConstraint(build_clue_list(game_state), flowers_colored_mask=fmask)
+        ecs = _area_exact_component_size(active_rules)
+        return Area2AConstraint(
+            build_clue_list(game_state),
+            flowers_colored_mask=fmask,
+            exact_component_size=ecs,
+        )
     if clue_rule == RuleId.R2D:
         return Deviation2DConstraint(rows, cols, build_clue_list(game_state))
     if clue_rule == RuleId.R2D_PRIME:
@@ -742,12 +760,14 @@ def _build_mv2_combined_clue_constraint(
 
     if has_2a:
         fmask = _colored_bitmask(game_state) if RuleId.R2F in game_state.hud.rules else 0
+        ecs = _area_exact_component_size(game_state.hud.rules)
         if has_any_2e:
             return EncryptedArea2E2AConstraint(
                 game_state,
                 caret=has_2e_caret,
                 use_modulo=has_2m,
                 flowers_colored_mask=fmask,
+                exact_component_size=ecs,
             )
         if has_any_2l:
             return LiarArea2L2AConstraint(
@@ -755,9 +775,13 @@ def _build_mv2_combined_clue_constraint(
                 liar_prime=has_2l_prime,
                 use_modulo=has_2m,
                 flowers_colored_mask=fmask,
+                exact_component_size=ecs,
             )
         return Area2AConstraint(
-            build_clue_list(game_state), use_modulo=has_2m, flowers_colored_mask=fmask
+            build_clue_list(game_state),
+            use_modulo=has_2m,
+            flowers_colored_mask=fmask,
+            exact_component_size=ecs,
         )
 
     if has_2x_prime:
@@ -940,8 +964,13 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             constraints.append(MiniCrossXPrimeConstraint(rows, cols, build_clue_list(game_state)))
         elif clue_rule == RuleId.R2A:
             fmask = _colored_bitmask(game_state) if RuleId.R2F in active_rules else 0
+            ecs = _area_exact_component_size(active_rules)
             constraints.append(
-                Area2AConstraint(build_clue_list(game_state), flowers_colored_mask=fmask)
+                Area2AConstraint(
+                    build_clue_list(game_state),
+                    flowers_colored_mask=fmask,
+                    exact_component_size=ecs,
+                )
             )
         elif clue_rule == RuleId.R2D:
             constraints.append(

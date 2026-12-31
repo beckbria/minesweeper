@@ -158,9 +158,76 @@ def _reachability_upper_bound(
     return reach, max_possible
 
 
+def _reachability_from_seed(
+    state: SolverState,
+    seed_nb: int,
+    flowers_colored_mask: int,
+) -> int:
+    """Return a sound `[2F]`-bounded upper bound on a single mine component containing `seed_nb`."""
+    vals = state.vals
+    if vals[seed_nb] == SAFE:
+        return 0
+    n = state.n
+    neigh4 = state.neigh4
+    visited = [False] * n
+    stack: list[int] = []
+    reach_cnt = 0
+    mines_in_reach = 0
+
+    def add_cell(c_idx: int) -> None:
+        nonlocal reach_cnt, mines_in_reach
+        visited[c_idx] = True
+        reach_cnt += 1
+        if vals[c_idx] == MINE:
+            mines_in_reach += 1
+        if not ((flowers_colored_mask >> c_idx) & 1):
+            stack.append(c_idx)
+
+    def colored_edge_allowed(src: int, dst: int) -> bool:
+        for nb in neigh4[dst]:
+            if nb != src and vals[nb] == MINE:
+                return False
+        return True
+
+    if (flowers_colored_mask >> seed_nb) & 1:
+        mine_nbs = [x for x in neigh4[seed_nb] if vals[x] == MINE]
+        if len(mine_nbs) > 1:
+            return 0
+        if not mine_nbs and not any(vals[x] != SAFE for x in neigh4[seed_nb]):
+            return 0
+        add_cell(seed_nb)
+        nexts = mine_nbs if mine_nbs else [x for x in neigh4[seed_nb] if vals[x] != SAFE]
+        for x in nexts:
+            if not visited[x]:
+                if (flowers_colored_mask >> x) & 1:
+                    if colored_edge_allowed(seed_nb, x):
+                        add_cell(x)
+                else:
+                    add_cell(x)
+    else:
+        add_cell(seed_nb)
+
+    while stack:
+        cur = stack.pop()
+        for nb in neigh4[cur]:
+            if visited[nb] or vals[nb] == SAFE:
+                continue
+            if (flowers_colored_mask >> nb) & 1:
+                if colored_edge_allowed(cur, nb):
+                    add_cell(nb)
+            else:
+                add_cell(nb)
+
+    if state.total_mines is not None:
+        mines_outside = state.mine_count - mines_in_reach
+        return min(reach_cnt, state.total_mines - mines_outside)
+    return reach_cnt
+
+
 def _build_clue_pockets(
     state: SolverState,
     clue_indices: list[int],
+    exact_component_size: int | None = None,
 ) -> tuple[list[int], list[int], list[int], list[int], list[int]]:
     """Compute 4-connected non-SAFE pockets reachable from `clue_indices` using bitmask flood-fill."""
     n = state.n
@@ -201,6 +268,9 @@ def _build_clue_pockets(
             min(sz, total_mines - (mine_count - m))
             for sz, m in zip(pocket_sizes, pocket_mines)
         ]
+    if exact_component_size is not None:
+        ecs = exact_component_size
+        pocket_caps = [min(cap, ecs * (sz // ecs)) for cap, sz in zip(pocket_caps, pocket_sizes)]
     return pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_masks
 
 
@@ -309,6 +379,7 @@ def _compute_comp_upper_bounds(
     pocket_id: list[int] | None = None,
     pocket_caps: list[int] | None = None,
     comp_masks: list[int] | None = None,
+    exact_component_size: int | None = None,
 ) -> list[int]:
     """Compute sound upper bounds on the final size of each existing MINE component."""
     num_comps = len(comp_sizes)
@@ -317,6 +388,8 @@ def _compute_comp_upper_bounds(
     vals = state.vals
     neigh4 = state.neigh4
     cap_init = state.total_mines if state.total_mines is not None else state.n
+    if exact_component_size is not None and exact_component_size < cap_init:
+        cap_init = exact_component_size
     comp_max = [cap_init] * num_comps
     unk_mask = state.all_mask ^ state.mine_mask ^ state.safe_mask
     expand4 = state.expand4
@@ -364,6 +437,8 @@ def _tighten_clue_upper_bound(
     cell_to_clues: dict[int, list[int]],
     pocket_id: list[int] | None = None,
     pocket_caps: list[int] | None = None,
+    exact_component_size: int | None = None,
+    flowers_colored_mask: int = 0,
 ) -> int:
     """Tighten a clue's upper bound via component caps, neighbor-clue caps, and pocket caps.
 
@@ -381,6 +456,19 @@ def _tighten_clue_upper_bound(
     ub = [max_possible] * (1 << k)
     ub[0] = 0
     has_tighter = False
+
+    # 0. Exact component-size singleton cap (e.g. [2G]=4, [2G']=3, [D]=2, [U]=1)
+    #    and [2F]-bounded per-neighbor reachability cap when pocket_id is unavailable
+    if exact_component_size is not None and exact_component_size < max_possible:
+        for bi in range(k):
+            ub[1 << bi] = exact_component_size
+        has_tighter = True
+    if flowers_colored_mask != 0:
+        for bi, nb in enumerate(nbs):
+            fcap = _reachability_from_seed(state, nb, flowers_colored_mask)
+            if fcap < ub[1 << bi]:
+                ub[1 << bi] = fcap
+                has_tighter = True
 
     # 1. Per-pocket reachability caps (when non-SAFE pockets are available)
     if pocket_id is not None and pocket_caps is not None:
@@ -649,6 +737,7 @@ class Area2AConstraint(RuleConstraint):
         *,
         use_modulo: bool = False,
         flowers_colored_mask: int = 0,
+        exact_component_size: int | None = None,
     ) -> None:
         if use_modulo:
             for idx, k in clues:
@@ -659,6 +748,7 @@ class Area2AConstraint(RuleConstraint):
         self.clues = list(clues)
         self.use_modulo = use_modulo
         self.flowers_colored_mask = flowers_colored_mask
+        self.exact_component_size = exact_component_size
         self._clue_indices = [idx for idx, _ in self.clues]
 
     def propagate(self, state: SolverState) -> bool:
@@ -666,6 +756,7 @@ class Area2AConstraint(RuleConstraint):
         vals = state.vals
         use_modulo = self.use_modulo
         fmask = self.flowers_colored_mask
+        ecs = self.exact_component_size
 
         # Handle exact-0 clues first so newly-assigned SAFE cells are visible to pocket/cap bounds
         if not use_modulo:
@@ -678,9 +769,11 @@ class Area2AConstraint(RuleConstraint):
                             return False
 
         comp_id, comp_sizes, comp_cells, comp_masks = _build_mine_components_masked(state)
+        if ecs is not None and any(sz > ecs for sz in comp_sizes):
+            return False
         if fmask == 0:
             pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_masks = (
-                _build_clue_pockets(state, self._clue_indices)
+                _build_clue_pockets(state, self._clue_indices, exact_component_size=ecs)
             )
         else:
             pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_masks = None
@@ -696,10 +789,14 @@ class Area2AConstraint(RuleConstraint):
                 continue
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
-            if pocket_id is not None and pocket_sizes is not None and pocket_mines is not None:
+            if (
+                pocket_id is not None
+                and pocket_sizes is not None
+                and pocket_mines is not None
+                and pocket_caps is not None
+            ):
                 adj_pids = {pocket_id[nb] for nb in neigh4[idx] if pocket_id[nb] != -1}
-                reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
-                max_possible = reach_len
+                max_possible = sum(pocket_caps[pid] for pid in adj_pids)
                 if total_mines is not None:
                     mines_in_reach = sum(pocket_mines[pid] for pid in adj_pids)
                     max_possible = min(max_possible, total_mines - (mine_count - mines_in_reach))
@@ -707,12 +804,19 @@ class Area2AConstraint(RuleConstraint):
             else:
                 adj_pids = None
                 reach, max_possible = _reachability_upper_bound(state, idx, fmask)
-                reach_len = len(reach)
 
             if use_modulo:
-                valid = [t for t in range(min_sum, max_possible + 1) if t % 3 == target]
+                valid = [
+                    t
+                    for t in range(min_sum, max_possible + 1)
+                    if t % 3 == target and (ecs is None or t % ecs == 0)
+                ]
             else:
-                valid = [target] if min_sum <= target <= max_possible else []
+                valid = (
+                    [target]
+                    if (min_sum <= target <= max_possible and (ecs is None or target % ecs == 0))
+                    else []
+                )
             if not valid:
                 return False
             clue_records.append((idx, adj_cids, min_sum, valid[-1]))
@@ -728,6 +832,7 @@ class Area2AConstraint(RuleConstraint):
             pocket_id,
             pocket_caps,
             comp_masks=comp_masks,
+            exact_component_size=ecs,
         )
         cell_to_clues: dict[int, list[int]] = {}
         for ci, (idx, *_rest) in enumerate(clue_records):
@@ -750,21 +855,33 @@ class Area2AConstraint(RuleConstraint):
                 cell_to_clues,
                 pocket_id,
                 pocket_caps,
+                exact_component_size=ecs,
+                flowers_colored_mask=fmask,
             )
             if new_max < max_possible:
                 max_possible = new_max
                 if use_modulo:
                     valid = [t for t in valid if t <= max_possible]
                 else:
-                    valid = [target] if min_sum <= target <= max_possible else []
+                    valid = (
+                        [target]
+                        if (min_sum <= target <= max_possible and (ecs is None or target % ecs == 0))
+                        else []
+                    )
                 if not valid:
                     return False
 
-            if adj_pids is not None and pocket_sizes is not None and pocket_masks is not None:
-                reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
+            if (
+                adj_pids is not None
+                and pocket_sizes is not None
+                and pocket_caps is not None
+                and pocket_masks is not None
+            ):
+                live_pids = [pid for pid in adj_pids if pocket_caps[pid] > 0]
+                reach_len = sum(pocket_sizes[pid] for pid in live_pids)
                 if reach_len == valid[0] and valid[0] > min_sum:
                     rmask = 0
-                    for pid in adj_pids:
+                    for pid in live_pids:
                         rmask |= pocket_masks[pid]
                     reach = _mask_to_cells(rmask)
 
@@ -830,6 +947,7 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         caret: bool = False,
         use_modulo: bool = False,
         flowers_colored_mask: int = 0,
+        exact_component_size: int | None = None,
     ) -> None:
         self.caret = caret
         self.rule_id = RuleId.R2E_CARET if caret else RuleId.R2E
@@ -838,6 +956,7 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
             raise UnsatisfiableBoardError("No board present for Encrypted+Area [2E][2A] constraint")
         self.use_modulo = use_modulo
         self.flowers_colored_mask = flowers_colored_mask
+        self.exact_component_size = exact_component_size
         sec = game_state.secondary_board
         if sec is not None:
             if sec.rows != sec.cols or (caret and sec.cols < 2):
@@ -904,9 +1023,12 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         comp_id, comp_sizes, comp_cells, comp_masks = _build_mine_components_masked(state)
         use_modulo = self.use_modulo
         fmask = self.flowers_colored_mask
+        ecs = self.exact_component_size
+        if ecs is not None and any(sz > ecs for sz in comp_sizes):
+            return False
         if fmask == 0:
             pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_masks = (
-                _build_clue_pockets(state, self._clue_indices)
+                _build_clue_pockets(state, self._clue_indices, exact_component_size=ecs)
             )
         else:
             pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_masks = None
@@ -931,9 +1053,14 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         ] = []
 
         def _reach_info(idx: int) -> tuple[list[int], int, set[int] | None]:
-            if pocket_id is not None and pocket_sizes is not None and pocket_mines is not None:
+            if (
+                pocket_id is not None
+                and pocket_sizes is not None
+                and pocket_mines is not None
+                and pocket_caps is not None
+            ):
                 adj_pids = {pocket_id[nb] for nb in neigh4[idx] if pocket_id[nb] != -1}
-                mp = sum(pocket_sizes[pid] for pid in adj_pids)
+                mp = sum(pocket_caps[pid] for pid in adj_pids)
                 if total_mines is not None:
                     mir = sum(pocket_mines[pid] for pid in adj_pids)
                     mp = min(mp, total_mines - (mine_count - mir))
@@ -946,9 +1073,17 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
             reach, max_possible, adj_pids = _reach_info(idx)
             if use_modulo:
-                valid = [t for t in range(min_sum, max_possible + 1) if t % 3 == target]
+                valid = [
+                    t
+                    for t in range(min_sum, max_possible + 1)
+                    if t % 3 == target and (ecs is None or t % ecs == 0)
+                ]
             else:
-                valid = [target] if min_sum <= target <= max_possible else []
+                valid = (
+                    [target]
+                    if (min_sum <= target <= max_possible and (ecs is None or target % ecs == 0))
+                    else []
+                )
             if not valid:
                 return False
             clue_records.append((idx, adj_cids, min_sum, valid[-1]))
@@ -966,10 +1101,11 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                 sidx = d * k + l_col
                 if use_modulo:
                     feasible_d = d in (0, 1, 2) and any(
-                        t % 3 == d for t in range(min_sum, max_possible + 1)
+                        t % 3 == d and (ecs is None or t % ecs == 0)
+                        for t in range(min_sum, max_possible + 1)
                     )
                 else:
-                    feasible_d = min_sum <= d <= max_possible
+                    feasible_d = (min_sum <= d <= max_possible) and (ecs is None or d % ecs == 0)
                 if not feasible_d:
                     if not caret:
                         if sec[sidx] == MINE:
@@ -982,9 +1118,17 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
             if not allowed_d:
                 return False
             if use_modulo:
-                valid = [t for t in range(min_sum, max_possible + 1) if (t % 3) in allowed_d]
+                valid = [
+                    t
+                    for t in range(min_sum, max_possible + 1)
+                    if (t % 3) in allowed_d and (ecs is None or t % ecs == 0)
+                ]
             else:
-                valid = sorted(d for d in allowed_d if min_sum <= d <= max_possible)
+                valid = sorted(
+                    d
+                    for d in allowed_d
+                    if min_sum <= d <= max_possible and (ecs is None or d % ecs == 0)
+                )
             if not valid:
                 return False
             clue_records.append((idx, adj_cids, min_sum, valid[-1]))
@@ -1001,6 +1145,7 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
             pocket_id,
             pocket_caps,
             comp_masks=comp_masks,
+            exact_component_size=ecs,
         )
         cell_to_clues: dict[int, list[int]] = {}
         for ci, (idx, *_rest) in enumerate(clue_records):
@@ -1033,6 +1178,8 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                 cell_to_clues,
                 pocket_id,
                 pocket_caps,
+                exact_component_size=ecs,
+                flowers_colored_mask=fmask,
             )
             if new_max < max_possible:
                 max_possible = new_max
@@ -1044,10 +1191,13 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                         sidx = d * k + l_col
                         if use_modulo:
                             feasible_d = any(
-                                t % 3 == d for t in range(min_sum, max_possible + 1)
+                                t % 3 == d and (ecs is None or t % ecs == 0)
+                                for t in range(min_sum, max_possible + 1)
                             )
                         else:
-                            feasible_d = min_sum <= d <= max_possible
+                            feasible_d = (min_sum <= d <= max_possible) and (
+                                ecs is None or d % ecs == 0
+                            )
                         if not feasible_d:
                             if not caret:
                                 if sec[sidx] == MINE:
@@ -1061,26 +1211,42 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                     allowed_d = new_allowed
                     if use_modulo:
                         valid = [
-                            t for t in range(min_sum, max_possible + 1) if (t % 3) in new_allowed
+                            t
+                            for t in range(min_sum, max_possible + 1)
+                            if (t % 3) in new_allowed and (ecs is None or t % ecs == 0)
                         ]
                     else:
-                        valid = sorted(d for d in new_allowed if min_sum <= d <= max_possible)
+                        valid = sorted(
+                            d
+                            for d in new_allowed
+                            if min_sum <= d <= max_possible and (ecs is None or d % ecs == 0)
+                        )
                 else:
                     if use_modulo:
                         valid = [t for t in valid if t <= max_possible]
                     else:
-                        valid = [tag] if min_sum <= tag <= max_possible else []
+                        valid = (
+                            [tag]
+                            if (min_sum <= tag <= max_possible and (ecs is None or tag % ecs == 0))
+                            else []
+                        )
                 if not valid:
                     return False
 
             if caret and is_letter and allowed_d is not None:
                 by_letter_masks.setdefault(tag, []).append(sum(1 << d for d in allowed_d))
 
-            if adj_pids is not None and pocket_sizes is not None and pocket_masks is not None:
-                reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
+            if (
+                adj_pids is not None
+                and pocket_sizes is not None
+                and pocket_caps is not None
+                and pocket_masks is not None
+            ):
+                live_pids = [pid for pid in adj_pids if pocket_caps[pid] > 0]
+                reach_len = sum(pocket_sizes[pid] for pid in live_pids)
                 if reach_len == valid[0] and valid[0] > min_sum:
                     rmask = 0
-                    for pid in adj_pids:
+                    for pid in live_pids:
                         rmask |= pocket_masks[pid]
                     reach = _mask_to_cells(rmask)
 
@@ -1198,6 +1364,7 @@ class LiarArea2L2AConstraint(RuleConstraint):
         liar_prime: bool = False,
         use_modulo: bool = False,
         flowers_colored_mask: int = 0,
+        exact_component_size: int | None = None,
     ) -> None:
         self.liar_prime = liar_prime
         self.rule_id = RuleId.R2L_PRIME if liar_prime else RuleId.R2L
@@ -1211,6 +1378,7 @@ class LiarArea2L2AConstraint(RuleConstraint):
         self.k = board.rows
         self.use_modulo = use_modulo
         self.flowers_colored_mask = flowers_colored_mask
+        self.exact_component_size = exact_component_size
         self.clues: list[tuple[int, int]] = []
         clue_rows: set[int] = set()
         clue_cols: set[int] = set()
@@ -1258,9 +1426,12 @@ class LiarArea2L2AConstraint(RuleConstraint):
         comp_id, comp_sizes, comp_cells, comp_masks = _build_mine_components_masked(state)
         use_modulo = self.use_modulo
         fmask = self.flowers_colored_mask
+        ecs = self.exact_component_size
+        if ecs is not None and any(sz > ecs for sz in comp_sizes):
+            return False
         if fmask == 0:
             pocket_id, pocket_sizes, pocket_mines, pocket_caps, pocket_masks = (
-                _build_clue_pockets(state, self._clue_indices)
+                _build_clue_pockets(state, self._clue_indices, exact_component_size=ecs)
             )
         else:
             pocket_id = pocket_sizes = pocket_mines = pocket_caps = pocket_masks = None
@@ -1287,11 +1458,16 @@ class LiarArea2L2AConstraint(RuleConstraint):
         for idx, target in self.clues:
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
-            if pocket_id is not None and pocket_sizes is not None and pocket_mines is not None:
+            if (
+                pocket_id is not None
+                and pocket_sizes is not None
+                and pocket_mines is not None
+                and pocket_caps is not None
+            ):
                 adj_pids: set[int] | None = {
                     pocket_id[nb] for nb in neigh4[idx] if pocket_id[nb] != -1
                 }
-                max_possible = sum(pocket_sizes[pid] for pid in adj_pids)
+                max_possible = sum(pocket_caps[pid] for pid in adj_pids)
                 if total_mines is not None:
                     mines_in_reach = sum(pocket_mines[pid] for pid in adj_pids)
                     max_possible = min(max_possible, total_mines - (mine_count - mines_in_reach))
@@ -1301,15 +1477,29 @@ class LiarArea2L2AConstraint(RuleConstraint):
                 reach, max_possible = _reachability_upper_bound(state, idx, fmask)
 
             if use_modulo:
-                truth_valid = [t for t in range(min_sum, max_possible + 1) if t % 3 == target]
+                truth_valid = [
+                    t
+                    for t in range(min_sum, max_possible + 1)
+                    if t % 3 == target and (ecs is None or t % ecs == 0)
+                ]
                 liar_res = {tc for tc in (target - 1, target + 1) if 0 <= tc <= 2}
-                liar_valid = [t for t in range(min_sum, max_possible + 1) if (t % 3) in liar_res]
+                liar_valid = [
+                    t
+                    for t in range(min_sum, max_possible + 1)
+                    if (t % 3) in liar_res and (ecs is None or t % ecs == 0)
+                ]
             else:
-                truth_valid = [target] if min_sum <= target <= max_possible else []
+                truth_valid = (
+                    [target]
+                    if (min_sum <= target <= max_possible and (ecs is None or target % ecs == 0))
+                    else []
+                )
                 liar_valid = [
                     tc
                     for tc in (target - 1, target + 1)
-                    if tc >= 0 and min_sum <= tc <= max_possible
+                    if tc >= 0
+                    and min_sum <= tc <= max_possible
+                    and (ecs is None or tc % ecs == 0)
                 ]
 
             sv = sec[idx]
@@ -1346,6 +1536,7 @@ class LiarArea2L2AConstraint(RuleConstraint):
             pocket_id,
             pocket_caps,
             comp_masks=comp_masks,
+            exact_component_size=ecs,
         )
         cell_to_clues: dict[int, list[int]] = {}
         for ci, (idx, *_rest) in enumerate(clue_records):
@@ -1376,6 +1567,8 @@ class LiarArea2L2AConstraint(RuleConstraint):
                 cell_to_clues,
                 pocket_id,
                 pocket_caps,
+                exact_component_size=ecs,
+                flowers_colored_mask=fmask,
             )
             if new_max < max_possible:
                 max_possible = new_max
@@ -1401,11 +1594,17 @@ class LiarArea2L2AConstraint(RuleConstraint):
                 if not valid:
                     return False
 
-            if adj_pids is not None and pocket_sizes is not None and pocket_masks is not None:
-                reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
+            if (
+                adj_pids is not None
+                and pocket_sizes is not None
+                and pocket_caps is not None
+                and pocket_masks is not None
+            ):
+                live_pids = [pid for pid in adj_pids if pocket_caps[pid] > 0]
+                reach_len = sum(pocket_sizes[pid] for pid in live_pids)
                 if reach_len == valid[0] and valid[0] > min_sum:
                     rmask = 0
-                    for pid in adj_pids:
+                    for pid in live_pids:
                         rmask |= pocket_masks[pid]
                     reach = _mask_to_cells(rmask)
 

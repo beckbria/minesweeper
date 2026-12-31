@@ -298,6 +298,10 @@ class RuleConstraint(ABC):
         """Optional heuristic ordering of UNKNOWN primary cell indices to branch on next."""
         return []
 
+    def branch_priority_score(self, state: SolverState, unks: list[int]) -> int:
+        """MRV score used by SolverEngine._choose_branch_var (lower is preferred)."""
+        return len(unks) + self.branch_priority_penalty
+
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
         """Optional heuristic ordering of UNKNOWN secondary cell indices to branch on next."""
         return []

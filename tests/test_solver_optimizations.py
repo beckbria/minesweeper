@@ -19,13 +19,18 @@ from mv_solver.solver.base import MINE, SAFE, UNKNOWN, SolverState, Unsatisfiabl
 from mv_solver.solver.engine import SolverEngine
 from mv_solver.solver.rules import build_constraints
 from mv_solver.solver.rules.bijection import choose_liar_clue_branch
+from mv_solver.solver.rules.cross_2x import CrossPrime2XConstraint
 from mv_solver.solver.rules.group_2g import DualDConstraint, Group2GConstraint, GroupPrime2GConstraint
+from mv_solver.solver.rules.mv1_eyesight import EyesightEConstraint, EyesightPrimeEConstraint
 from mv_solver.solver.rules.mv1_neighborhood_clues import (
     CrossXConstraint,
     KnightKConstraint,
+    LiarLConstraint,
     LinearMaskClueConstraint,
     MiniCrossXPrimeConstraint,
+    NegationNConstraint,
 )
+from mv_solver.solver.rules.mv1_ring_clues import LongestWallWPrimeConstraint, PartitionPConstraint
 from mv_solver.solver.rules.mv1_snake import SnakeSConstraint
 
 
@@ -525,6 +530,39 @@ class TestFinding4AreaCrossRuleComponentCaps(unittest.TestCase):
             gs.board.cells[r][c] = Cell(r, c, CellState.HIDDEN_CLUE, colored=((r + c) % 2 == 1))
         with self.assertRaises(UnsatisfiableBoardError):
             solver._init_state(gs)
+
+
+class TestFinding5BranchPriorityPenalties(unittest.TestCase):
+    def test_loose_rules_carry_calibrated_branch_penalties(self) -> None:
+        self.assertEqual(EyesightEConstraint.branch_priority_penalty, 3)
+        self.assertEqual(EyesightPrimeEConstraint.branch_priority_penalty, 3)
+        self.assertEqual(LiarLConstraint.branch_priority_penalty, 2)
+        self.assertEqual(NegationNConstraint.branch_priority_penalty, 2)
+        self.assertEqual(PartitionPConstraint.branch_priority_penalty, 2)
+        self.assertEqual(LongestWallWPrimeConstraint.branch_priority_penalty, 2)
+        self.assertEqual(CrossPrime2XConstraint.branch_priority_penalty, 2)
+
+    def test_hash_board_prefers_exact_vanilla_clue_over_loose_eyesight_ray(self) -> None:
+        """On MV1 [#], a tight 5-neighbor Vanilla clue must beat a loose open-corridor Eyesight clue."""
+        cells = [[Cell(r, c, CellState.UNREVEALED) for c in range(8)] for r in range(8)]
+        # (0, 2) Vanilla [V] = 2 -> 5 unknown neighbors (score = 5)
+        cells[0][2] = Cell(0, 2, CellState.CLUE, clue_value=2, cell_rule=RuleId.V)
+        # (7, 7) Eyesight [E] = 5 -> 2 rays (up 7, left 7 -> 14 total slack), front len = 2!
+        # Without penalty/ray-slack scoring, Eyesight reported len(front)=2 < 5 and hijacked branching.
+        cells[7][7] = Cell(7, 7, CellState.CLUE, clue_value=5, cell_rule=RuleId.E)
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.HASH], total_mines=16, remaining_mines=16, remaining_cells=62),
+            board=Board(8, 8, cells),
+        )
+        solver = SolverEngine()
+        st, cons = solver._init_state(gs)
+        kind, var = solver._choose_branch_var(st, cons)
+        self.assertEqual(kind, "pri")
+        # Must pick a neighbor of the Vanilla clue (0, 2), NOT the Eyesight ray front at (6, 7)/(7, 6)
+        v_nbs = set(st.neigh8[2])
+        self.assertIn(var, v_nbs)
 
 
 if __name__ == "__main__":

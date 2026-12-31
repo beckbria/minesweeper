@@ -301,7 +301,7 @@ class SolverEngine:
                 unks = [idx for idx in cands if vals[idx] == UNKNOWN]
                 if not unks:
                     continue
-                score = len(unks) + cons.branch_priority_penalty
+                score = cons.branch_priority_score(state, unks)
                 if score < best_score:
                     best_score = score
                     best_unks = unks

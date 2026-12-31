@@ -175,10 +175,13 @@ class PartitionPConstraint(_RingMaskClueConstraint):
     """MV1 `[P]` Partition: count of consecutive mine runs on the cyclic 8-ring."""
 
     rule_id = RuleId.P
+    branch_priority_penalty = 2
 
     def __init__(
         self, rows: int, cols: int, clues: list[tuple[int, int]], *, liar: bool = False
     ) -> None:
+        if liar:
+            self.branch_priority_penalty = 4
         match_fn = (
             (lambda m, t: abs(RING_PARTITION[m] - t) == 1)
             if liar
@@ -209,10 +212,13 @@ class LongestWallWPrimeConstraint(_RingMaskClueConstraint):
     """MV1 `[W']` Longest Wall: max length of consecutive mine run on the cyclic 8-ring."""
 
     rule_id = RuleId.W_PRIME
+    branch_priority_penalty = 2
 
     def __init__(
         self, rows: int, cols: int, clues: list[tuple[int, int]], *, liar: bool = False
     ) -> None:
+        if liar:
+            self.branch_priority_penalty = 4
         match_fn = (
             (lambda m, t: abs(RING_LONGEST[m] - t) == 1)
             if liar

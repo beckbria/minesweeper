@@ -69,11 +69,15 @@ class EyesightEConstraint(RuleConstraint):
 
     rule_id = RuleId.E
     is_clue_rule = True
+    branch_priority_penalty = 3
 
     def __init__(
         self, rows: int, cols: int, clues: list[tuple[int, int]], *, liar: bool = False
     ) -> None:
         self.liar = liar
+        if liar:
+            self.branch_priority_penalty = 5
+        self._last_branch_slack = 0
         self.entries: list[tuple[tuple[list[int], list[int], list[int], list[int]], int]] = [
             (_build_rays(rows, cols, idx), target - 1) for idx, target in clues
         ]
@@ -131,7 +135,11 @@ class EyesightEConstraint(RuleConstraint):
             if slack < best_slack:
                 best_slack = slack
                 best_cands = front
+        self._last_branch_slack = max(0, best_slack) if best_cands else 0
         return best_cands
+
+    def branch_priority_score(self, state: SolverState, unks: list[int]) -> int:
+        return len(unks) + self.branch_priority_penalty + self._last_branch_slack
 
 
 class EyesightPrimeEConstraint(RuleConstraint):
@@ -139,6 +147,7 @@ class EyesightPrimeEConstraint(RuleConstraint):
 
     rule_id = RuleId.E_PRIME
     is_clue_rule = True
+    branch_priority_penalty = 3
 
     def __init__(
         self,
@@ -146,6 +155,7 @@ class EyesightPrimeEConstraint(RuleConstraint):
         cols: int,
         clues: list[tuple[int, int, str | None]],
     ) -> None:
+        self._last_branch_slack = 0
         # Signed target D = (U + D) - (L + R): +val for 'V', -val for 'H', 0 for None.
         self.entries: list[tuple[tuple[list[int], list[int], list[int], list[int]], int]] = []
         for idx, val, cdir in clues:
@@ -214,4 +224,8 @@ class EyesightPrimeEConstraint(RuleConstraint):
             if front and slack < best_slack:
                 best_slack = slack
                 best_cands = front
+        self._last_branch_slack = max(0, best_slack) if best_cands else 0
         return best_cands
+
+    def branch_priority_score(self, state: SolverState, unks: list[int]) -> int:
+        return len(unks) + self.branch_priority_penalty + self._last_branch_slack

@@ -783,6 +783,7 @@ class CrossPrime2XConstraint(RuleConstraint):
 
     rule_id = RuleId.R2X_PRIME
     is_clue_rule = True
+    branch_priority_penalty = 2
 
     def __init__(
         self,
@@ -798,6 +799,8 @@ class CrossPrime2XConstraint(RuleConstraint):
         self.use_deviation = use_deviation
         self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
+        if use_modulo:
+            self.branch_priority_penalty = 5
         rows, cols = board.rows, board.cols
         self.clues: list[tuple[list[int], list[int], int]] = []
         for r in range(rows):

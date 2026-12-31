@@ -261,6 +261,7 @@ class LiarLConstraint(RuleConstraint):
 
     rule_id = RuleId.L
     is_clue_rule = True
+    branch_priority_penalty = 2
 
     def __init__(
         self,
@@ -392,6 +393,8 @@ class MultipleMConstraint(RuleConstraint):
     ) -> None:
         self.shape_rule = shape_rule
         self.liar = liar
+        if liar:
+            self.branch_priority_penalty = 2
         self.entries: list[tuple[list[int], list[int], int]] = []
         for idx, target in clues:
             c_nbs: list[int] = []
@@ -556,6 +559,7 @@ class NegationNConstraint(RuleConstraint):
 
     rule_id = RuleId.N
     is_clue_rule = True
+    branch_priority_penalty = 2
 
     def __init__(
         self,
@@ -571,6 +575,8 @@ class NegationNConstraint(RuleConstraint):
         self.shape_rule = shape_rule
         self.liar = liar
         self.multiple = multiple
+        if liar:
+            self.branch_priority_penalty = 4
         self.entries: list[tuple[list[int], list[int], int]] = []
         for idx, target in clues:
             c_nbs: list[int] = []

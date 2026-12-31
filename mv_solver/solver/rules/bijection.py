@@ -626,3 +626,44 @@ def choose_biregular2_branch(
         priority_rows=priority_rows,
         priority_only=priority_only,
     )
+
+
+def choose_liar_clue_branch(
+    state: SolverState,
+    k: int,
+    clue_indices: list[int],
+    priority_cols: list[int] | None = None,
+    priority_rows: list[int] | None = None,
+    target: str = "sec",
+) -> list[int]:
+    """Return UNKNOWN tracking cells for `[2L]`/`[2L']` branching.
+
+    While primary cells remain unassigned (`state.unknown_count > 0`), restrict
+    branching to undecided revealed clue coordinates (placed first in their
+    tighter row/column domain) so non-clue rows/columns are deferred until all
+    primary cells are resolved.
+    """
+    arr = state.tert_vals if target == "tert" else state.sec_vals
+    if state.unknown_count == 0:
+        return _choose_regular_branch(
+            arr,
+            k,
+            priority_cols=priority_cols,
+            priority_rows=priority_rows,
+            priority_only=False,
+        )
+
+    best_len = 1000
+    best_line: list[int] = []
+    for idx in clue_indices:
+        if arr[idx] != UNKNOWN:
+            continue
+        r, c = divmod(idx, k)
+        base = r * k
+        r_unks = [base + cc for cc in range(k) if arr[base + cc] == UNKNOWN]
+        c_unks = [rr * k + c for rr in range(k) if arr[rr * k + c] == UNKNOWN]
+        line = r_unks if len(r_unks) <= len(c_unks) else c_unks
+        if line and len(line) < best_len:
+            best_len = len(line)
+            best_line = [idx] + [x for x in line if x != idx]
+    return best_line

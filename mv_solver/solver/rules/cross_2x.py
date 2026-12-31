@@ -16,6 +16,7 @@ from mv_solver.solver.rules.bijection import (
     check_biregular2_complete,
     choose_bijection_branch,
     choose_biregular2_branch,
+    choose_liar_clue_branch,
     propagate_2hitting_set_col,
     propagate_bijection,
     propagate_biregular2,
@@ -638,6 +639,7 @@ class LiarCross2L2XConstraint(RuleConstraint):
                 clue_cols.add(c)
         self.clue_rows = sorted(clue_rows)
         self.clue_cols = sorted(clue_cols)
+        self._clue_indices = [idx for idx, _cn, _un, _tp, _lp in self.clues]
 
     def propagate(self, state: SolverState) -> bool:
         k = self.k
@@ -749,9 +751,10 @@ class LiarCross2L2XConstraint(RuleConstraint):
         return True
 
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
-        return choose_bijection_branch(
+        return choose_liar_clue_branch(
             state,
             self.k,
+            self._clue_indices,
             priority_cols=self.clue_cols,
             priority_rows=self.clue_rows,
         )

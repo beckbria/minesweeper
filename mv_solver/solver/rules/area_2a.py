@@ -18,6 +18,7 @@ from mv_solver.solver.rules.bijection import (
     check_biregular2_complete,
     choose_bijection_branch,
     choose_biregular2_branch,
+    choose_liar_clue_branch,
     propagate_2hitting_set_col,
     propagate_bijection,
     propagate_biregular2,
@@ -1381,19 +1382,19 @@ class LiarArea2L2AConstraint(RuleConstraint):
                 truth_valid = [t for t in truth_valid if t <= max_possible]
                 liar_valid = [t for t in liar_valid if t <= max_possible]
                 sv = sec[idx]
-                if sv == SAFE:
+                if sv == truth_val:
                     valid = truth_valid
-                elif sv == MINE:
+                elif sv == liar_val:
                     valid = liar_valid
                 else:
                     if not truth_valid and not liar_valid:
                         return False
                     if not truth_valid:
-                        if not state.assign_sec(idx, MINE):
+                        if not state.assign_sec(idx, liar_val):
                             return False
                         return True
                     if not liar_valid:
-                        if not state.assign_sec(idx, SAFE):
+                        if not state.assign_sec(idx, truth_val):
                             return False
                         return True
                     valid = sorted(set(truth_valid) | set(liar_valid))
@@ -1454,9 +1455,10 @@ class LiarArea2L2AConstraint(RuleConstraint):
         return True
 
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
-        return choose_bijection_branch(
+        return choose_liar_clue_branch(
             state,
             self.k,
+            self._clue_indices,
             priority_cols=self.clue_cols,
             priority_rows=self.clue_rows,
         )

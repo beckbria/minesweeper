@@ -17,7 +17,7 @@ from mv_solver.solver.rules.bijection import (
     check_tert_bijection_complete,
     choose_bijection_branch,
     choose_biregular2_branch,
-    choose_tert_bijection_branch,
+    choose_liar_clue_branch,
     propagate_2hitting_set_col,
     propagate_bijection,
     propagate_biregular2,
@@ -120,6 +120,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
         self.present_letters: list[int] = sorted(present)
         self.clue_rows: list[int] = sorted(clue_rows)
         self.clue_cols: list[int] = sorted(clue_cols)
+        self._clue_indices: list[int] = [idx for idx, *_rest in self.clues]
         self._overlap_pairs: list[tuple[int, int]] = []
         if not use_modulo:
             m_cl = len(self.clues)
@@ -376,12 +377,13 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
         )
 
     def priority_tert_branch_candidates(self, state: SolverState) -> list[int]:
-        return choose_tert_bijection_branch(
+        return choose_liar_clue_branch(
             state,
             self.k_l,
+            self._clue_indices,
             priority_cols=self.clue_cols,
             priority_rows=self.clue_rows,
-            priority_only=state.unknown_count > 0,
+            target="tert",
         )
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:

@@ -283,7 +283,7 @@ class SolverEngine:
                     best_aux_len = u_cnt
                     best_aux_kind = "tert"
                     best_aux_idx = first_u
-        if best_aux_idx >= 0:
+        if best_aux_idx >= 0 and state.unknown_count == 0:
             return (best_aux_kind, best_aux_idx)
 
         # 2. Rule-provided primary variable hints
@@ -305,6 +305,10 @@ class SolverEngine:
                 if score < best_score:
                     best_score = score
                     best_unks = unks
+            # Compare secondary/tertiary domain size against primary clue MRV so a loose
+            # 8-way tracking row does not preempt a tight 2-way primary clue.
+            if best_aux_idx >= 0 and (best_unks is None or best_aux_len <= best_score):
+                return (best_aux_kind, best_aux_idx)
             if best_unks is not None:
                 if cell_rank is None:
                     return ("pri", best_unks[0])
@@ -318,6 +322,8 @@ class SolverEngine:
                 return ("pri", best_c)
 
             # 2b. Non-clue constraints: keep first-match priority order
+            if best_aux_idx >= 0:
+                return (best_aux_kind, best_aux_idx)
             for cons in constraints:
                 if cons.is_clue_rule:
                     continue

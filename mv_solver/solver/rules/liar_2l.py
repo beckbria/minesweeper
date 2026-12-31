@@ -13,7 +13,7 @@ from mv_solver.solver.base import (
 )
 from mv_solver.solver.rules.bijection import (
     check_bijection_complete,
-    choose_bijection_branch,
+    choose_liar_clue_branch,
     propagate_bijection,
 )
 from mv_solver.solver.rules.encrypted_2e import _clue_scope, _matching_counts
@@ -66,6 +66,7 @@ class Liar2LConstraint(RuleConstraint):
                 clue_cols.add(c)
         self.clue_rows = sorted(clue_rows)
         self.clue_cols = sorted(clue_cols)
+        self._clue_indices = [idx for idx, _val, _scope in self.clues]
 
     @staticmethod
     def _prop_bounds(state: SolverState, nbs: list[int], lo: int, hi: int, m: int, u: int) -> bool:
@@ -186,9 +187,10 @@ class Liar2LConstraint(RuleConstraint):
         return True
 
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
-        return choose_bijection_branch(
+        return choose_liar_clue_branch(
             state,
             self.k,
+            self._clue_indices,
             priority_cols=self.clue_cols,
             priority_rows=self.clue_rows,
         )

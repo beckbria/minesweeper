@@ -164,6 +164,7 @@ class Cell:
     clue_pair_tokens: tuple[str, str] | None = None
     product_sq: int | None = None
     product_offset: int = 0
+    product_tokens: tuple[str, str] | None = None
     clue_letter: str | None = None
     liar_marked: bool = False
     wall_lengths: tuple[int, ...] | None = None
@@ -222,6 +223,14 @@ class Board:
                         base = f"↔{cell.clue_value}"
                     elif cell.clue_pair_tokens is not None:
                         base = "".join(cell.clue_pair_tokens)
+                    elif cell.product_tokens is not None:
+                        a_tok, b_tok = cell.product_tokens
+                        if b_tok == "1":
+                            base = a_tok
+                        elif a_tok == "1":
+                            base = f"√{b_tok}"
+                        else:
+                            base = f"{a_tok}√{b_tok}"
                     elif cell.clue_pair is not None:
                         pair_str = f"{cell.clue_pair[0]}{cell.clue_pair[1]}"
                         if cell.liar_marked:
@@ -247,7 +256,10 @@ class Board:
                     eff_rules = cell.effective_cell_rules
                     if eff_rules:
                         suffix = "".join(r.value for r in eff_rules)
-                        sym = f"{base}_{suffix}"
+                        if base.endswith(f"_{suffix}"):
+                            sym = base
+                        else:
+                            sym = f"{base}_{suffix}"
                     else:
                         sym = base
                 else:

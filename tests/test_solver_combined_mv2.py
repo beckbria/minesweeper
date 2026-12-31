@@ -663,11 +663,73 @@ class TestCombinedMV2RegressionAndGuards(unittest.TestCase):
             elif mv.action == Action.REVEAL:
                 self.assertNotIn(pos, mines)
 
+    def test_2e_2hash_with_encrypted_2p_radical_regression(self) -> None:
+        """Regression for [2E][2#][@c]7x14-20-567 with encrypted √G [2P] and unencrypted 1 [2P]."""
+        rows, cols = 7, 7
+        cells = [
+            [Cell(r, c, CellState.UNREVEALED, colored=((r + c) % 2 == 1)) for c in range(cols)]
+            for r in range(rows)
+        ]
+
+        def put(r: int, c: int, **kw) -> None:
+            kw["colored"] = (r + c) % 2 == 1
+            cells[r][c] = Cell(r, c, **kw)
+
+        put(0, 2, state=CellState.CLUE, clue_pair_tokens=("B", "B"), cell_rule=RuleId.R2X, cell_rules=(RuleId.R2X,), raw_text="BB_2X")
+        put(1, 2, state=CellState.CLUE, product_sq=1, product_tokens=("1", "1"), cell_rule=RuleId.R2P, cell_rules=(RuleId.R2P,), raw_text="1_2P")
+        put(2, 3, state=CellState.CLUE, clue_letter="F", cell_rule=RuleId.R2D, cell_rules=(RuleId.R2D,), raw_text="F_2D")
+        put(3, 2, state=CellState.CLUE, clue_pair_tokens=("G", "G"), cell_rule=RuleId.R2X, cell_rules=(RuleId.R2X,), raw_text="GG_2X")
+        put(4, 5, state=CellState.CLUE, clue_letter="D", cell_rule=RuleId.R2A, cell_rules=(RuleId.R2A,), raw_text="D_2A")
+        put(5, 2, state=CellState.HIDDEN_CLUE, raw_text="?")
+        put(5, 6, state=CellState.CLUE, clue_pair_tokens=("B", "F"), cell_rule=RuleId.R2X, cell_rules=(RuleId.R2X,), raw_text="BF_2X")
+        put(6, 0, state=CellState.CLUE, clue_letter="E", cell_rule=RuleId.R2D, cell_rules=(RuleId.R2D,), raw_text="E_2D")
+        put(6, 2, state=CellState.CLUE, clue_letter="E", cell_rule=RuleId.R2D, cell_rules=(RuleId.R2D,), raw_text="E_2D")
+        put(6, 3, state=CellState.CLUE, product_tokens=("1", "G"), cell_rule=RuleId.R2P, cell_rules=(RuleId.R2P,), raw_text="√G_2P")
+
+        scells = [
+            [Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text=".") for c in range(7)]
+            for r in range(7)
+        ]
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2E, RuleId.R2HASH],
+                has_coloring=True,
+                total_mines=20,
+                puzzle_id="[2E][2#][@c]7x14-20-567",
+            ),
+            board=Board(rows, cols, cells, is_checkerboard=True),
+            secondary_board=Board(7, 7, scells),
+        )
+        solver = SolverEngine()
+        moves = solver.find_forced_moves(gs, find_all=True)
+        # √G [2P] restricts G to {2, 5} and GG [2X] restricts G <= 4 => G=2 (sec row=2, col=6)
+        self.assertIn(
+            (2, 6, Action.SECONDARY_LOCK, "secondary"),
+            {(m.row, m.col, m.action, m.board_target) for m in moves},
+        )
+        # With G=2 (√2 at (6,3)) and (5,2)='?' safe, diagonal (5,4) must be a mine
+        self.assertIn(
+            (5, 4, Action.FLAG, "primary"),
+            {(m.row, m.col, m.action, m.board_target) for m in moves},
+        )
+        # Every forced move must have no counterexample witness
+        st, cons = solver._init_state(gs)
+        for mv in moves:
+            if mv.board_target == "primary":
+                alt = SAFE if mv.action == Action.FLAG else MINE
+                w, to = solver.solve_feasibility_full(st, cons, assumptions=[(mv.row * cols + mv.col, alt)])
+            else:
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = solver.solve_feasibility_full(st, cons, sec_assumptions=[(mv.row * 7 + mv.col, alt)])
+            self.assertFalse(to)
+            self.assertIsNone(w, f"Move {mv} had counterexample witness!")
+
     def test_incompatible_combinations_raise_unsupported(self) -> None:
         bad_combos = [
             [RuleId.R2E, RuleId.R2L],
             [RuleId.R2A, RuleId.R2P],
-            [RuleId.R2E, RuleId.R2P],
             [RuleId.R2L, RuleId.R2P, RuleId.R2M],
             [RuleId.R2X, RuleId.R2P],
             [RuleId.R2D, RuleId.R2P],
@@ -847,6 +909,116 @@ class TestCombinedMV2FuzzSoundness(unittest.TestCase):
         for rules, rows, cols in combos:
             with self.subTest(rules=[r.value for r in rules], size=(rows, cols)):
                 self._fuzz_combo(rules, rows, cols, trials=6)
+
+    def test_fuzz_2e_2p_soundness(self) -> None:
+        """Fuzz [2E][2P] covering encrypted integers, √L, L√L, L1√L2, L√b, a√L, and unencrypted clues."""
+        from mv_solver.solver.rules.product_2p import _simplify_product_sq
+
+        for size in (5, 6):
+            for _trial in range(12):
+                mines = {
+                    (r, c)
+                    for r in range(size)
+                    for c in range(size)
+                    if self.rng.random() < 0.30
+                }
+                if len(mines) < 3:
+                    continue
+                k = size
+                cipher = list(range(k))
+                self.rng.shuffle(cipher)
+                digit_to_letter = {d: chr(ord("A") + l) for l, d in enumerate(cipher)}
+
+                pcells: list[list[Cell]] = []
+                rev: set[tuple[int, int]] = set()
+                for r in range(size):
+                    row: list[Cell] = []
+                    for c in range(size):
+                        if (r, c) in mines or self.rng.random() >= 0.50:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                            continue
+                        rev.add((r, c))
+                        ds = sorted((mr - r) ** 2 + (mc - c) ** 2 for mr, mc in mines)
+                        psq = ds[0] * ds[1]
+                        a, b = _simplify_product_sq(psq)
+                        # Mix encrypted letters (when value < k) and unencrypted digits
+                        if b == 1:
+                            if a < k and self.rng.random() < 0.70:
+                                a_tok = digit_to_letter[a]
+                                cell_psq = None
+                            else:
+                                a_tok = str(a)
+                                cell_psq = psq
+                            b_tok = "1"
+                        else:
+                            if a == 1:
+                                a_tok = "1"
+                            elif a < k and self.rng.random() < 0.75:
+                                a_tok = digit_to_letter[a]
+                            else:
+                                a_tok = str(a)
+                            if b < k and self.rng.random() < 0.80:
+                                b_tok = digit_to_letter[b]
+                            else:
+                                b_tok = str(b)
+                            cell_psq = psq if (a_tok.isdigit() and b_tok.isdigit()) else None
+                        row.append(
+                            Cell(
+                                r,
+                                c,
+                                CellState.CLUE,
+                                product_sq=cell_psq,
+                                product_tokens=(a_tok, b_tok),
+                            )
+                        )
+                    pcells.append(row)
+
+                scells = [
+                    [Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text=".") for c in range(k)]
+                    for r in range(k)
+                ]
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(rules=[RuleId.R2E, RuleId.R2P], total_mines=len(mines)),
+                    board=Board(size, size, pcells),
+                    secondary_board=Board(k, k, scells),
+                )
+                cons = build_constraints(gs)
+                t_pri = [MINE if (r, c) in mines else SAFE for r in range(size) for c in range(size)]
+                t_sec = [MINE if cipher[c] == r else SAFE for r in range(k) for c in range(k)]
+
+                full_st = SolverState(size, size, total_mines=len(mines), sec_rows=k, sec_cols=k)
+                for i, v in enumerate(t_pri):
+                    full_st.assign(i, v)
+                for i, v in enumerate(t_sec):
+                    full_st.assign_sec(i, v)
+                for co in cons:
+                    self.assertTrue(co.check_complete(full_st))
+
+                for _t in range(6):
+                    st = SolverState(size, size, total_mines=len(mines), sec_rows=k, sec_cols=k)
+                    frac = self.rng.uniform(0.15, 0.70)
+                    for r, c in rev:
+                        st.assign(r * size + c, SAFE)
+                    for i, v in enumerate(t_pri):
+                        if self.rng.random() < frac:
+                            st.assign(i, v)
+                    for i, v in enumerate(t_sec):
+                        if self.rng.random() < frac:
+                            st.assign_sec(i, v)
+                    while True:
+                        st.changed = False
+                        for co in cons:
+                            self.assertTrue(co.propagate(st))
+                        if not st.changed:
+                            break
+                    for i, v in enumerate(t_pri):
+                        if st.vals[i] != UNKNOWN:
+                            self.assertEqual(st.vals[i], v)
+                    for i, v in enumerate(t_sec):
+                        if st.sec_vals[i] != UNKNOWN:
+                            self.assertEqual(st.sec_vals[i], v)
 
     def test_fuzz_2l_2p_soundness(self) -> None:
         """Fuzz [2L][2P] covering integer, pure-radical, zero-liar, and offset-radical clues."""

@@ -31,6 +31,44 @@ class GlyphBank:
         self.board: list[_Template] = self._build(data["board"])
         self.board_letters: list[_Template] = self._build(data.get("board_letters", {}))
         self.hash_subscripts: list[_Template] = self._build(data.get("hash_subscripts", {}))
+        self.truncated_radicals: list[_Template] = self._build_truncated_radicals(
+            self.board, self.size
+        )
+
+    @staticmethod
+    def _build_truncated_radicals(board_templates: list[_Template], size: int) -> list[_Template]:
+        """Build left/top-truncated '√' variants for large-font cell clipping."""
+        sqrt_t = next((t for t in board_templates if t.char == "√"), None)
+        if sqrt_t is None:
+            return []
+        w_hi, h_hi = 40, 48
+        raw = bytes(min(255, max(0, int(round(v * 255)))) for v in sqrt_t.norm_vec)
+        sqrt_im = Image.frombytes("L", (size, size), raw).resize(
+            (w_hi, h_hi), Image.Resampling.BILINEAR
+        )
+        out: list[_Template] = []
+        for cut_left, cut_top in (
+            (0.15, 0.0),
+            (0.28, 0.0),
+            (0.40, 0.0),
+            (0.48, 0.0),
+            (0.0, 0.15),
+            (0.25, 0.15),
+        ):
+            x0 = int(round(w_hi * cut_left))
+            y0 = int(round(h_hi * cut_top))
+            crop = sqrt_im.crop((x0, y0, w_hi, h_hi))
+            vec = normalize_glyph(crop, size=size)
+            out.append(
+                _Template(
+                    char="√",
+                    vec=_zero_mean_unit(vec),
+                    norm_vec=vec,
+                    aspect=sqrt_t.aspect * (1.0 - cut_left) / max(0.2, 1.0 - cut_top),
+                    holes=0,
+                )
+            )
+        return out
 
     @staticmethod
     def _build(raw_map: dict[str, dict]) -> list[_Template]:
@@ -331,6 +369,8 @@ def recognize_board_glyph(
         for t in bank.board
         if (allow_radical or t.char != "√") and (allow_question or t.char != "?")
     ]
+    if allow_radical:
+        templates.extend(bank.truncated_radicals)
     return _match_templates(
         cell_fg_img,
         templates,
@@ -362,14 +402,20 @@ def recognize_board_letter(
 def recognize_board_encrypted_glyph(
     cell_fg_img: Image.Image,
     max_letters: int = 8,
+    *,
+    allow_radical: bool = False,
+    allow_all_digits: bool = False,
 ) -> tuple[str, float]:
-    """Recognize a single Rule [2E] clue glyph: uppercase letter ('A'..) or decoded digit ('0'..)."""
+    """Recognize a single Rule [2E] clue glyph: uppercase letter ('A'..), digit, or optional '√'."""
     bank = get_glyph_bank()
     limit_char = chr(ord("A") + max(1, min(26, max_letters)) - 1)
-    max_digit = str(min(9, max(0, max_letters - 1)))
+    max_digit = "9" if allow_all_digits else str(min(9, max(0, max_letters - 1)))
     templates = [t for t in bank.board_letters if "A" <= t.char <= limit_char] + [
         t for t in bank.board if t.char.isdigit() and "0" <= t.char <= max_digit
     ]
+    if allow_radical:
+        templates.extend(t for t in bank.board if t.char == "√")
+        templates.extend(bank.truncated_radicals)
     return _match_templates(
         cell_fg_img,
         templates,

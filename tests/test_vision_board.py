@@ -709,6 +709,157 @@ class TestVisionBoard(unittest.TestCase):
             for c in range(cols):
                 self.assertEqual(board.cell(r, c).colored, (r + c) % 2 == 1, f"({r},{c})")
 
+    def test_truncated_sqrt_and_encrypted_2p_vision(self) -> None:
+        """Truncated '√' (left/top clipped at large font sizes) and [2E][2P] / [2E][2#] clues classify cleanly."""
+        from PIL import ImageDraw
+
+        from mv_solver.models import GridGeometry, RuleId
+        from mv_solver.vision.cell_classifier import classify_board
+        from mv_solver.vision.glyphs import (
+            get_glyph_bank,
+            recognize_board_encrypted_glyph,
+            recognize_board_glyph,
+        )
+
+        bank = get_glyph_bank()
+        bsz = bank.size
+        board_map = {t.char: t for t in bank.board}
+        letter_map = {t.char: t for t in bank.board_letters}
+        sub_map = {t.char: t for t in bank.hash_subscripts}
+
+        def _render(t, w: int, h: int) -> Image.Image:
+            raw = bytes(max(0, min(255, int(round(v * 255)))) for v in t.norm_vec)
+            return Image.frombytes("L", (bsz, bsz), raw).resize((w, h), Image.Resampling.BILINEAR)
+
+        # 1. Progressive left/top truncation of '√' still matches '√' with high confidence
+        sqrt_full = _render(board_map["√"], 36, 44)
+        for cut_l, cut_t in [(0.0, 0.0), (0.15, 0.0), (0.28, 0.0), (0.40, 0.0), (0.45, 0.0), (0.0, 0.15)]:
+            crop = sqrt_full.crop((int(36 * cut_l), int(44 * cut_t), 36, 44))
+            ch_b, sc_b = recognize_board_glyph(crop, allow_radical=True, allow_question=False)
+            ch_e, sc_e = recognize_board_encrypted_glyph(
+                crop, max_letters=7, allow_radical=True, allow_all_digits=True
+            )
+            self.assertEqual(ch_b, "√", f"board failed at cut=({cut_l},{cut_t}): {(ch_b, sc_b)}")
+            self.assertGreater(sc_b, 0.75)
+            self.assertEqual(ch_e, "√", f"enc failed at cut=({cut_l},{cut_t}): {(ch_e, sc_e)}")
+            self.assertGreater(sc_e, 0.75)
+
+        # Zero false positives across all digits 0..9 and letters A..H
+        for ch_d in "0123456789":
+            t = board_map[ch_d]
+            im_d = _render(t, max(8, int(round(44 * t.aspect))), 44)
+            pred, sc = recognize_board_encrypted_glyph(
+                im_d, max_letters=8, allow_radical=True, allow_all_digits=True
+            )
+            self.assertEqual(pred, ch_d, f"digit {ch_d} misread as {pred} ({sc:.3f})")
+        for ch_l in "ABCDEFGH":
+            t = letter_map[ch_l]
+            im_l = _render(t, max(8, int(round(44 * t.aspect))), 44)
+            pred, sc = recognize_board_encrypted_glyph(
+                im_l, max_letters=8, allow_radical=True, allow_all_digits=True
+            )
+            self.assertEqual(pred, ch_l, f"letter {ch_l} misread as {pred} ({sc:.3f})")
+
+        # 2. End-to-end [2E][2#] board with truncated √G, √10, G√G, B√10, 2√G, 1_P, G_P
+        rows, cols = 2, 4
+        cell_sz = 100
+        ox, oy = 20, 20
+        im = Image.new("RGB", (cols * cell_sz + 40, rows * cell_sz + 40), (0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        xs = [ox + c * cell_sz for c in range(cols + 1)]
+        ys = [oy + r * cell_sz for r in range(rows + 1)]
+        for r in range(rows):
+            for c in range(cols):
+                if (r + c) % 2 == 1:
+                    draw.rectangle([xs[c], ys[r], xs[c + 1], ys[r + 1]], fill=(76, 76, 76))
+        for x in xs:
+            draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+        for y in ys:
+            draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+        def paste_gray(gx: int, gy: int, g: Image.Image) -> None:
+            for py in range(g.size[1]):
+                for px in range(g.size[0]):
+                    v = g.getpixel((px, py))
+                    if v > 35:
+                        im.putpixel((gx + px, gy + py), (v, v, v))
+
+        def draw_p_sub(r: int, c: int) -> None:
+            t = sub_map["P"]
+            h = 19
+            w = max(12, int(round(h * t.aspect)))
+            sg = _render(t, w, h)
+            paste_gray(xs[c] + cell_sz - 4 - w, ys[r] + cell_sz - 4 - h, sg)
+
+        # (0,0): √G_P with left-truncated '√' (35% clipped on left)
+        sqrt_trunc = _render(board_map["√"], 36, 44).crop((13, 0, 36, 44))
+        paste_gray(xs[0] + 5, ys[0] + 22, sqrt_trunc)
+        paste_gray(xs[0] + 40, ys[0] + 24, _render(letter_map["G"], 42, 42))
+        draw_p_sub(0, 0)
+
+        # (0,1): 1_P (unencrypted integer)
+        paste_gray(xs[1] + 40, ys[0] + 22, _render(board_map["1"], 18, 44))
+        draw_p_sub(0, 1)
+
+        # (0,2): G_P (encrypted single-letter integer)
+        paste_gray(xs[2] + 30, ys[0] + 22, _render(letter_map["G"], 40, 44))
+        draw_p_sub(0, 2)
+
+        # (0,3): √10_P with left-truncated '√' (28% clipped on left)
+        sqrt_t28 = _render(board_map["√"], 34, 40).crop((10, 0, 34, 40))
+        paste_gray(xs[3] + 5, ys[0] + 24, sqrt_t28)
+        paste_gray(xs[3] + 36, ys[0] + 26, _render(board_map["1"], 14, 38))
+        paste_gray(xs[3] + 58, ys[0] + 26, _render(board_map["0"], 32, 38))
+        draw_p_sub(0, 3)
+
+        # (1,0): G√G_P
+        paste_gray(xs[0] + 6, ys[1] + 28, _render(letter_map["G"], 26, 36))
+        paste_gray(xs[0] + 36, ys[1] + 26, _render(board_map["√"], 26, 38))
+        paste_gray(xs[0] + 66, ys[1] + 28, _render(letter_map["G"], 26, 36))
+        draw_p_sub(1, 0)
+
+        # (1,1): 2√G_P
+        paste_gray(xs[1] + 6, ys[1] + 28, _render(board_map["2"], 24, 36))
+        paste_gray(xs[1] + 36, ys[1] + 26, _render(board_map["√"], 26, 38))
+        paste_gray(xs[1] + 66, ys[1] + 28, _render(letter_map["G"], 26, 36))
+        draw_p_sub(1, 1)
+
+        # (1,2): B√2_P
+        paste_gray(xs[2] + 6, ys[1] + 28, _render(letter_map["B"], 24, 36))
+        paste_gray(xs[2] + 36, ys[1] + 26, _render(board_map["√"], 26, 38))
+        paste_gray(xs[2] + 66, ys[1] + 28, _render(board_map["2"], 24, 36))
+        draw_p_sub(1, 2)
+
+        # (1,3): √2_P (decoded radical, truncated left)
+        paste_gray(xs[3] + 5, ys[1] + 22, sqrt_trunc)
+        paste_gray(xs[3] + 42, ys[1] + 24, _render(board_map["2"], 34, 42))
+        draw_p_sub(1, 3)
+
+        # Use a 7x7 achievable set via a 7x7 geometry wrapper? Note 2x4 has achievable={1,2,4,5,8,9,10,16,20,25,...};
+        # all of {1, 2, 4, 8, 9, 10, 20} are achievable on 2x4! Wait: on 2x4, max d^2 = 1^2 + 3^2 = 10,
+        # so d1^2*d2^2 includes 1, 2, 4, 5, 8, 9, 10, 16, 20, 25, 40, ...
+        grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+        board = classify_board(
+            im, grid, has_coloring=True, rules=[RuleId.R2E, RuleId.R2HASH], max_letters=7
+        )
+        self.assertEqual(board.count_state(CellState.UNKNOWN), 0)
+        self.assertEqual(board.cell(0, 0).product_tokens, ("1", "G"))
+        self.assertIsNone(board.cell(0, 0).product_sq)
+        self.assertEqual(board.cell(0, 0).cell_rule, RuleId.R2P)
+        self.assertEqual(board.cell(0, 0).raw_text, "√G_2P")
+
+        self.assertEqual(board.cell(0, 1).product_sq, 1)
+        self.assertEqual(board.cell(0, 1).product_tokens, ("1", "1"))
+        self.assertEqual(board.cell(0, 2).product_tokens, ("G", "1"))
+        self.assertIsNone(board.cell(0, 2).product_sq)
+        self.assertEqual(board.cell(0, 3).product_sq, 10)
+        self.assertEqual(board.cell(0, 3).product_tokens, ("1", "10"))
+        self.assertEqual(board.cell(1, 0).product_tokens, ("G", "G"))
+        self.assertEqual(board.cell(1, 1).product_tokens, ("2", "G"))
+        self.assertEqual(board.cell(1, 2).product_tokens, ("B", "2"))
+        self.assertEqual(board.cell(1, 3).product_sq, 2)
+        self.assertEqual(board.cell(1, 3).product_tokens, ("1", "2"))
+
 
 if __name__ == "__main__":
     unittest.main()

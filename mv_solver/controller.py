@@ -129,6 +129,14 @@ def _cell_symbol(cell: Cell) -> str:
             base = f"↔{cell.clue_value}"
         elif cell.clue_pair_tokens is not None:
             base = "".join(cell.clue_pair_tokens)
+        elif cell.product_tokens is not None:
+            a_tok, b_tok = cell.product_tokens
+            if b_tok == "1":
+                base = a_tok
+            elif a_tok == "1":
+                base = f"√{b_tok}"
+            else:
+                base = f"{a_tok}√{b_tok}"
         elif cell.clue_pair is not None:
             pair_str = f"{cell.clue_pair[0]}{cell.clue_pair[1]}"
             if cell.liar_marked:
@@ -152,6 +160,8 @@ def _cell_symbol(cell: Cell) -> str:
         eff_rules = cell.effective_cell_rules
         if eff_rules:
             suffix = "".join(r.value for r in eff_rules)
+            if base.endswith(f"_{suffix}"):
+                return base
             return f"{base}_{suffix}"
         return base
     return f"UNKNOWN({cell.raw_text!r})"
@@ -171,6 +181,7 @@ def _diff_boards(prev: Board, curr: Board) -> list[str]:
                 or old.clue_pair != new.clue_pair
                 or old.clue_pair_tokens != new.clue_pair_tokens
                 or old.product_sq != new.product_sq
+                or old.product_tokens != new.product_tokens
                 or old.clue_letter != new.clue_letter
                 or old.liar_marked != new.liar_marked
                 or old.wall_lengths != new.wall_lengths

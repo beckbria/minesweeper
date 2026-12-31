@@ -156,12 +156,107 @@ def _parse_2p_string(
     return None
 
 
+def _is_square_free(n: int) -> bool:
+    if n < 1:
+        return False
+    d = 2
+    while d * d <= n:
+        if n % (d * d) == 0:
+            return False
+        d += 1
+    return True
+
+
+def _parse_encrypted_2p_string(
+    s: str,
+    achievable: set[int],
+    max_letters: int,
+) -> tuple[int | None, tuple[str, str]] | None:
+    """Validate and decode a [2E][2P] expression into `(product_sq_or_None, (coeff_tok, radicand_tok))`."""
+    if not s:
+        return None
+    limit_char = chr(ord("A") + max(1, min(26, max_letters)) - 1)
+
+    if s.isdigit():
+        if len(s) > 1 and s[0] == "0":
+            return None
+        a = int(s)
+        if a >= 1 and a * a in achievable:
+            return (a * a, (s, "1"))
+        return None
+
+    if len(s) == 1 and "A" <= s <= limit_char:
+        if any(a * a in achievable for a in range(1, max_letters)):
+            return (None, (s, "1"))
+        return None
+
+    if s.count("√") != 1:
+        return None
+    left, right = s.split("√")
+    if not right:
+        return None
+
+    # Parse coefficient `a` (implicit 1 when omitted)
+    if left == "":
+        coeff_tok = "1"
+        a_cands = [1]
+    elif left.isdigit():
+        if len(left) > 1 and left[0] == "0":
+            return None
+        a = int(left)
+        if a < 2:
+            return None
+        coeff_tok = left
+        a_cands = [a]
+    elif len(left) == 1 and "A" <= left <= limit_char:
+        coeff_tok = left
+        a_cands = list(range(2, max_letters))
+    else:
+        return None
+
+    # Parse square-free radicand `b >= 2`
+    if right.isdigit():
+        if len(right) > 1 and right[0] == "0":
+            return None
+        b = int(right)
+        if b < 2 or not _is_square_free(b):
+            return None
+        rad_tok = right
+        b_cands = [b]
+    elif len(right) == 1 and "A" <= right <= limit_char:
+        rad_tok = right
+        b_cands = [b for b in range(2, max_letters) if _is_square_free(b)]
+    else:
+        return None
+
+    if coeff_tok.isdigit() and rad_tok.isdigit():
+        psq = int(coeff_tok) ** 2 * int(rad_tok)
+        if psq in achievable:
+            return (psq, (coeff_tok, rad_tok))
+        return None
+
+    both_letters = coeff_tok.isalpha() and rad_tok.isalpha()
+    same_letter = both_letters and coeff_tok == rad_tok
+    diff_letters = both_letters and coeff_tok != rad_tok
+    for a in a_cands:
+        for b in b_cands:
+            if same_letter and a != b:
+                continue
+            if diff_letters and a == b:
+                continue
+            if a * a * b in achievable:
+                return (None, (coeff_tok, rad_tok))
+    return None
+
+
 def _tokenize_2p_line(
     line_im: Image.Image,
     split_th: int,
     *,
     allow_liar_offset: bool,
     max_boxes: int,
+    allow_encrypted: bool = False,
+    max_letters: int = 8,
 ) -> str | None:
     boxes = segment_text_line(line_im, thresh=55, do_strip=False, split_thresh=split_th)
     if not (1 <= len(boxes) <= max_boxes):
@@ -175,13 +270,45 @@ def _tokenize_2p_line(
             if op:
                 chars.append(op)
                 continue
-        ch_b, sc_b = recognize_board_glyph(
-            crop, allow_radical=True, allow_question=False
-        )
+        if allow_encrypted:
+            ch_b, sc_b = recognize_board_encrypted_glyph(
+                crop,
+                max_letters=max_letters,
+                allow_radical=True,
+                allow_all_digits=True,
+            )
+        else:
+            ch_b, sc_b = recognize_board_glyph(
+                crop, allow_radical=True, allow_question=False
+            )
         if not ch_b or sc_b <= 0.32:
             return None
         chars.append(ch_b)
     return "".join(chars)
+
+
+def _parse_encrypted_2p_expression(
+    fg_img: Image.Image,
+    achievable: set[int],
+    max_letters: int,
+) -> tuple[int | None, tuple[str, str], str] | None:
+    """Parse a [2E][2P] clue crop into `(product_sq_or_None, product_tokens, text)`."""
+    for split_th in (65, 95, 120, 145, 170):
+        s = _tokenize_2p_line(
+            fg_img,
+            split_th,
+            allow_liar_offset=False,
+            max_boxes=4,
+            allow_encrypted=True,
+            max_letters=max_letters,
+        )
+        if s is None:
+            continue
+        parsed = _parse_encrypted_2p_string(s, achievable, max_letters=max_letters)
+        if parsed is not None:
+            psq, ptoks = parsed
+            return (psq, ptoks, s)
+    return None
 
 
 def _parse_2p_expression(
@@ -192,7 +319,7 @@ def _parse_2p_expression(
 ) -> tuple[int, int, str] | None:
     """Parse a [2P] or [2L][2P] clue crop into `(product_sq, product_offset, text)`."""
     max_boxes = 6 if allow_liar_offset else 4
-    for split_th in (65, 95, 120, 145):
+    for split_th in (65, 95, 120, 145, 170):
         s = _tokenize_2p_line(
             fg_img, split_th, allow_liar_offset=allow_liar_offset, max_boxes=max_boxes
         )
@@ -1121,10 +1248,16 @@ def _classify_cell(
         rid in rules
         for rid in (RuleId.HASH, RuleId.W, RuleId.E_PRIME, RuleId.E, RuleId.M)
     )
-    if is_hash or is_2hash:
+    if is_hash:
         # Preserve right-edge subscript strokes (`W` right arm and prime `'`)
         # while still trimming the 1-2px right cell border.
         pad_left = max(3, int(rect.w * 0.05))
+        pad_right = max(2, int(rect.w * 0.02))
+        pad_y = max(3, int(rect.h * 0.05))
+    elif is_2hash:
+        # Preserve wide left-edge glyphs (e.g. `√G` / `√10` in [2P]) and right-edge
+        # subscripts while trimming the cell border.
+        pad_left = max(3, int(rect.w * 0.04))
         pad_right = max(2, int(rect.w * 0.02))
         pad_y = max(3, int(rect.h * 0.05))
     elif is_tight_mv1:
@@ -1354,24 +1487,44 @@ def _classify_cell(
                 if valid_product_sqs is not None
                 else _achievable_product_squares(grid.rows, grid.cols)
             )
-            parsed = _parse_2p_expression(
-                main_tight, achievable, allow_liar_offset=is_2l
-            )
-            if parsed is not None:
-                psq, poff, expr_text = parsed
-                return Cell(
-                    row=r,
-                    col=c,
-                    state=CellState.CLUE,
-                    product_sq=psq,
-                    product_offset=poff,
-                    cell_rule=single_rule,
-                    cell_rules=cell_rules,
-                    raw_text=f"{expr_text}{sup_detected}_{sub_label}",
-                    colored=colored,
-                    dimmed=dimmed,
-                    liar_marked=liar_marked,
+            if is_2e:
+                parsed_e = _parse_encrypted_2p_expression(
+                    main_tight, achievable, max_letters=max_letters
                 )
+                if parsed_e is not None:
+                    psq_e, ptoks_e, expr_text = parsed_e
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        product_sq=psq_e,
+                        product_tokens=ptoks_e,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{expr_text}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+            else:
+                parsed = _parse_2p_expression(
+                    main_tight, achievable, allow_liar_offset=is_2l
+                )
+                if parsed is not None:
+                    psq, poff, expr_text = parsed
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        product_sq=psq,
+                        product_offset=poff,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{expr_text}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
         elif RuleId.R2A in rule_set:
             if is_2e:
                 val = _parse_multi_digit_clue(main_tight, max_val=64)
@@ -1732,6 +1885,30 @@ def _classify_cell(
                 col=c,
                 state=CellState.HIDDEN_CLUE,
                 raw_text="?",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        if is_2e:
+            parsed_e = _parse_encrypted_2p_expression(
+                fg_tight, achievable, max_letters=max_letters
+            )
+            if parsed_e is not None:
+                psq_e, ptoks_e, expr_text = parsed_e
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    product_sq=psq_e,
+                    product_tokens=ptoks_e,
+                    raw_text=expr_text,
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text=ch_q,
                 colored=colored,
                 dimmed=dimmed,
             )

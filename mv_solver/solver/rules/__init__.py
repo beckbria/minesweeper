@@ -69,6 +69,7 @@ from mv_solver.solver.rules.mv1_ring_clues import (
 )
 from mv_solver.solver.rules.mv1_snake import SnakeSConstraint
 from mv_solver.solver.rules.product_2p import (
+    EncryptedProduct2E2PConstraint,
     LiarProduct2L2PConstraint,
     Product2PConstraint,
 )
@@ -590,10 +591,12 @@ def _build_mv2_combined_clue_constraint(
         raise UnsupportedRuleError(
             f"Combining multiple clue-interpretation rules ({names}) is not supported."
         )
-    # Product [2P] composes only with Liar [2L]
+    # Product [2P] composes with Liar [2L] or Encrypted [2E]
     if has_2p:
         if clue_set == {RuleId.R2P, RuleId.R2L}:
             return LiarProduct2L2PConstraint(game_state)
+        if clue_set == {RuleId.R2P, RuleId.R2E}:
+            return EncryptedProduct2E2PConstraint(game_state)
         raise UnsupportedRuleError(
             f"Combining multiple clue-interpretation rules ({names}) is not supported."
         )

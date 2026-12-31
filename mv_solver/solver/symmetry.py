@@ -131,6 +131,7 @@ def _cells_equivalent(a: Cell, b: Cell) -> bool:
         and a.clue_pair == b.clue_pair
         and a.clue_pair_tokens == b.clue_pair_tokens
         and a.product_sq == b.product_sq
+        and a.product_tokens == b.product_tokens
         and a.clue_letter == b.clue_letter
         and a.liar_marked == b.liar_marked
         and a.wall_lengths == b.wall_lengths

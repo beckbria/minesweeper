@@ -484,3 +484,275 @@ class LiarProduct2L2PConstraint(RuleConstraint):
                     best_score = status_pen + len(unks)
                     best_unks = unks
         return best_unks
+
+
+def _is_square_free(n: int) -> bool:
+    if n < 1:
+        return False
+    d = 2
+    while d * d <= n:
+        if n % (d * d) == 0:
+            return False
+        d += 1
+    return True
+
+
+def _simplify_product_sq(psq: int) -> tuple[int, int]:
+    """Factor `psq = a^2 * b` with `b` square-free."""
+    a = 1
+    b = psq
+    d = 2
+    while d * d <= b:
+        while b % (d * d) == 0:
+            b //= d * d
+            a *= d
+        d += 1
+    return a, b
+
+
+class EncryptedProduct2E2PConstraint(RuleConstraint):
+    """Combined `[2E][2P]` (Encrypted + Product): radical/integer product clues with k x k cipher board.
+
+    Supports both fully/partially encrypted clues (`√G`, `A√B`, `A√10`, `2√G`, `G`) and
+    unencrypted/decoded clues (`1`, `√2`, `√10`, `2√5`).
+    """
+
+    rule_id = RuleId.R2E
+    is_clue_rule = True
+
+    def __init__(self, game_state: GameState) -> None:
+        board = game_state.board
+        if board is None:
+            raise UnsatisfiableBoardError("No board present for Encrypted+Product [2E][2P] constraint")
+        sec = game_state.secondary_board
+        if sec is not None:
+            if sec.rows != sec.cols:
+                raise UnsatisfiableBoardError(
+                    f"Encrypted [2E] secondary board must be square, got {sec.rows}x{sec.cols}"
+                )
+            self.k = sec.cols
+        else:
+            self.k = board.rows
+
+        rows, cols = board.rows, board.cols
+        # Each clue: (idx, la, da_fix, lb, db_fix, rings, options[(da, db, psq, pairs)], valid_ab[(da,db)->psq])
+        self.clues: list[
+            tuple[
+                int,
+                int,
+                int,
+                int,
+                int,
+                list[list[int]],
+                list[tuple[int, int, int, list[tuple[int, int]]]],
+                dict[tuple[int, int], int],
+            ]
+        ] = []
+        present: set[int] = set()
+
+        for r in range(rows):
+            for c in range(cols):
+                cell = board.cell(r, c)
+                if cell.state != CellState.CLUE:
+                    continue
+                if cell.product_tokens is not None:
+                    a_tok, b_tok = cell.product_tokens
+                elif cell.product_sq is not None:
+                    a_val, b_val = _simplify_product_sq(cell.product_sq)
+                    a_tok, b_tok = str(a_val), str(b_val)
+                elif cell.clue_letter:
+                    a_tok, b_tok = cell.clue_letter, "1"
+                else:
+                    raise UnsatisfiableBoardError(
+                        f"Encrypted+Product [2E][2P] clue at ({r}, {c}) missing product tokens "
+                        f"(raw_text={cell.raw_text!r})"
+                    )
+
+                if a_tok.isdigit():
+                    la = -1
+                    da_fix = int(a_tok)
+                    if da_fix < 1:
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted+Product coefficient {a_tok!r} at ({r}, {c}) invalid"
+                        )
+                    a_cands = [da_fix]
+                elif len(a_tok) == 1 and a_tok.isalpha():
+                    la = ord(a_tok.upper()) - ord("A")
+                    da_fix = -1
+                    if not (0 <= la < self.k):
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted+Product letter {a_tok!r} at ({r}, {c}) out of range for k={self.k}"
+                        )
+                    present.add(la)
+                    # An explicit letter before '√' must be >= 2; a standalone letter integer is >= 1.
+                    a_cands = list(range(1 if b_tok == "1" else 2, self.k))
+                else:
+                    raise UnsatisfiableBoardError(
+                        f"Encrypted+Product coefficient {a_tok!r} at ({r}, {c}) invalid"
+                    )
+
+                if b_tok.isdigit():
+                    lb = -1
+                    db_fix = int(b_tok)
+                    if db_fix < 1 or not _is_square_free(db_fix):
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted+Product radicand {b_tok!r} at ({r}, {c}) invalid"
+                        )
+                    b_cands = [db_fix]
+                elif len(b_tok) == 1 and b_tok.isalpha():
+                    lb = ord(b_tok.upper()) - ord("A")
+                    db_fix = -1
+                    if not (0 <= lb < self.k):
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted+Product letter {b_tok!r} at ({r}, {c}) out of range for k={self.k}"
+                        )
+                    present.add(lb)
+                    b_cands = [d for d in range(2, self.k) if _is_square_free(d)]
+                else:
+                    raise UnsatisfiableBoardError(
+                        f"Encrypted+Product radicand {b_tok!r} at ({r}, {c}) invalid"
+                    )
+
+                dists, rings = _build_rings(rows, cols, r, c)
+                options: list[tuple[int, int, int, list[tuple[int, int]]]] = []
+                valid_ab: dict[tuple[int, int], int] = {}
+                same_letter = la >= 0 and la == lb
+                diff_letters = la >= 0 and lb >= 0 and la != lb
+                for da in a_cands:
+                    for db in b_cands:
+                        if same_letter and da != db:
+                            continue
+                        if diff_letters and da == db:
+                            continue
+                        psq = da * da * db
+                        pairs = _pairs_for_product_sq(dists, rings, psq)
+                        if pairs:
+                            options.append((da, db, psq, pairs))
+                            valid_ab[(da, db)] = psq
+                if not options:
+                    raise UnsatisfiableBoardError(
+                        f"Encrypted+Product clue {cell.raw_text!r} at ({r}, {c}) has no achievable values"
+                    )
+                max_k = max(k2 for _da, _db, _psq, pairs in options for _k1, k2 in pairs)
+                self.clues.append(
+                    (r * cols + c, la, da_fix, lb, db_fix, rings[: max_k + 1], options, valid_ab)
+                )
+
+        self.present_letters: list[int] = sorted(present)
+
+    def propagate(self, state: SolverState) -> bool:
+        k = self.k
+        prev_mark = state.mark()
+        if not propagate_bijection(state, k):
+            return False
+        if state.mark() > prev_mark:
+            return True
+
+        vals = state.vals
+        sec = state.sec_vals
+
+        for _idx, la, _da_fix, lb, _db_fix, rings, options, _valid_ab in self.clues:
+            r_m, r_u, pref_m = _ring_counts(vals, rings)
+            sup_a: set[int] = set()
+            sup_b: set[int] = set()
+            all_feasible: set[tuple[int, int]] = set()
+
+            for da, db, _psq, pairs in options:
+                if la >= 0 and sec[da * k + la] == SAFE:
+                    continue
+                if lb >= 0 and sec[db * k + lb] == SAFE:
+                    continue
+                feas = _feasible_ring_pairs(pairs, r_m, r_u, pref_m)
+                if feas:
+                    sup_a.add(da)
+                    sup_b.add(db)
+                    all_feasible.update(feas)
+
+            if not all_feasible:
+                return False
+
+            if la >= 0:
+                for d in range(k):
+                    if d not in sup_a:
+                        sidx = d * k + la
+                        if sec[sidx] == MINE:
+                            return False
+                        if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                            return False
+            if lb >= 0:
+                for d in range(k):
+                    if d not in sup_b:
+                        sidx = d * k + lb
+                        if sec[sidx] == MINE:
+                            return False
+                        if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                            return False
+
+            if not _propagate_ring_bounds(state, rings, r_m, r_u, list(all_feasible)):
+                return False
+
+        return True
+
+    def check_complete(self, state: SolverState) -> bool:
+        k = self.k
+        if not check_bijection_complete(state, k):
+            return False
+        sec = state.sec_vals
+        letter_to_digit = [-1] * k
+        for d in range(k):
+            base = d * k
+            for l_col in range(k):
+                if sec[base + l_col] == MINE:
+                    letter_to_digit[l_col] = d
+
+        for idx, la, da_fix, lb, db_fix, _rings, _options, valid_ab in self.clues:
+            da = letter_to_digit[la] if la >= 0 else da_fix
+            db = letter_to_digit[lb] if lb >= 0 else db_fix
+            expected = valid_ab.get((da, db))
+            if expected is None:
+                return False
+            prod = _nearest_two_product_sq(state, idx)
+            if prod != expected:
+                return False
+        return True
+
+    def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
+        return choose_bijection_branch(state, self.k, priority_cols=self.present_letters)
+
+    def priority_branch_candidates(self, state: SolverState) -> list[int]:
+        vals = state.vals
+        sec = state.sec_vals
+        k = self.k
+        best_score = 1000
+        best_unks: list[int] = []
+        for _idx, la, _da_fix, lb, _db_fix, rings, options, _valid_ab in self.clues:
+            r_m, r_u, pref_m = _ring_counts(vals, rings)
+            feas_set: set[tuple[int, int]] = set()
+            n_opts = 0
+            for da, db, _psq, pairs in options:
+                if la >= 0 and sec[da * k + la] == SAFE:
+                    continue
+                if lb >= 0 and sec[db * k + lb] == SAFE:
+                    continue
+                f = _feasible_ring_pairs(pairs, r_m, r_u, pref_m)
+                if f:
+                    n_opts += 1
+                    feas_set.update(f)
+            if not feas_set:
+                continue
+            if n_opts == 1 and len(feas_set) == 1:
+                k1, k2 = next(iter(feas_set))
+                if all(r_u[j] == 0 for j in range(k2)) and (
+                    r_m[k1] >= 2 if k1 == k2 else (r_m[k1] == 1 and r_m[k2] >= 1)
+                ):
+                    continue
+            max_k = max(k2 for _k1, k2 in feas_set)
+            pen = (n_opts - 1) * 5
+            for j in range(max_k + 1):
+                if r_u[j] == 0:
+                    continue
+                unks = [ci for ci in rings[j] if vals[ci] == UNKNOWN]
+                if unks and pen + len(unks) < best_score:
+                    best_score = pen + len(unks)
+                    best_unks = unks
+        return best_unks

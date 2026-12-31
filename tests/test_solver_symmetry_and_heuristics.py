@@ -64,7 +64,7 @@ def _make_board(
 
 class TestSymmetryComputation(unittest.TestCase):
     def test_empty_board_rule_subgroups(self) -> None:
-        # Full D4 (8) on square empty boards
+        # Full D4 (8) on square empty boards (including [E'] and coupled [2L]/[2L']/[2I])
         for rules in (
             [RuleId.O, RuleId.T],
             [RuleId.O, RuleId.Q],
@@ -73,6 +73,10 @@ class TestSymmetryComputation(unittest.TestCase):
             [RuleId.A, RuleId.B],
             [RuleId.S],
             [RuleId.R2T],
+            [RuleId.E_PRIME],
+            [RuleId.R2L],
+            [RuleId.R2L_PRIME],
+            [RuleId.R2I],
         ):
             gs = _make_board(8, 8, rules, total_mines=24)
             perms = compute_board_symmetries(gs)
@@ -84,7 +88,7 @@ class TestSymmetryComputation(unittest.TestCase):
         self.assertEqual(len(compute_board_symmetries(gs_rect)), 4)
 
         # Horizontal/vertical axis-preserving rules -> D2 (4) even on square board
-        for rules in ([RuleId.R2B], [RuleId.R2B_PRIME], [RuleId.R2S], [RuleId.R2S_PRIME], [RuleId.R2H], [RuleId.H], [RuleId.E_PRIME]):
+        for rules in ([RuleId.R2B], [RuleId.R2B_PRIME], [RuleId.R2S], [RuleId.R2S_PRIME], [RuleId.R2H], [RuleId.H]):
             gs = _make_board(8, 8, rules, total_mines=16)
             self.assertEqual(len(compute_board_symmetries(gs)), 4, f"Expected D2 (4) for {rules}")
 
@@ -93,8 +97,8 @@ class TestSymmetryComputation(unittest.TestCase):
             gs = _make_board(6, 6, rules, total_mines=10)
             self.assertEqual(len(compute_board_symmetries(gs)), 2, f"Expected flip_h (2) for {rules}")
 
-        # Self-referential [2E'] & secondary board rules -> identity only (1)
-        for rules in ([RuleId.R2E_PRIME], [RuleId.R2E], [RuleId.R2L], [RuleId.R2I]):
+        # Fixed-label coordinate/tracking-board rules -> identity only (1)
+        for rules in ([RuleId.R2E_PRIME], [RuleId.R2E], [RuleId.R2E_CARET], [RuleId.R2U]):
             gs = _make_board(6, 6, rules, total_mines=10)
             self.assertEqual(len(compute_board_symmetries(gs)), 1, f"Expected id (1) for {rules}")
 

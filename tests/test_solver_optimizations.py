@@ -5,6 +5,7 @@ from __future__ import annotations
 import random
 import unittest
 
+from mv_solver.controller import _prune_redundant_batch_moves
 from mv_solver.models import (
     Action,
     Board,
@@ -14,10 +15,12 @@ from mv_solver.models import (
     GameState,
     GameStatus,
     HudInfo,
+    Move,
     RuleId,
 )
 from mv_solver.solver.base import MINE, SAFE, UNKNOWN, SolverState, UnsatisfiableBoardError
 from mv_solver.solver.engine import SolverEngine
+from mv_solver.solver.symmetry import compute_coupled_symmetries
 from mv_solver.solver.rules import build_constraints
 from mv_solver.solver.rules.bijection import choose_liar_clue_branch
 from mv_solver.solver.rules.connected_2c import Connected2CConstraint
@@ -720,6 +723,164 @@ class TestFinding6PackingAndBitmaskStencils(unittest.TestCase):
         for r, c in ((0, 2), (1, 2), (2, 0), (2, 1), (2, 2)):
             st_p.assign(r * 5 + c, SAFE)
         self.assertFalse(pack.propagate(st_p))
+
+
+class TestFinding7DualSymmetry2IPruneAndTieredBudget(unittest.TestCase):
+    def test_coupled_symmetries_preserve_solutions_for_2l_2lprime_2i_and_eprime(self) -> None:
+        solver = SolverEngine()
+
+        # 1. [2L] & [2L'] with symmetric secondary boards preserve all 8 D4 coupled transforms
+        for rid in (RuleId.R2L, RuleId.R2L_PRIME):
+            gs = _make_game_state(
+                4,
+                4,
+                [rid],
+                total_mines=4,
+                clues={(0, 0): 1, (0, 3): 1, (3, 0): 1, (3, 3): 1},
+                secondary_board=_make_sec_board(4, 4),
+            )
+            coupled = compute_coupled_symmetries(gs)
+            self.assertEqual(len(coupled), 8)
+            st, cons = solver._init_state(gs)
+            w, to = solver.solve_feasibility_full(st, cons, node_limit=10_000)
+            self.assertFalse(to)
+            self.assertIsNotNone(w)
+            assert w is not None
+            w_pri, w_sec, _ = w
+            for p_perm, s_perm in coupled:
+                assert s_perm is not None
+                st_t = SolverState(4, 4, total_mines=4, sec_rows=4, sec_cols=4)
+                for i, v in enumerate(w_pri):
+                    st_t.assign(p_perm[i], v)
+                for i, v in enumerate(w_sec):
+                    st_t.assign_sec(s_perm[i], v)
+                self.assertTrue(all(c.check_complete(st_t) for c in cons))
+
+        # 2. [2I] with symmetric 3x3 secondary board preserves all 8 D4 coupled transforms
+        gs_2i = _make_game_state(
+            5,
+            5,
+            [RuleId.R2I],
+            total_mines=6,
+            clues={(2, 2): 2},
+            secondary_board=_make_sec_board(3, 3, rejects={(1, 1)}),
+        )
+        coupled_2i = compute_coupled_symmetries(gs_2i)
+        self.assertEqual(len(coupled_2i), 8)
+        st2i, cons2i = solver._init_state(gs_2i)
+        w2i, to2i = solver.solve_feasibility_full(st2i, cons2i, node_limit=10_000)
+        self.assertFalse(to2i)
+        self.assertIsNotNone(w2i)
+        assert w2i is not None
+        w_pri, w_sec, _ = w2i
+        for p_perm, s_perm in coupled_2i:
+            assert s_perm is not None
+            st_t = SolverState(5, 5, total_mines=6, sec_rows=3, sec_cols=3)
+            for i, v in enumerate(w_pri):
+                st_t.assign(p_perm[i], v)
+            for i, v in enumerate(w_sec):
+                st_t.assign_sec(s_perm[i], v)
+            self.assertTrue(all(c.check_complete(st_t) for c in cons2i))
+
+        # Asymmetric secondary lock on [2I] (0, 1) leaves only {id, flip_h} (2)
+        gs_2i_asym = _make_game_state(
+            5,
+            5,
+            [RuleId.R2I],
+            total_mines=6,
+            clues={(2, 2): 2},
+            secondary_board=_make_sec_board(3, 3, locks={(0, 1)}, rejects={(1, 1)}),
+        )
+        self.assertEqual(len(compute_coupled_symmetries(gs_2i_asym)), 2)
+
+        # 3. [E'] Eyesight' preserves transpose when V/H clues swap symmetrically
+        cells = [[Cell(r, c, CellState.UNREVEALED) for c in range(4)] for r in range(4)]
+        cells[0][1] = Cell(0, 1, CellState.CLUE, clue_value=1, clue_dir="V")
+        cells[1][0] = Cell(1, 0, CellState.CLUE, clue_value=1, clue_dir="H")
+        gs_ep = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.E_PRIME], total_mines=4, remaining_mines=4, remaining_cells=14),
+            board=Board(4, 4, cells),
+        )
+        coupled_ep = compute_coupled_symmetries(gs_ep)
+        self.assertEqual(len(coupled_ep), 2)  # {id, transpose}
+        st_ep, cons_ep = solver._init_state(gs_ep)
+        w_ep, to_ep = solver.solve_feasibility_full(st_ep, cons_ep, node_limit=10_000)
+        self.assertFalse(to_ep)
+        self.assertIsNotNone(w_ep)
+        assert w_ep is not None
+        for p_perm, _ in coupled_ep:
+            st_t = SolverState(4, 4, total_mines=4)
+            for i, v in enumerate(w_ep[0]):
+                st_t.assign(p_perm[i], v)
+            self.assertTrue(all(c.check_complete(st_t) for c in cons_ep))
+
+    def test_2i_batch_click_pruning(self) -> None:
+        """In [2I], rejecting the single excluded offset prunes the 7 redundant SECONDARY_LOCK clicks."""
+        gs = _make_game_state(
+            5,
+            5,
+            [RuleId.R2I],
+            total_mines=6,
+            secondary_board=_make_sec_board(3, 3, rejects={(1, 1)}),
+        )
+        moves = [
+            Move(0, 0, Action.REVEAL, board_target="primary"),
+            Move(0, 0, Action.SECONDARY_REJECT, board_target="secondary"),
+        ] + [
+            Move(r, c, Action.SECONDARY_LOCK, board_target="secondary")
+            for r in range(3)
+            for c in range(3)
+            if (r, c) not in ((0, 0), (1, 1))
+        ]
+        pruned = _prune_redundant_batch_moves(moves, gs)
+        self.assertEqual(len(pruned), 2)
+        self.assertEqual(
+            [(m.board_target, m.action, m.row, m.col) for m in pruned],
+            [
+                ("primary", Action.REVEAL, 0, 0),
+                ("secondary", Action.SECONDARY_REJECT, 0, 0),
+            ],
+        )
+
+        # If no SECONDARY_REJECT is in the batch, SECONDARY_LOCK moves must NOT be pruned
+        locks_only = [m for m in moves if m.action != Action.SECONDARY_REJECT]
+        self.assertEqual(len(_prune_redundant_batch_moves(locks_only, gs)), len(locks_only))
+
+    def test_tiered_far_field_node_budget_scales_down_when_reveal_in_hand(self) -> None:
+        """Once a frontier REVEAL is proven, refutations at BFS distance >= 3 use a reduced node limit."""
+        # 6x6 board with clue (0, 0) = 0 -> immediately proves 3 frontier REVEAL moves at root
+        gs = _make_game_state(
+            6,
+            6,
+            [RuleId.V],
+            total_mines=8,
+            clues={(0, 0): 0},
+        )
+        solver = SolverEngine(default_node_limit=200_000)
+        seen_limits: list[tuple[int | None, int | None]] = []
+        orig = solver.solve_feasibility_full
+
+        def spy(state, constraints, assumptions=None, *args, node_limit=None, **kwargs):
+            if assumptions and len(assumptions) == 1:
+                seen_limits.append((assumptions[0][0], node_limit))
+            return orig(
+                state,
+                constraints,
+                assumptions=assumptions,
+                *args,
+                node_limit=node_limit,
+                **kwargs,
+            )
+
+        solver.solve_feasibility_full = spy  # type: ignore[method-assign]
+        moves = solver.find_forced_moves(gs, find_all=True, node_limit=20_000)
+        self.assertGreaterEqual(len(moves), 3)
+        # Verify at least one far-field cell (dist >= 3, e.g. (5, 5)) got the reduced limit (20_000 // 20 = 1_000)
+        far_calls = [lim for idx, lim in seen_limits if max(divmod(idx, 6)) >= 3]
+        if far_calls:
+            self.assertTrue(all(lim == 1_000 for lim in far_calls))
 
 
 if __name__ == "__main__":

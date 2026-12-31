@@ -17,7 +17,7 @@ from mv_solver.solver.base import (
     UnsatisfiableBoardError,
 )
 from mv_solver.solver.rules import build_constraints
-from mv_solver.solver.symmetry import compute_board_symmetries
+from mv_solver.solver.symmetry import compute_coupled_symmetries
 
 
 class SolverEngine:
@@ -691,13 +691,24 @@ class SolverEngine:
         prefer_safe = any(c.prefer_safe_branching for c in constraints)
         init_prefer_val = SAFE if prefer_safe else MINE
 
-        # Compute exact D4 symmetry subgroup preserving active rules and current board state
-        sym_perms = (
-            compute_board_symmetries(game_state)
-            if (state.sec_n == 0 and state.tert_n == 0)
-            else [list(range(state.n))]
+        # Compute exact D4 symmetry subgroup (including coupled spatial secondary boards for [2L]/[2L']/[2I])
+        coupled_syms = (
+            compute_coupled_symmetries(game_state)
+            if state.tert_n == 0
+            else [(list(range(state.n)), None)]
         )
+        sym_perms = [p for p, _s in coupled_syms]
         has_sym = len(sym_perms) > 1
+        sec_sym_perms: list[list[int]] = (
+            [sp for _p, sp in coupled_syms if sp is not None]
+            if (
+                has_sym
+                and state.sec_n > 0
+                and all(sp is not None and len(sp) == state.sec_n for _p, sp in coupled_syms)
+            )
+            else []
+        )
+        has_sec_sym = len(sec_sym_perms) > 1
 
         # Find initial witness solution
         _check_abort()
@@ -733,10 +744,24 @@ class SolverEngine:
             else:
                 cand_pri_mine = {x for x in cand_pri_mine if ap[x] == MINE}
                 cand_pri_safe = {x for x in cand_pri_safe if ap[x] == SAFE}
-            if cand_sec_lock:
-                cand_sec_lock = {x for x in cand_sec_lock if asec[x] == MINE}
-            if cand_sec_rej:
-                cand_sec_rej = {x for x in cand_sec_rej if asec[x] == SAFE}
+            if has_sec_sym:
+                if cand_sec_lock:
+                    cand_sec_lock = {
+                        x
+                        for x in cand_sec_lock
+                        if all(asec[sp[x]] == MINE for sp in sec_sym_perms)
+                    }
+                if cand_sec_rej:
+                    cand_sec_rej = {
+                        x
+                        for x in cand_sec_rej
+                        if all(asec[sp[x]] == SAFE for sp in sec_sym_perms)
+                    }
+            else:
+                if cand_sec_lock:
+                    cand_sec_lock = {x for x in cand_sec_lock if asec[x] == MINE}
+                if cand_sec_rej:
+                    cand_sec_rej = {x for x in cand_sec_rej if asec[x] == SAFE}
             if cand_tert_lock:
                 cand_tert_lock = {x for x in cand_tert_lock if atert[x] == MINE}
             if cand_tert_rej:
@@ -860,6 +885,11 @@ class SolverEngine:
         def frontier_key(idx: int) -> tuple[int, int, int]:
             return (bfs_dist[idx], -adj_known[idx], idx)
 
+        has_primary_reveal = any(
+            m.board_target == "primary" and m.action == Action.REVEAL for m in forced_moves
+        )
+        far_field_limit = min(eff_limit, max(200, eff_limit // 20))
+
         for u in sorted(unknown_pri, key=frontier_key):
             _check_abort()
             if state.vals[u] != UNKNOWN:
@@ -871,11 +901,18 @@ class SolverEngine:
             else:
                 continue
 
+            # Tiered far-field node budget: once at least one frontier REVEAL is in hand,
+            # cap search effort on distant interior unknowns (BFS distance >= 3).
+            u_limit = (
+                far_field_limit
+                if (find_all and initial_assigned and has_primary_reveal and bfs_dist[u] >= 3)
+                else node_limit
+            )
             alt_w, alt_to = self.solve_feasibility_full(
                 state,
                 constraints,
                 assumptions=[(u, alt_val)],
-                node_limit=node_limit,
+                node_limit=u_limit,
                 prefer_val=init_prefer_val,
                 should_abort=should_abort,
             )
@@ -911,6 +948,8 @@ class SolverEngine:
                                 )
                             )
                             forced_pri.add(v)
+                            if action == Action.REVEAL:
+                                has_primary_reveal = True
                     cand_pri_mine.discard(v)
                     cand_pri_safe.discard(v)
                 if not find_all:
@@ -918,6 +957,11 @@ class SolverEngine:
                 for v in orbit:
                     if state.vals[v] == UNKNOWN:
                         assert_proven_and_harvest("pri", v, forced_val)
+                if not has_primary_reveal:
+                    has_primary_reveal = any(
+                        m.board_target == "primary" and m.action == Action.REVEAL
+                        for m in forced_moves
+                    )
 
         for sidx in unknown_sec:
             _check_abort()
@@ -939,29 +983,44 @@ class SolverEngine:
                 should_abort=should_abort,
             )
             if alt_to:
-                cand_sec_lock.discard(sidx)
-                cand_sec_rej.discard(sidx)
+                if has_sec_sym:
+                    for sp in sec_sym_perms:
+                        sv = sp[sidx]
+                        cand_sec_lock.discard(sv)
+                        cand_sec_rej.discard(sv)
+                else:
+                    cand_sec_lock.discard(sidx)
+                    cand_sec_rej.discard(sidx)
                 continue
             if alt_w is not None:
                 intersect_witness(alt_w[0], alt_w[1], alt_w[2])
             else:
-                if sidx not in forced_sec:
-                    r, c = divmod(sidx, sec_cols)
-                    forced_moves.append(
-                        Move(
-                            row=r,
-                            col=c,
-                            action=action,
-                            board_target="secondary",
-                            reason="Proven by refutation",
-                        )
-                    )
-                    forced_sec.add(sidx)
-                cand_sec_lock.discard(sidx)
-                cand_sec_rej.discard(sidx)
+                sec_orbit = (
+                    sorted({sp[sidx] for sp in sec_sym_perms})
+                    if has_sec_sym
+                    else [sidx]
+                )
+                for sv in sec_orbit:
+                    if sv not in forced_sec:
+                        r, c = divmod(sv, sec_cols)
+                        if sec_board is not None and sec_board.cell(r, c).state == CellState.SECONDARY_UNDECIDED:
+                            forced_moves.append(
+                                Move(
+                                    row=r,
+                                    col=c,
+                                    action=action,
+                                    board_target="secondary",
+                                    reason="Proven by refutation",
+                                )
+                            )
+                            forced_sec.add(sv)
+                    cand_sec_lock.discard(sv)
+                    cand_sec_rej.discard(sv)
                 if not find_all:
                     return self._sort_moves(forced_moves)
-                assert_proven_and_harvest("sec", sidx, forced_val)
+                for sv in sec_orbit:
+                    if state.sec_vals[sv] == UNKNOWN:
+                        assert_proven_and_harvest("sec", sv, forced_val)
 
         for tidx in unknown_tert:
             _check_abort()

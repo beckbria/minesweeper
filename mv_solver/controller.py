@@ -306,6 +306,9 @@ def _prune_redundant_batch_moves(moves: list[Move], state: GameState) -> list[Mo
       of that row/column as rejected (`'X'`).
     - In `[2L]` / `[2L']`, flagging a primary mine at `(r, c)` also auto-marks `(r, c)` on
       the liar tracking board (`"tertiary"` on 3-grid `[2EL&]`, else `"secondary"`) as `'X'`.
+    - In `[2I]`, rejecting the single excluded offset (`'X'`) on the 3x3 direction board
+      auto-completes the 7 included `'O'` offsets, so batch `SECONDARY_LOCK` moves are pruned
+      whenever the batch already includes a `SECONDARY_REJECT` on that target.
     """
     rules = state.hud.rules
     has_tert = state.tertiary_board is not None or any(
@@ -320,6 +323,7 @@ def _prune_redundant_batch_moves(moves: list[Move], state: GameState) -> list[Mo
     full_rows_by_target: dict[str, set[int]] = {}
     full_cols_by_target: dict[str, set[int]] = {}
     liar_targets: set[str] = set()
+    prune_2i_locks_targets: set[str] = set()
 
     targets = ("secondary", "tertiary") if has_tert else ("secondary",)
     for target in targets:
@@ -330,7 +334,13 @@ def _prune_redundant_batch_moves(moves: list[Move], state: GameState) -> list[Mo
             liar_targets.add(target)
 
         tboard = state.tertiary_board if target == "tertiary" else state.secondary_board
-        if RuleId.R2E_CARET in trules:
+        if RuleId.R2I in trules:
+            if any(
+                mv.board_target == target and mv.action == Action.SECONDARY_REJECT
+                for mv in moves
+            ):
+                prune_2i_locks_targets.add(target)
+        elif RuleId.R2E_CARET in trules:
             row_locks: dict[int, int] = {}
             col_locks: dict[int, int] = {}
             if tboard is not None:
@@ -363,20 +373,24 @@ def _prune_redundant_batch_moves(moves: list[Move], state: GameState) -> list[Mo
         not any(full_rows_by_target.values())
         and not any(full_cols_by_target.values())
         and not (liar_targets and flagged_pri)
+        and not prune_2i_locks_targets
     ):
         return moves
 
     pruned: list[Move] = []
     for mv in moves:
-        if mv.board_target in ("secondary", "tertiary") and mv.action == Action.SECONDARY_REJECT:
+        if mv.board_target in ("secondary", "tertiary"):
             tgt = mv.board_target
-            if (
-                mv.row in full_rows_by_target.get(tgt, ())
-                or mv.col in full_cols_by_target.get(tgt, ())
-            ):
+            if mv.action == Action.SECONDARY_LOCK and tgt in prune_2i_locks_targets:
                 continue
-            if tgt in liar_targets and (mv.row, mv.col) in flagged_pri:
-                continue
+            if mv.action == Action.SECONDARY_REJECT:
+                if (
+                    mv.row in full_rows_by_target.get(tgt, ())
+                    or mv.col in full_cols_by_target.get(tgt, ())
+                ):
+                    continue
+                if tgt in liar_targets and (mv.row, mv.col) in flagged_pri:
+                    continue
         pruned.append(mv)
     return pruned
 

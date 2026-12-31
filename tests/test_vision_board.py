@@ -874,6 +874,16 @@ class TestVisionBoard(unittest.TestCase):
         self.assertEqual(board.cell(1, 3).product_sq, 2)
         self.assertEqual(board.cell(1, 3).product_tokens, ("1", "2"))
 
+        # Unsimplified radicals in [2E][2P] (e.g. √D with D=4 -> √4=2, √1=1, 2√4=4)
+        from mv_solver.vision.cell_classifier import _achievable_product_squares, _parse_encrypted_2p_string
+
+        ach5 = _achievable_product_squares(5, 5)
+        self.assertEqual(_parse_encrypted_2p_string("√D", ach5, max_letters=5), (None, ("1", "D")))
+        self.assertEqual(_parse_encrypted_2p_string("√4", ach5, max_letters=5), (4, ("1", "4")))
+        self.assertEqual(_parse_encrypted_2p_string("√1", ach5, max_letters=5), (1, ("1", "1")))
+        self.assertEqual(_parse_encrypted_2p_string("2√4", ach5, max_letters=5), (16, ("2", "4")))
+        self.assertIsNone(_parse_encrypted_2p_string("2√1", ach5, max_letters=5))
+
     def test_new_variations_2ecaret_2lprime_2u_2el_multiresolution(self) -> None:
         reader = ScreenReader()
         sizes = [None, (1280, 720), (1920, 1080), (3840, 2160)]

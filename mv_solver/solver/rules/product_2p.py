@@ -497,17 +497,6 @@ class LiarProduct2L2PConstraint(RuleConstraint):
         return best_unks
 
 
-def _is_square_free(n: int) -> bool:
-    if n < 1:
-        return False
-    d = 2
-    while d * d <= n:
-        if n % (d * d) == 0:
-            return False
-        d += 1
-    return True
-
-
 def _simplify_product_sq(psq: int) -> tuple[int, int]:
     """Factor `psq = a^2 * b` with `b` square-free."""
     a = 1
@@ -607,7 +596,7 @@ class EncryptedProduct2E2PConstraint(RuleConstraint):
                 if b_tok.isdigit():
                     lb = -1
                     db_fix = int(b_tok)
-                    if db_fix < 1 or not _is_square_free(db_fix):
+                    if db_fix < 1:
                         raise UnsatisfiableBoardError(
                             f"Encrypted+Product radicand {b_tok!r} at ({r}, {c}) invalid"
                         )
@@ -620,7 +609,9 @@ class EncryptedProduct2E2PConstraint(RuleConstraint):
                             f"Encrypted+Product letter {b_tok!r} at ({r}, {c}) out of range for k={self.k}"
                         )
                     present.add(lb)
-                    b_cands = [d for d in range(2, self.k) if _is_square_free(d)]
+                    # MV2 [2E][2P] allows unsimplified radicals (e.g. √D with D=4 -> √4 = 2, or √1 = 1);
+                    # unachievable radicands (e.g. 3, 6, 7) are filtered out by _pairs_for_product_sq below.
+                    b_cands = list(range(1 if a_tok == "1" else 2, self.k))
                 else:
                     raise UnsatisfiableBoardError(
                         f"Encrypted+Product radicand {b_tok!r} at ({r}, {c}) invalid"

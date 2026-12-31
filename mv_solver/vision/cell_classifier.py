@@ -156,17 +156,6 @@ def _parse_2p_string(
     return None
 
 
-def _is_square_free(n: int) -> bool:
-    if n < 1:
-        return False
-    d = 2
-    while d * d <= n:
-        if n % (d * d) == 0:
-            return False
-        d += 1
-    return True
-
-
 def _parse_encrypted_2p_string(
     s: str,
     achievable: set[int],
@@ -214,18 +203,18 @@ def _parse_encrypted_2p_string(
     else:
         return None
 
-    # Parse square-free radicand `b >= 2`
+    # Parse radicand `b` (MV2 [2E][2P] can display unsimplified radicals such as √D with D=4 -> √4 = 2)
     if right.isdigit():
         if len(right) > 1 and right[0] == "0":
             return None
         b = int(right)
-        if b < 2 or not _is_square_free(b):
+        if b < (1 if left == "" else 2):
             return None
         rad_tok = right
         b_cands = [b]
     elif len(right) == 1 and "A" <= right <= limit_char:
         rad_tok = right
-        b_cands = [b for b in range(2, max_letters) if _is_square_free(b)]
+        b_cands = list(range(1 if left == "" else 2, max_letters))
     else:
         return None
 

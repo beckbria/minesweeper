@@ -726,6 +726,115 @@ class TestCombinedMV2RegressionAndGuards(unittest.TestCase):
             self.assertFalse(to)
             self.assertIsNone(w, f"Move {mv} had counterexample witness!")
 
+    def test_2e_2p_5x10_10_896_unsimplified_radical_regression(self) -> None:
+        """Regression for [2E][2P]5x10-10-896 where √D has unsimplified radicand D=4 (√4 = 2)."""
+        smap = {
+            ".": CellState.SECONDARY_UNDECIDED,
+            "X": CellState.SECONDARY_REJECTED,
+            "O": CellState.SECONDARY_LOCKED,
+        }
+
+        def make_sec(rows_s: list[str]) -> Board:
+            return Board(5, 5, [[Cell(r, c, smap[rows_s[r][c]]) for c in range(5)] for r in range(5)])
+
+        # Step 1 (initial board): C is forced to 2, (1,4) safe, (3,1) mine
+        c1 = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]
+        c1[0][3] = Cell(0, 3, CellState.CLUE, product_tokens=("C", "1"), raw_text="C")
+        c1[1][2] = Cell(1, 2, CellState.CLUE, product_tokens=("1", "C"), raw_text="√C")
+        c1[2][0] = Cell(2, 0, CellState.CLUE, product_tokens=("1", "C"), raw_text="√C")
+        c1[2][4] = Cell(2, 4, CellState.HIDDEN_CLUE)
+        c1[4][0] = Cell(4, 0, CellState.HIDDEN_CLUE)
+        c1[4][1] = Cell(4, 1, CellState.CLUE, product_tokens=("1", "C"), raw_text="√C")
+        c1[4][2] = Cell(4, 2, CellState.HIDDEN_CLUE)
+        c1[4][4] = Cell(4, 4, CellState.HIDDEN_CLUE)
+        gs1 = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2P, RuleId.R2E],
+                total_mines=10,
+                remaining_mines=10,
+                remaining_cells=17,
+                puzzle_id="[2E][2P]5x10-10-896",
+            ),
+            board=Board(5, 5, c1),
+            secondary_board=make_sec(["OXXXX", "X....", "X....", "X....", "X...."]),
+        )
+        solver = SolverEngine()
+        m1 = {(m.row, m.col, m.action, m.board_target) for m in solver.find_forced_moves(gs1, find_all=True)}
+        self.assertIn((2, 2, Action.SECONDARY_LOCK, "secondary"), m1)
+        self.assertIn((1, 4, Action.REVEAL, "primary"), m1)
+        self.assertIn((3, 1, Action.FLAG, "primary"), m1)
+
+        # Step 2 (after revealing (0,2)=√D with A=0 and C=2 locked): D must be 4 (√4 = 2)
+        c2 = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]
+        c2[0][2] = Cell(0, 2, CellState.CLUE, product_tokens=("1", "D"), raw_text="√D")
+        c2[0][3] = Cell(0, 3, CellState.CLUE, product_sq=4, product_tokens=("2", "1"), raw_text="2")
+        c2[1][2] = Cell(1, 2, CellState.CLUE, product_sq=2, product_tokens=("1", "2"), raw_text="√2")
+        c2[1][4] = Cell(1, 4, CellState.CLUE, product_sq=2, product_tokens=("1", "2"), raw_text="√2")
+        c2[2][0] = Cell(2, 0, CellState.CLUE, product_sq=2, product_tokens=("1", "2"), raw_text="√2")
+        c2[2][3] = Cell(2, 3, CellState.FLAG)
+        c2[2][4] = Cell(2, 4, CellState.HIDDEN_CLUE)
+        c2[3][1] = Cell(3, 1, CellState.FLAG)
+        c2[4][0] = Cell(4, 0, CellState.HIDDEN_CLUE)
+        c2[4][1] = Cell(4, 1, CellState.CLUE, product_sq=2, product_tokens=("1", "2"), raw_text="√2")
+        c2[4][2] = Cell(4, 2, CellState.HIDDEN_CLUE)
+        c2[4][4] = Cell(4, 4, CellState.HIDDEN_CLUE)
+        gs2 = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2P, RuleId.R2E],
+                total_mines=10,
+                remaining_mines=8,
+                remaining_cells=13,
+                puzzle_id="[2E][2P]5x10-10-896",
+            ),
+            board=Board(5, 5, c2),
+            secondary_board=make_sec(["OXXXX", "X.X..", "XXOXX", "X.X..", "X.X.."]),
+        )
+        moves2 = solver.find_forced_moves(gs2, find_all=True)
+        m2 = {(m.row, m.col, m.action, m.board_target) for m in moves2}
+        self.assertIn((4, 3, Action.SECONDARY_LOCK, "secondary"), m2)  # D = 4
+        self.assertIn((0, 1, Action.FLAG, "primary"), m2)
+        self.assertIn((0, 4, Action.FLAG, "primary"), m2)
+        self.assertIn((2, 2, Action.FLAG, "primary"), m2)
+        self.assertIn((1, 1, Action.REVEAL, "primary"), m2)
+        self.assertIn((1, 3, Action.REVEAL, "primary"), m2)
+
+        st2, cons2 = solver._init_state(gs2)
+        for mv in moves2:
+            if mv.board_target == "primary":
+                alt = SAFE if mv.action == Action.FLAG else MINE
+                w, to = solver.solve_feasibility_full(st2, cons2, assumptions=[(mv.row * 5 + mv.col, alt)])
+            else:
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = solver.solve_feasibility_full(st2, cons2, sec_assumptions=[(mv.row * 5 + mv.col, alt)])
+            self.assertFalse(to)
+            self.assertIsNone(w, f"Move {mv} had counterexample witness!")
+
+        # Decoded unsimplified √4 (after locking D=4) must also solve identically
+        c2_dec = [row[:] for row in c2]
+        c2_dec[0][2] = Cell(0, 2, CellState.CLUE, product_sq=4, product_tokens=("1", "4"), raw_text="√4")
+        gs2_dec = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=gs2.hud,
+            board=Board(5, 5, c2_dec),
+            secondary_board=make_sec(["OXXXX", "X.XX.", "XXOXX", "X.XX.", "XXXOX"]),
+        )
+        m2_dec = {(m.row, m.col, m.action, m.board_target) for m in solver.find_forced_moves(gs2_dec, find_all=True)}
+        self.assertEqual(
+            m2_dec,
+            {
+                (0, 1, Action.FLAG, "primary"),
+                (0, 4, Action.FLAG, "primary"),
+                (2, 2, Action.FLAG, "primary"),
+                (1, 1, Action.REVEAL, "primary"),
+                (1, 3, Action.REVEAL, "primary"),
+            },
+        )
+
     def test_2e_2hash_8x16_26_436_perf_regression(self) -> None:
         """Performance & soundness regression for [2E][2#][@c]8x16-26-436 (initial & step 23)."""
         def make_board(specs: dict[tuple[int, int], object]) -> Board:
@@ -1142,8 +1251,16 @@ class TestCombinedMV2FuzzSoundness(unittest.TestCase):
                         ds = sorted((mr - r) ** 2 + (mc - c) ** 2 for mr, mc in mines)
                         psq = ds[0] * ds[1]
                         a, b = _simplify_product_sq(psq)
-                        # Mix encrypted letters (when value < k) and unencrypted digits
-                        if b == 1:
+                        # Mix encrypted letters (when value < k), unsimplified radicals (e.g. √4=2), and digits
+                        if b == 1 and psq < k and self.rng.random() < 0.35:
+                            a_tok = "1"
+                            if self.rng.random() < 0.75:
+                                b_tok = digit_to_letter[psq]
+                                cell_psq = None
+                            else:
+                                b_tok = str(psq)
+                                cell_psq = psq
+                        elif b == 1:
                             if a < k and self.rng.random() < 0.70:
                                 a_tok = digit_to_letter[a]
                                 cell_psq = None

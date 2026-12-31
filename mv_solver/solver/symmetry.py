@@ -87,6 +87,7 @@ _RULE_SYMMETRIES: dict[RuleId, frozenset[str]] = {
     RuleId.R2X: _D4_ALL,
     RuleId.R2X_PRIME: _D4_ALL,
     RuleId.R2Z: _D2_HV,
+    RuleId.R2HASH: _D4_ALL,  # Refined below from per-cell rules
 }
 
 
@@ -175,7 +176,7 @@ def compute_board_symmetries(game_state: GameState) -> list[list[int]]:
         if allowed == _ID_ONLY:
             return [identity]
 
-    if RuleId.HASH in game_state.hud.rules:
+    if RuleId.HASH in game_state.hud.rules or RuleId.R2HASH in game_state.hud.rules:
         for row in board.cells:
             for cell in row:
                 if cell.state == CellState.CLUE:

@@ -59,6 +59,13 @@ def _normalize_rule_token(tok: str) -> str:
         return "@c"
     if t in ("#",) or (len(t) == 2 and t[0] == "#" and t[1] in ("'", "`", "’", ".", ",", "l", "1", "I", "f", "!")):
         return "#"
+    if (
+        len(t) in (2, 3)
+        and t[0] in ("2", "Z", "z")
+        and t[1] == "#"
+        and (len(t) == 2 or t[2] in ("'", "`", "’", ".", ",", "l", "1", "I", "f", "!"))
+    ):
+        return "2#"
     t_up = t.upper()
     if t_up in VALID_RULE_CODES:
         return t_up
@@ -145,6 +152,8 @@ def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
                 mv2_override = RuleId.R2S_PRIME
             elif "cross" in name_part and ("or non" in after or "cross'" in name_part or "cross-" in name_part):
                 mv2_override = RuleId.R2X_PRIME
+            elif "hash" in name_part or "different rules" in after or "annotated" in after:
+                mv2_override = RuleId.R2HASH
             if mv2_override is not None:
                 if mv2_override not in out_rules:
                     out_rules.append(mv2_override)
@@ -197,8 +206,14 @@ def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
                 out_rules.append(rid)
             return False
         if "hashtag" in name_part:
-            if RuleId.HASH not in out_rules:
-                out_rules.append(RuleId.HASH)
+            prefix = line[: m.end()] if m is not None else line.split(" ", 1)[0]
+            rid = (
+                RuleId.R2HASH
+                if ("2" in prefix or any(r.value.startswith("2") for r in out_rules))
+                else RuleId.HASH
+            )
+            if rid not in out_rules:
+                out_rules.append(rid)
             return False
         if ("mu]tip]e" in name_part or "mu[tip[e" in name_part or "colored" in after) and "counts as two" in after:
             if RuleId.M not in out_rules:
@@ -395,6 +410,15 @@ def parse_hud(im: Image.Image) -> HudInfo:
             if total_mines is None:
                 total_mines = t_spec
 
+    # MV1 [#] never stacks with MV2 `2*` rules; upgrade to [2#] if an MV2 rule is active.
+    if RuleId.HASH in rules and any(r.value.startswith("2") for r in rules):
+        upgraded: list[RuleId] = []
+        for r in rules:
+            nr = RuleId.R2HASH if r == RuleId.HASH else r
+            if nr not in upgraded:
+                upgraded.append(nr)
+        rules = upgraded
+
     if any(
         r
         in (
@@ -406,6 +430,7 @@ def parse_hud(im: Image.Image) -> HudInfo:
             RuleId.M,
             RuleId.N,
             RuleId.HASH,
+            RuleId.R2HASH,
         )
         for r in rules
     ):

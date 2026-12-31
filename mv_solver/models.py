@@ -58,6 +58,7 @@ class RuleId(str, Enum):
     R2X = "2X"
     R2X_PRIME = "2X'"
     R2Z = "2Z"
+    R2HASH = "2#"
 
 
 VALID_RULE_CODES: dict[str, RuleId] = {r.value: r for r in RuleId}

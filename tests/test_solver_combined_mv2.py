@@ -532,6 +532,137 @@ class TestCombinedMV2RegressionAndGuards(unittest.TestCase):
             self.assertFalse(to)
             self.assertIsNone(w, f"Move {mv} had counterexample witness!")
 
+    def test_2e_2hash_5x10_10_153_regression(self) -> None:
+        """Exact initial board from user report [2E][2#][@c]5x10-10-153."""
+        pcells = [
+            [Cell(r, c, CellState.UNREVEALED, colored=((r + c) % 2 == 1)) for c in range(5)]
+            for r in range(5)
+        ]
+        pcells[0][0] = Cell(0, 0, CellState.HIDDEN_CLUE, raw_text="?", colored=False)
+        pcells[0][4] = Cell(
+            0, 4, CellState.CLUE, clue_pair_tokens=("C", "D"), cell_rule=RuleId.R2X,
+            cell_rules=(RuleId.R2X,), raw_text="CD_2X", colored=False,
+        )
+        pcells[1][0] = Cell(
+            1, 0, CellState.CLUE, clue_value=1, cell_rule=RuleId.R2M,
+            cell_rules=(RuleId.R2M,), raw_text="1_2M", colored=True,
+        )
+        pcells[1][1] = Cell(
+            1, 1, CellState.CLUE, clue_letter="A", cell_rule=RuleId.V,
+            cell_rules=(RuleId.V,), raw_text="A_V", colored=False,
+        )
+        pcells[1][2] = Cell(
+            1, 2, CellState.CLUE, clue_value=2, cell_rule=RuleId.R2M,
+            cell_rules=(RuleId.R2M,), raw_text="2_2M", colored=True,
+        )
+        pcells[3][2] = Cell(
+            3, 2, CellState.CLUE, clue_letter="B", cell_rule=RuleId.R2D,
+            cell_rules=(RuleId.R2D,), raw_text="B_2D", colored=True,
+        )
+        pcells[4][0] = Cell(
+            4, 0, CellState.CLUE, clue_pair_tokens=("C", "E"), cell_rule=RuleId.R2X,
+            cell_rules=(RuleId.R2X,), raw_text="CE_2X", colored=False,
+        )
+        pcells[4][2] = Cell(
+            4, 2, CellState.CLUE, clue_letter="A", cell_rule=RuleId.R2D,
+            cell_rules=(RuleId.R2D,), raw_text="A_2D", colored=False,
+        )
+        scells = [
+            [Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text=".") for c in range(5)]
+            for r in range(5)
+        ]
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2E, RuleId.R2HASH],
+                has_coloring=True,
+                total_mines=10,
+                remaining_mines=10,
+                remaining_cells=17,
+                puzzle_id="[2E][2#][@c]5x10-10-153",
+            ),
+            board=Board(5, 5, pcells, is_checkerboard=True),
+            secondary_board=Board(5, 5, scells),
+        )
+        solver = SolverEngine()
+        moves = solver.find_forced_moves(gs, find_all=True)
+        sec_rejs = {(m.row, m.col) for m in moves if m.action == Action.SECONDARY_REJECT}
+        sec_locks = {(m.row, m.col) for m in moves if m.action == Action.SECONDARY_LOCK}
+        pri_moves = {(m.row, m.col): m.action for m in moves if m.board_target == "primary"}
+
+        # C, D, E must each be <= 2 (so rows 3 and 4 are rejected for cols 2, 3, 4)
+        for col in (2, 3, 4):
+            self.assertIn((3, col), sec_rejs)
+            self.assertIn((4, col), sec_rejs)
+        # Full cipher deduced: E=0, C=1, D=2, A=3, B=4
+        self.assertEqual(sec_locks, {(0, 4), (1, 2), (2, 3), (3, 0), (4, 1)})
+        self.assertEqual(pri_moves[(4, 1)], Action.REVEAL)
+        self.assertEqual(pri_moves[(4, 3)], Action.REVEAL)
+        self.assertEqual(pri_moves[(0, 3)], Action.FLAG)
+        self.assertEqual(pri_moves[(1, 3)], Action.FLAG)
+        self.assertEqual(pri_moves[(1, 4)], Action.FLAG)
+
+        # Verify every returned move is mathematically proven UNSAT under its opposite
+        sstate, cons = solver._init_state(gs)
+        for mv in moves:
+            if mv.board_target == "primary":
+                alt = SAFE if mv.action == Action.FLAG else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, assumptions=[(mv.row * 5 + mv.col, alt)]
+                )
+            else:
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, sec_assumptions=[(mv.row * 5 + mv.col, alt)]
+                )
+            self.assertFalse(to)
+            self.assertIsNone(w, f"Move {mv} had counterexample witness!")
+
+    def test_standalone_2hash_mixed_mv2_rules(self) -> None:
+        """Verify standalone [2#] solver supports mixed V, 2M, 2D, 2X, 2A, 2P per-cell clues."""
+        rows, cols = 4, 4
+        mines = {(0, 1), (0, 2), (2, 0), (3, 3)}
+        pcells = [
+            [Cell(r, c, CellState.UNREVEALED, colored=((r + c) % 2 == 1)) for c in range(cols)]
+            for r in range(rows)
+        ]
+        # (0, 0): V -> 1 mine ((0, 1))
+        pcells[0][0] = Cell(0, 0, CellState.CLUE, clue_value=1, cell_rule=RuleId.V, cell_rules=(RuleId.V,), colored=False)
+        # (1, 1): 2D (3x3 centered at (0, 1)) -> 2 mines ((0, 1), (0, 2))
+        pcells[1][1] = Cell(1, 1, CellState.CLUE, clue_value=2, cell_rule=RuleId.R2D, cell_rules=(RuleId.R2D,), colored=False)
+        # (1, 2): 2X -> colored mines {(0,1),(2,0)}? No, 8-nbs of (1,2): (0,1)=c,(0,2)=u -> (1, 1)
+        pcells[1][2] = Cell(1, 2, CellState.CLUE, clue_pair=(1, 1), cell_rule=RuleId.R2X, cell_rules=(RuleId.R2X,), colored=True)
+        # (2, 1): 2M -> 8-nbs of (2,1) has (2,0) -> 1 mod 3
+        pcells[2][1] = Cell(2, 1, CellState.CLUE, clue_value=1, cell_rule=RuleId.R2M, cell_rules=(RuleId.R2M,), colored=True)
+        # (2, 2): 2P -> nearest mines from (2,2): (3,3) d^2=2, (0,2) d^2=4 & (2,0) d^2=4 -> prod_sq=8
+        pcells[2][2] = Cell(2, 2, CellState.CLUE, product_sq=8, cell_rule=RuleId.R2P, cell_rules=(RuleId.R2P,), colored=False)
+        # (1, 0): 2A -> orthogonally adjacent mine region is {(2, 0)} (size 1)
+        pcells[1][0] = Cell(1, 0, CellState.CLUE, clue_value=1, cell_rule=RuleId.R2A, cell_rules=(RuleId.R2A,), colored=True)
+
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2HASH], has_coloring=True, total_mines=len(mines)),
+            board=Board(rows, cols, pcells, is_checkerboard=True),
+        )
+        solver = SolverEngine()
+        cons = build_constraints(gs)
+        st = SolverState(rows, cols, total_mines=len(mines))
+        for r in range(rows):
+            for c in range(cols):
+                st.assign(r * cols + c, MINE if (r, c) in mines else SAFE)
+        for co in cons:
+            self.assertTrue(co.check_complete(st), f"{type(co).__name__} rejected valid ground truth")
+        moves = solver.find_forced_moves(gs, find_all=True)
+        self.assertTrue(moves)
+        for mv in moves:
+            pos = (mv.row, mv.col)
+            if mv.action == Action.FLAG:
+                self.assertIn(pos, mines)
+            elif mv.action == Action.REVEAL:
+                self.assertNotIn(pos, mines)
+
     def test_incompatible_combinations_raise_unsupported(self) -> None:
         bad_combos = [
             [RuleId.R2E, RuleId.R2L],
@@ -1467,6 +1598,112 @@ class TestCombinedMV2Vision(unittest.TestCase):
         self.assertTrue(hud.has_coloring)
         self.assertEqual(hud.total_mines, 10)
         self.assertEqual(hud.grid_spec, (5, 10))
+
+    def test_classify_2e_2hash_and_hud_parsing(self) -> None:
+        """Verify [2#] / [2E][2#] HUD parsing and per-cell subscript classification (V, M, D, X, A, P)."""
+        from unittest.mock import patch
+        from mv_solver.vision.glyphs import get_glyph_bank
+        from mv_solver.vision.hud import _normalize_rule_token, parse_hud
+
+        self.assertEqual(_normalize_rule_token("2#"), "2#")
+        self.assertEqual(_normalize_rule_token("2#'"), "2#")
+
+        hud_im = Image.new("RGB", (1920, 1080), (0, 0, 0))
+        with patch("mv_solver.vision.hud._read_region_lines") as mock_read, patch(
+            "mv_solver.vision.hud._read_perfect_clear_counter", return_value=(2, 10, [])
+        ):
+            mock_read.side_effect = [
+                [
+                    "[R] Mine Count: 10 (Remaining mines/cells: 10/17)",
+                    "[2E] Encrypted: clues are encoded by letters.",
+                    "[2#] Hashtag: clues may have different rules; the rule of each clue is annotated individually",
+                ],
+                ["[2E][2#][@c]5x10-10-153 (Expert Mode)"],
+            ]
+            hud = parse_hud(hud_im)
+        self.assertEqual(hud.rules, [RuleId.R2E, RuleId.R2HASH])
+        self.assertTrue(hud.has_coloring)
+
+        bank = get_glyph_bank()
+        sub_map = {t.char: t for t in bank.hash_subscripts}
+        for t in bank.board_letters:
+            if t.char in ("A", "D"):
+                sub_map[t.char] = t
+
+        def render_sub(ch: str, h: int) -> Image.Image:
+            t = sub_map[ch]
+            w = max(12, int(round(h * t.aspect)))
+            raw = bytes(min(255, max(0, int(round(v * 255)))) for v in t.norm_vec)
+            return Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+
+        rows, cols = 2, 4
+        cell_sz = 100
+        ox, oy = 20, 20
+        im = Image.new("RGB", (cols * cell_sz + 40, rows * cell_sz + 40), (0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        xs = [ox + c * cell_sz for c in range(cols + 1)]
+        ys = [oy + r * cell_sz for r in range(rows + 1)]
+        for r in range(rows):
+            for c in range(cols):
+                if (r + c) % 2 == 1:
+                    draw.rectangle([xs[c], ys[r], xs[c + 1], ys[r + 1]], fill=(76, 76, 76))
+        for x in xs:
+            draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+        for y in ys:
+            draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+        def paste_gray(gx: int, gy: int, g: Image.Image) -> None:
+            for py in range(g.size[1]):
+                for px in range(g.size[0]):
+                    v = g.getpixel((px, py))
+                    if v > 35:
+                        im.putpixel((gx + px, gy + py), (v, v, v))
+
+        def draw_sub(r: int, c: int, ch: str) -> None:
+            sg = render_sub(ch, 19)
+            paste_gray(xs[c] + cell_sz - 4 - sg.size[0], ys[r] + cell_sz - 4 - sg.size[1], sg)
+
+        # (0,0): CD_X
+        paste_gray(xs[0] + 14, ys[0] + 24, self._render_template("C", "letter", 32, 40))
+        paste_gray(xs[0] + 50, ys[0] + 24, self._render_template("D", "letter", 32, 40))
+        draw_sub(0, 0, "X")
+        # (0,1): 1_M
+        paste_gray(xs[1] + 38, ys[0] + 22, self._render_template("1", "digit", 20, 44))
+        draw_sub(0, 1, "M")
+        # (0,2): A_V
+        paste_gray(xs[2] + 28, ys[0] + 22, self._render_template("A", "letter", 38, 44))
+        draw_sub(0, 2, "V")
+        # (0,3): B_D
+        paste_gray(xs[3] + 28, ys[0] + 22, self._render_template("B", "letter", 36, 44))
+        draw_sub(0, 3, "D")
+        # (1,0): CE_X
+        paste_gray(xs[0] + 14, ys[1] + 24, self._render_template("C", "letter", 32, 40))
+        paste_gray(xs[0] + 50, ys[1] + 24, self._render_template("E", "letter", 32, 40))
+        draw_sub(1, 0, "X")
+        # (1,1): 2_M
+        paste_gray(xs[1] + 30, ys[1] + 22, self._render_template("2", "digit", 34, 44))
+        draw_sub(1, 1, "M")
+        # (1,2): E_A
+        paste_gray(xs[2] + 28, ys[1] + 22, self._render_template("E", "letter", 34, 44))
+        draw_sub(1, 2, "A")
+        # (1,3): ? (hidden clue)
+        paste_gray(xs[3] + 34, ys[1] + 26, self._render_template("?", "digit", 30, 48))
+
+        grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+        board = classify_board(
+            im, grid, has_coloring=True, rules=[RuleId.R2E, RuleId.R2HASH], max_letters=5
+        )
+        self.assertEqual(board.count_state(CellState.UNKNOWN), 0)
+        self.assertEqual((board.cell(0, 0).clue_pair_tokens, board.cell(0, 0).cell_rule), (("C", "D"), RuleId.R2X))
+        self.assertEqual((board.cell(0, 1).clue_value, board.cell(0, 1).cell_rule), (1, RuleId.R2M))
+        self.assertEqual((board.cell(0, 2).clue_letter, board.cell(0, 2).cell_rule), ("A", RuleId.V))
+        self.assertEqual((board.cell(0, 3).clue_letter, board.cell(0, 3).cell_rule), ("B", RuleId.R2D))
+        self.assertEqual((board.cell(1, 0).clue_pair_tokens, board.cell(1, 0).cell_rule), (("C", "E"), RuleId.R2X))
+        self.assertEqual((board.cell(1, 1).clue_value, board.cell(1, 1).cell_rule), (2, RuleId.R2M))
+        self.assertEqual((board.cell(1, 2).clue_letter, board.cell(1, 2).cell_rule), ("E", RuleId.R2A))
+        self.assertEqual(board.cell(1, 3).state, CellState.HIDDEN_CLUE)
 
 
 if __name__ == "__main__":

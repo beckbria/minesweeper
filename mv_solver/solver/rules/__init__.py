@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 
-from mv_solver.models import CellState, GameState, RuleId
+from mv_solver.models import Board, Cell, CellState, GameState, RuleId
 from mv_solver.solver.base import (
     RuleConstraint,
     UnsatisfiableBoardError,
@@ -131,6 +131,7 @@ IMPLEMENTED_RULES: frozenset[RuleId] = frozenset(
         RuleId.R2X,
         RuleId.R2X_PRIME,
         RuleId.R2Z,
+        RuleId.R2HASH,
     }
 )
 
@@ -161,6 +162,7 @@ ALTERNATE_CLUE_RULES: frozenset[RuleId] = frozenset(
         RuleId.R2P,
         RuleId.R2X,
         RuleId.R2X_PRIME,
+        RuleId.R2HASH,
     }
 )
 
@@ -405,8 +407,151 @@ MV2_CLUE_RULES: frozenset[RuleId] = frozenset(
         RuleId.R2P,
         RuleId.R2X,
         RuleId.R2X_PRIME,
+        RuleId.R2HASH,
     }
 )
+
+
+def _filter_board_clues(
+    game_state: GameState,
+    keep_coords: set[tuple[int, int]],
+) -> GameState:
+    """Return a GameState view where only `keep_coords` remain `CLUE` (others become `HIDDEN_CLUE`)."""
+    board = game_state.board
+    assert board is not None
+    cells: list[list[Cell]] = []
+    for r in range(board.rows):
+        row_cells: list[Cell] = []
+        for c in range(board.cols):
+            cell = board.cell(r, c)
+            if cell.state == CellState.CLUE and (r, c) not in keep_coords:
+                row_cells.append(
+                    Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.HIDDEN_CLUE,
+                        colored=cell.colored,
+                        dimmed=cell.dimmed,
+                        raw_text="?",
+                    )
+                )
+            else:
+                row_cells.append(cell)
+        cells.append(row_cells)
+    sub_board = Board(
+        rows=board.rows,
+        cols=board.cols,
+        cells=cells,
+        geometry=board.geometry,
+        is_checkerboard=board.is_checkerboard,
+    )
+    return GameState(
+        status=game_state.status,
+        dialog=game_state.dialog,
+        hud=game_state.hud,
+        board=sub_board,
+        secondary_board=game_state.secondary_board,
+        next_button=game_state.next_button,
+        finish_button=game_state.finish_button,
+        image_size=game_state.image_size,
+        canvas_offset=game_state.canvas_offset,
+    )
+
+
+def _build_single_mv2_clue_constraint(
+    game_state: GameState,
+    clue_rule: RuleId,
+) -> RuleConstraint:
+    board = game_state.board
+    rows = board.rows if board is not None else 0
+    cols = board.cols if board is not None else 0
+    active_rules = game_state.hud.rules
+    if clue_rule == RuleId.V:
+        return VanillaClueConstraint(build_clue_list(game_state))
+    if clue_rule == RuleId.R2A:
+        fmask = _colored_bitmask(game_state) if RuleId.R2F in active_rules else 0
+        return Area2AConstraint(build_clue_list(game_state), flowers_colored_mask=fmask)
+    if clue_rule == RuleId.R2D:
+        return Deviation2DConstraint(rows, cols, build_clue_list(game_state))
+    if clue_rule == RuleId.R2D_PRIME:
+        return DeviationPrime2DConstraint(rows, cols, build_clue_list(game_state))
+    if clue_rule == RuleId.R2E:
+        return Encrypted2EConstraint(game_state)
+    if clue_rule == RuleId.R2E_PRIME:
+        return SelfReferential2EPrimeConstraint(game_state)
+    if clue_rule == RuleId.R2I:
+        return Incompleteness2IConstraint(game_state)
+    if clue_rule == RuleId.R2L:
+        return Liar2LConstraint(game_state)
+    if clue_rule == RuleId.R2M:
+        return Modulo2MConstraint(build_clue_list(game_state))
+    if clue_rule == RuleId.R2P:
+        return Product2PConstraint(game_state)
+    if clue_rule == RuleId.R2X:
+        return Cross2XConstraint(game_state)
+    if clue_rule == RuleId.R2X_PRIME:
+        return CrossPrime2XConstraint(game_state)
+    raise UnsupportedRuleError(f"Unsupported MV2 Hashtag [2#] per-cell rule: [{clue_rule.value}]")
+
+
+def _build_mv2_hash_constraints(
+    game_state: GameState,
+    extra_board_clue_rules: list[RuleId],
+) -> list[RuleConstraint]:
+    """Build per-cell clue constraints for MV2 `[2#]` Hashtag (optionally paired with `[2E]`/`[2L]`/`[2I]`)."""
+    board = game_state.board
+    if board is None:
+        return []
+    extra_set = frozenset(extra_board_clue_rules)
+    # Only secondary-board MV2 clue rules ([2E], [2L], [2I]) stack at board level with [2#].
+    allowed_board_extras = frozenset({RuleId.R2E, RuleId.R2L, RuleId.R2I})
+    if not extra_set.issubset(allowed_board_extras) or len(extra_set) > 1:
+        names = ", ".join(f"[{r.value}]" for r in [RuleId.R2HASH, *extra_board_clue_rules])
+        raise UnsupportedRuleError(
+            f"Combining multiple clue-interpretation rules ({names}) is not supported."
+        )
+
+    by_rset: dict[frozenset[RuleId], set[tuple[int, int]]] = defaultdict(set)
+    for r in range(board.rows):
+        for c in range(board.cols):
+            cell = board.cell(r, c)
+            if cell.state != CellState.CLUE:
+                continue
+            eff = cell.effective_cell_rules
+            if not eff:
+                raise UnsatisfiableBoardError(
+                    f"MV2 Hashtag [2#] clue at ({r}, {c}) missing cell_rule (raw_text={cell.raw_text!r})"
+                )
+            rset = frozenset(eff) | extra_set
+            # Drop redundant Vanilla [V] when paired with another rule
+            if len(rset) > 1 and RuleId.V in rset:
+                rset = rset - {RuleId.V}
+            # In [2E][2#], a numeric/radical [2P] Product clue is unencrypted
+            if RuleId.R2E in rset and RuleId.R2P in rset and cell.product_sq is not None:
+                rset = rset - {RuleId.R2E}
+            by_rset[rset].add((r, c))
+
+    out: list[RuleConstraint] = []
+    used_board_extra = False
+    for rset, coords in sorted(by_rset.items(), key=lambda kv: sorted(r.value for r in kv[0])):
+        sub_gs = _filter_board_clues(game_state, coords)
+        if extra_set and extra_set.issubset(rset):
+            used_board_extra = True
+        if len(rset) == 1:
+            out.append(_build_single_mv2_clue_constraint(sub_gs, next(iter(rset))))
+        else:
+            out.append(
+                _build_mv2_combined_clue_constraint(
+                    sub_gs, sorted(rset, key=lambda r: r.value)
+                )
+            )
+
+    if extra_board_clue_rules and not used_board_extra:
+        # Ensure secondary-board bijection/mask is enforced even with 0 active clues of that type
+        empty_gs = _filter_board_clues(game_state, set())
+        out.append(_build_single_mv2_clue_constraint(empty_gs, extra_board_clue_rules[0]))
+
+    return out
 
 
 def _build_mv2_combined_clue_constraint(
@@ -604,6 +749,9 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
     # Clue-interpretation rule(s) (default to Vanilla [V] if no alternate clue rule is active)
     if not active_clue_rules:
         constraints.append(VanillaClueConstraint(build_clue_list(game_state)))
+    elif RuleId.R2HASH in active_clue_rules:
+        extra_clue_rules = [r for r in active_clue_rules if r != RuleId.R2HASH]
+        constraints.extend(_build_mv2_hash_constraints(game_state, extra_clue_rules))
     elif len(active_clue_rules) > 1:
         clue_set = frozenset(active_clue_rules)
         if clue_set.issubset(MV1_CLUE_RULES):

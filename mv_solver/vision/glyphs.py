@@ -381,11 +381,34 @@ def recognize_board_encrypted_glyph(
 
 
 def recognize_hash_subscript(sub_fg_img: Image.Image) -> tuple[str, float]:
-    """Recognize a bottom-right subscript rule tag ('V','M','L','W','N','X','P','E') for Rule [#]."""
+    """Recognize a bottom-right subscript rule tag ('V','M','L','W','N','X','P','E','K') for Rule [#]."""
     bank = get_glyph_bank()
     return _match_templates(
         sub_fg_img,
         bank.hash_subscripts,
+        size=bank.size,
+        hole_weight=0.16,
+        aspect_weight=0.22,
+        use_topology_override=False,
+    )
+
+
+_MV2_HASH_SUB_CHARS: frozenset[str] = frozenset({"A", "D", "M", "P", "V", "X"})
+
+
+def recognize_mv2_hash_subscript(sub_fg_img: Image.Image) -> tuple[str, float]:
+    """Recognize a bottom-right subscript rule tag ('A','D','M','P','V','X') for MV2 Rule [2#]."""
+    bank = get_glyph_bank()
+    by_char: dict[str, _Template] = {
+        t.char: t for t in bank.hash_subscripts if t.char in _MV2_HASH_SUB_CHARS
+    }
+    for t in bank.board_letters:
+        if t.char in _MV2_HASH_SUB_CHARS and t.char not in by_char:
+            by_char[t.char] = t
+    templates = [by_char[ch] for ch in sorted(by_char)]
+    return _match_templates(
+        sub_fg_img,
+        templates,
         size=bank.size,
         hole_weight=0.16,
         aspect_weight=0.22,

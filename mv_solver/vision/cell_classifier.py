@@ -16,6 +16,7 @@ from mv_solver.vision.glyphs import (
     recognize_board_glyph,
     recognize_board_letter,
     recognize_hash_subscript,
+    recognize_mv2_hash_subscript,
     segment_text_line,
 )
 
@@ -635,12 +636,28 @@ _PRIME_UPGRADE: dict[RuleId, RuleId] = {
     RuleId.X: RuleId.X_PRIME,
 }
 
+_MV2_HASH_SUBSCRIPT_MAP: dict[str, RuleId] = {
+    "V": RuleId.V,
+    "A": RuleId.R2A,
+    "D": RuleId.R2D,
+    "M": RuleId.R2M,
+    "P": RuleId.R2P,
+    "X": RuleId.R2X,
+}
 
-def _parse_hash_subscript_rules(sub_crop: Image.Image) -> tuple[tuple[RuleId, ...], str]:
-    """Recognize one or more `[#]` / `[#']` subscript rules (e.g. `N`, `X'`, `MX`, `LX'`).
+_MV2_HASH_PRIME_UPGRADE: dict[RuleId, RuleId] = {
+    RuleId.R2D: RuleId.R2D_PRIME,
+    RuleId.R2X: RuleId.R2X_PRIME,
+}
 
-    Returns `(rules_tuple, debug_label)`. `rules_tuple` is empty on recognition failure.
-    """
+
+def _parse_subscript_rules_with(
+    sub_crop: Image.Image,
+    recognizer,
+    code_map: dict[str, RuleId],
+    prime_upgrade: dict[RuleId, RuleId],
+) -> tuple[tuple[RuleId, ...], str]:
+    """Recognize one or more bottom-right subscript rule tags using the given recognizer/code map."""
     sub_w, sub_h = sub_crop.size
     if sub_w <= 1 or sub_h <= 1:
         return (), ""
@@ -652,10 +669,10 @@ def _parse_hash_subscript_rules(sub_crop: Image.Image) -> tuple[tuple[RuleId, ..
     # Candidate 0: whole-crop single-letter match (prevents thin 720p strokes like
     # 'M'/'W' from over-splitting when the subscript is a single letter).
     if sub_w / max(1, sub_h) <= 1.75:
-        w_ch, w_sc = recognize_hash_subscript(sub_crop)
+        w_ch, w_sc = recognizer(sub_crop)
         last_label = w_ch
-        if w_ch and w_sc > 0.35 and w_ch in VALID_RULE_CODES:
-            best_rules = (VALID_RULE_CODES[w_ch],)
+        if w_ch and w_sc > 0.35 and w_ch in code_map:
+            best_rules = (code_map[w_ch],)
             best_score = w_sc
 
     for split_th in (45, 65, 85, 105, 130):
@@ -675,24 +692,24 @@ def _parse_hash_subscript_rules(sub_crop: Image.Image) -> tuple[tuple[RuleId, ..
         has_prime = False
         for x0, y0, x1, y1 in boxes:
             bw, bh = x1 - x0, y1 - y0
-            # Check prime mark (`'`) in upper-right after E, W, or X
+            # Check prime mark (`'`) in upper-right after an upgradeable rule letter
             if (
                 parsed
-                and parsed[-1] in _PRIME_UPGRADE
+                and parsed[-1] in prime_upgrade
                 and bh <= sub_h * 0.65
                 and y1 <= sub_h * 0.78
                 and bw <= sub_h * 0.65
             ):
-                parsed[-1] = _PRIME_UPGRADE[parsed[-1]]
+                parsed[-1] = prime_upgrade[parsed[-1]]
                 label_parts.append("'")
                 has_prime = True
                 continue
-            ch, sc = recognize_hash_subscript(sub_crop.crop((x0, y0, x1, y1)))
+            ch, sc = recognizer(sub_crop.crop((x0, y0, x1, y1)))
             label_parts.append(ch or "?")
-            if not ch or sc <= 0.35 or ch not in VALID_RULE_CODES:
+            if not ch or sc <= 0.35 or ch not in code_map:
                 ok = False
                 break
-            rid = VALID_RULE_CODES[ch]
+            rid = code_map[ch]
             if rid not in parsed:
                 parsed.append(rid)
             scores.append(sc)
@@ -713,6 +730,23 @@ def _parse_hash_subscript_rules(sub_crop: Image.Image) -> tuple[tuple[RuleId, ..
     if best_rules:
         return best_rules, "".join(r.value for r in best_rules)
     return (), last_label
+
+
+def _parse_hash_subscript_rules(sub_crop: Image.Image) -> tuple[tuple[RuleId, ...], str]:
+    """Recognize one or more MV1 `[#]` / `[#']` subscript rules (e.g. `N`, `X'`, `MX`, `LX'`)."""
+    return _parse_subscript_rules_with(
+        sub_crop, recognize_hash_subscript, VALID_RULE_CODES, _PRIME_UPGRADE
+    )
+
+
+def _parse_mv2_hash_subscript_rules(sub_crop: Image.Image) -> tuple[tuple[RuleId, ...], str]:
+    """Recognize one or more MV2 `[2#]` subscript rules (e.g. `V`, `M`, `D`, `X`, `A`, `P`, `D'`, `X'`)."""
+    return _parse_subscript_rules_with(
+        sub_crop,
+        recognize_mv2_hash_subscript,
+        _MV2_HASH_SUBSCRIPT_MAP,
+        _MV2_HASH_PRIME_UPGRADE,
+    )
 
 
 def _extract_2l_superscript_and_main(
@@ -944,11 +978,12 @@ def _classify_cell(
     is_2x = RuleId.R2X in rules
     is_2a = RuleId.R2A in rules
     is_hash = RuleId.HASH in rules
+    is_2hash = RuleId.R2HASH in rules
     is_tight_mv1 = any(
         rid in rules
         for rid in (RuleId.HASH, RuleId.W, RuleId.E_PRIME, RuleId.E, RuleId.M)
     )
-    if is_hash:
+    if is_hash or is_2hash:
         # Preserve right-edge subscript strokes (`W` right arm and prime `'`)
         # while still trimming the 1-2px right cell border.
         pad_left = max(3, int(rect.w * 0.05))
@@ -971,7 +1006,7 @@ def _classify_cell(
         pad_y = max(2, int(rect.h * 0.11))
     # At lower resolutions (e.g. 1280x720), small fractional padding can touch the
     # anti-aliased grid border line; ensure at least 3px inset when cell is wide enough.
-    if (is_2p or is_2l or (is_2x and is_2e)) and rect.w >= 40:
+    if not is_2hash and (is_2p or is_2l or (is_2x and is_2e)) and rect.w >= 40:
         pad_left = max(pad_left, 3)
         pad_right = max(pad_right, 3)
         pad_y = max(pad_y, 3)
@@ -996,7 +1031,7 @@ def _classify_cell(
         ring.append(raw_l[y * cw])
         ring.append(raw_l[y * cw + cw - 1])
     ring.sort()
-    bg_lum = ring[len(ring) // 4] if is_hash else ring[len(ring) // 2]
+    bg_lum = ring[len(ring) // 4] if (is_hash or is_2hash) else ring[len(ring) // 2]
     colored = has_coloring and (45 <= bg_lum <= 108)
 
     # Check yellow flag pixels
@@ -1047,6 +1082,248 @@ def _classify_cell(
     dimmed = peak_lum < 190
     fg_full = Image.frombytes("L", (cw, ch), bytes(fg_bytes))
     fg_tight = fg_full.crop((min_x, min_y, max_x + 1, max_y + 1))
+
+    # MV2 Rule [2#] Hashtag (standalone or combined with [2E] Encrypted / [2L] Liar / global rules):
+    # Per-cell rule tag(s) (`V`, `A`, `D`, `D'`, `M`, `P`, `X`, `X'`) in bottom-right corner.
+    if is_2hash:
+        corner_x0, corner_y0 = int(cw * 0.65), int(ch * 0.75)
+        corner_px = sum(
+            1
+            for y in range(corner_y0, ch)
+            for x in range(corner_x0, cw)
+            if fg_bytes[y * cw + x] > 30
+        )
+        if corner_px < max(8, int(cw * ch * 0.005)):
+            ch_q, score_q = recognize_board_glyph(fg_tight, allow_question=True)
+            if ch_q == "?" and score_q > 0.35:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.HIDDEN_CLUE,
+                    raw_text="?",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text=ch_q,
+                colored=colored,
+                dimmed=dimmed,
+            )
+
+        # If combined with [2L] Liar, peel off any upper-right `?`/`±` superscript before
+        # extracting the bottom-right rule subscript and main glyph.
+        sup_detected = ""
+        work_full = fg_full
+        if is_2l:
+            sup_crop, main_no_sup = _extract_2l_superscript_and_main(fg_full)
+            if sup_crop is not None and main_no_sup is not None:
+                cand_sup = _classify_2l_superscript(sup_crop)
+                if cand_sup in ("±", "?"):
+                    sup_detected = cand_sup
+                    # Zero out the upper-right superscript region in full coordinates
+                    # by reusing fg_full with the superscript box cleared.
+                    sup_full_bytes = bytearray(fg_bytes)
+                    sx0_sup = int(cw * 0.68)
+                    sy1_sup = min(ch, max(int(ch * 0.22) + 2, int(ch * 0.35)))
+                    for gy in range(sy1_sup):
+                        roff = gy * cw
+                        for gx in range(sx0_sup, cw):
+                            sup_full_bytes[roff + gx] = 0
+                    work_full = Image.frombytes("L", (cw, ch), bytes(sup_full_bytes))
+
+        sub_crop, main_tight = _extract_hash_subscript_and_main(work_full)
+        if sub_crop is None or main_tight is None:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text="hash2_split_fail",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        cell_rules, sub_label = _parse_mv2_hash_subscript_rules(sub_crop)
+        if not cell_rules:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text=f"sub2:{sub_label}",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        single_rule = cell_rules[0] if len(cell_rules) == 1 else None
+        rule_set = set(cell_rules)
+        liar_marked = sup_detected == "±"
+
+        if RuleId.R2X in rule_set:
+            for split_th in (70, 80, 110, 135):
+                boxes = segment_text_line(
+                    main_tight, thresh=70, do_strip=False, split_thresh=split_th
+                )
+                if len(boxes) == 2:
+                    if is_2e:
+                        t1, s1 = recognize_board_encrypted_glyph(
+                            main_tight.crop(boxes[0]), max_letters=max_letters
+                        )
+                        t2, s2 = recognize_board_encrypted_glyph(
+                            main_tight.crop(boxes[1]), max_letters=max_letters
+                        )
+                        if t1 and t2 and s1 > 0.35 and s2 > 0.35:
+                            pair_ints = (
+                                (int(t1), int(t2))
+                                if (t1.isdigit() and t2.isdigit())
+                                else None
+                            )
+                            return Cell(
+                                row=r,
+                                col=c,
+                                state=CellState.CLUE,
+                                clue_pair=pair_ints,
+                                clue_pair_tokens=(t1, t2),
+                                cell_rule=single_rule,
+                                cell_rules=cell_rules,
+                                raw_text=f"{t1}{t2}{sup_detected}_{sub_label}",
+                                colored=colored,
+                                dimmed=dimmed,
+                                liar_marked=liar_marked,
+                            )
+                    else:
+                        d1, s1 = recognize_board_glyph(
+                            main_tight.crop(boxes[0]), allow_question=False
+                        )
+                        d2, s2 = recognize_board_glyph(
+                            main_tight.crop(boxes[1]), allow_question=False
+                        )
+                        if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
+                            return Cell(
+                                row=r,
+                                col=c,
+                                state=CellState.CLUE,
+                                clue_pair=(int(d1), int(d2)),
+                                cell_rule=single_rule,
+                                cell_rules=cell_rules,
+                                raw_text=f"{d1}{d2}{sup_detected}_{sub_label}",
+                                colored=colored,
+                                dimmed=dimmed,
+                                liar_marked=liar_marked,
+                            )
+        elif RuleId.R2P in rule_set:
+            achievable = (
+                valid_product_sqs
+                if valid_product_sqs is not None
+                else _achievable_product_squares(grid.rows, grid.cols)
+            )
+            parsed = _parse_2p_expression(
+                main_tight, achievable, allow_liar_offset=is_2l
+            )
+            if parsed is not None:
+                psq, poff, expr_text = parsed
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    product_sq=psq,
+                    product_offset=poff,
+                    cell_rule=single_rule,
+                    cell_rules=cell_rules,
+                    raw_text=f"{expr_text}{sup_detected}_{sub_label}",
+                    colored=colored,
+                    dimmed=dimmed,
+                    liar_marked=liar_marked,
+                )
+        elif RuleId.R2A in rule_set:
+            if is_2e:
+                val = _parse_multi_digit_clue(main_tight, max_val=64)
+                if val is not None and val >= 10:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_value=val,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{val}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+                ch_e, sc_e = recognize_board_encrypted_glyph(
+                    main_tight, max_letters=max_letters
+                )
+                if ch_e and sc_e > 0.35:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_value=int(ch_e) if ch_e.isdigit() else None,
+                        clue_letter=None if ch_e.isdigit() else ch_e,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{ch_e}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+            else:
+                val = _parse_multi_digit_clue(main_tight, max_val=64)
+                if val is not None:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_value=val,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{val}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+        else:
+            if is_2e:
+                ch_e, sc_e = recognize_board_encrypted_glyph(
+                    main_tight, max_letters=max_letters
+                )
+                if ch_e and sc_e > 0.35:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_value=int(ch_e) if ch_e.isdigit() else None,
+                        clue_letter=None if ch_e.isdigit() else ch_e,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{ch_e}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+            else:
+                val = _parse_single_digit_clue(main_tight)
+                if val is not None:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_value=val,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{val}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text=f"main2_{sub_label}",
+            colored=colored,
+            dimmed=dimmed,
+        )
 
     # Detect multi-component clues (e.g. 2X pair, optionally combined with 2E or 2L) with strict safety guard
     if is_2x:
@@ -1875,7 +2152,7 @@ def classify_board(
     active_rules = rules or []
     valid_psqs = (
         _achievable_product_squares(grid.rows, grid.cols)
-        if RuleId.R2P in active_rules
+        if (RuleId.R2P in active_rules or RuleId.R2HASH in active_rules)
         else None
     )
     letter_limit = max_letters if max_letters is not None else max(grid.rows, grid.cols)

@@ -110,12 +110,49 @@ def _propagate_injective_cols_into_rows(
     return True
 
 
+def unbalanced_uses_shared_secondary(
+    game_state: GameState,
+    rules: set[RuleId] | None = None,
+) -> bool:
+    """Return True when `[2U]` shares the `[2E]` secondary tracking board.
+
+    In Minesweeper Variants 2, `[2U][2E]` displays a single `k x k` tracking board
+    whose letters `A..` simultaneously encode `[2E]` clue values and `[2U]` column mine
+    counts (columns `0..k-1`, with column captions updating from `A` to `A=0`, etc. as
+    cells lock). The same shared secondary board also allows 3-grid `[2U][2E][2L]` /
+    `[2U][2E][2L']` (`secondary` = shared `[2E]/[2U]`, `tertiary` = `[2L]/[2L']`).
+
+    Returns False when `[2E]` is absent, when `[2E^]` (2-to-2) or `[2I]` is active,
+    when an explicit 3rd grid is provided for `[2U]` without a liar rule, or when the
+    `[2E]` cipher dimensions cannot cover all primary columns (e.g. `3x3` `[2E][2M]`
+    on a `5x5` board).
+    """
+    rset = rules if rules is not None else set(game_state.hud.rules)
+    if RuleId.R2U not in rset or RuleId.R2E not in rset:
+        return False
+    if RuleId.R2E_CARET in rset or RuleId.R2I in rset:
+        return False
+    has_liar = RuleId.R2L in rset or RuleId.R2L_PRIME in rset
+    if not has_liar and game_state.tertiary_board is not None:
+        return False
+    board = game_state.board
+    if board is None:
+        return False
+    sec = game_state.secondary_board
+    if sec is not None:
+        return sec.cols == board.cols and board.cols <= sec.rows <= board.rows + 1
+    k = 3 if RuleId.R2M in rset else (5 if RuleId.R2X in rset else board.rows)
+    return k == board.cols and board.cols <= k <= board.rows + 1
+
+
 class Unbalanced2UConstraint(RuleConstraint):
     """Each primary board column contains a pairwise distinct number of mines.
 
-    Couples primary column mine counts with the secondary (or tertiary, when
-    stacked with a secondary-board clue rule) tracking matrix (`row = mine_count`,
-    `col = column_index`).
+    Couples primary column mine counts with the secondary tracking matrix
+    (standalone `[2U]` or shared with `[2E]` in `[2U][2E]` / `[2U][2E][2L]`),
+    or with the tertiary tracking matrix when stacked with an incompatible
+    secondary-board clue rule (`[2L]`, `[2L']`, `[2I]`, `[2E^]`, etc.).
+    Matrix layout: `row = mine_count`, `col = column_index`.
     """
 
     rule_id = RuleId.R2U

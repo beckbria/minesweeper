@@ -83,7 +83,10 @@ from mv_solver.solver.rules.product_2p import (
 from mv_solver.solver.rules.segment_2s import Segment2SConstraint, SegmentPrime2SConstraint
 from mv_solver.solver.rules.selfref_2eprime import SelfReferential2EPrimeConstraint
 from mv_solver.solver.rules.triplet_2t import Triplet2TConstraint
-from mv_solver.solver.rules.unbalanced_2u import Unbalanced2UConstraint
+from mv_solver.solver.rules.unbalanced_2u import (
+    Unbalanced2UConstraint,
+    unbalanced_uses_shared_secondary,
+)
 from mv_solver.solver.rules.vanilla import GlobalMineCountConstraint, VanillaClueConstraint
 from mv_solver.solver.rules.zerosum_2z import ZeroSum2ZConstraint
 
@@ -618,6 +621,9 @@ def _build_mv2_hash_constraints(
                 elif rset in linear_2e_rsets:
                     linear_2e_coords.add((r, c))
                     continue
+            elif e_extra is not None and rset in linear_2e_rsets:
+                linear_2e_coords.add((r, c))
+                continue
             by_rset[rset].add((r, c))
 
     def _rset_priority(rset: frozenset[RuleId]) -> tuple[int, tuple[str, ...]]:
@@ -1106,18 +1112,23 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
         if RuleId.R2Z in active_rules:
             constraints.append(ZeroSum2ZConstraint(rows, cols, _colored_mask(game_state)))
         if RuleId.R2U in active_rules:
-            clue_sec_count = sum(
-                1
-                for grp in (
-                    (RuleId.R2E, RuleId.R2E_CARET, RuleId.R2I),
-                    (RuleId.R2L, RuleId.R2L_PRIME),
+            if unbalanced_uses_shared_secondary(game_state, active_rules):
+                constraints.append(Unbalanced2UConstraint(game_state, use_tertiary=False))
+            else:
+                clue_sec_count = sum(
+                    1
+                    for grp in (
+                        (RuleId.R2E, RuleId.R2E_CARET, RuleId.R2I),
+                        (RuleId.R2L, RuleId.R2L_PRIME),
+                    )
+                    if any(r in active_rules for r in grp)
                 )
-                if any(r in active_rules for r in grp)
-            )
-            if clue_sec_count > 1:
-                raise UnsupportedRuleError(
-                    "Combining [2U] with two other tracking-board rules (4 grids) is not supported."
+                if clue_sec_count > 1:
+                    raise UnsupportedRuleError(
+                        "Combining [2U] with two other tracking-board rules (4 grids) is not supported."
+                    )
+                constraints.append(
+                    Unbalanced2UConstraint(game_state, use_tertiary=clue_sec_count == 1)
                 )
-            constraints.append(Unbalanced2UConstraint(game_state, use_tertiary=clue_sec_count == 1))
 
     return constraints

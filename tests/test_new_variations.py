@@ -259,6 +259,142 @@ class TestNewRuleIllustrations(unittest.TestCase):
                 st.assign_sec(r * 5 + c, MINE if (r, c) in locked else SAFE)
         self.assertTrue(cons.check_complete(st))
 
+    def test_2u_2e_shared_secondary_regression_5x10_10_23(self) -> None:
+        """Regression for reported [2U][2E]5x10-10-23: [2U] and [2E] share one 5x5 secondary board."""
+        def _parse_pri(lines: list[str]) -> Board:
+            cells = []
+            for r, line in enumerate(lines):
+                row = []
+                for c, tok in enumerate(line.split()):
+                    if tok == ".":
+                        row.append(Cell(r, c, CellState.UNREVEALED))
+                    elif tok == "F":
+                        row.append(Cell(r, c, CellState.FLAG))
+                    elif tok == "?":
+                        row.append(Cell(r, c, CellState.HIDDEN_CLUE, raw_text="?"))
+                    elif tok.isdigit():
+                        row.append(Cell(r, c, CellState.CLUE, clue_value=int(tok), raw_text=tok))
+                    else:
+                        row.append(Cell(r, c, CellState.CLUE, clue_letter=tok, raw_text=tok))
+                cells.append(row)
+            return Board(5, 5, cells)
+
+        def _parse_sec(lines: list[str]) -> Board:
+            cells = []
+            for r, line in enumerate(lines):
+                row = []
+                for c, tok in enumerate(line.split()):
+                    if tok == ".":
+                        row.append(Cell(r, c, CellState.SECONDARY_UNDECIDED))
+                    elif tok == "O":
+                        row.append(Cell(r, c, CellState.SECONDARY_LOCKED, raw_text="O"))
+                    else:
+                        row.append(Cell(r, c, CellState.SECONDARY_REJECTED, raw_text="X"))
+                cells.append(row)
+            return Board(5, 5, cells)
+
+        engine = SolverEngine()
+
+        # Exact stuck state from report: all 5 letters locked (A=0, B=3, C=2, D=1, E=4)
+        final_gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2U, RuleId.R2E],
+                total_mines=10,
+                remaining_mines=3,
+                remaining_cells=6,
+            ),
+            board=_parse_pri(
+                [
+                    ".  F  .  .  F",
+                    "?  F  ?  ?  F",
+                    "2  .  2  ?  F",
+                    "?  .  2  ?  F",
+                    ".  2  F  2  1",
+                ]
+            ),
+            secondary_board=_parse_sec(
+                [
+                    "O  X  X  X  X",
+                    "X  X  X  O  X",
+                    "X  X  O  X  X",
+                    "X  O  X  X  X",
+                    "X  X  X  X  O",
+                ]
+            ),
+        )
+        self.assertEqual(engine._tracking_layout(final_gs), (RuleId.R2E, None))
+        final_moves = engine.find_forced_moves(final_gs, find_all=True)
+        pri_rev = {
+            (m.row, m.col)
+            for m in final_moves
+            if m.board_target == "primary" and m.action == Action.REVEAL
+        }
+        pri_flg = {
+            (m.row, m.col)
+            for m in final_moves
+            if m.board_target == "primary" and m.action == Action.FLAG
+        }
+        self.assertEqual(pri_rev, {(0, 0), (2, 1), (4, 0)})
+        self.assertEqual(pri_flg, {(0, 2), (0, 3), (3, 1)})
+
+        # Initial board from report: shared secondary immediately proves the full cipher and 14 primary cells
+        init_gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2U, RuleId.R2E],
+                total_mines=10,
+                remaining_mines=10,
+                remaining_cells=18,
+            ),
+            board=_parse_pri(
+                [
+                    ".  .  .  .  .",
+                    "?  .  ?  .  .",
+                    "C  .  .  .  .",
+                    "?  .  C  .  .",
+                    ".  .  .  C  D",
+                ]
+            ),
+            secondary_board=_parse_sec(
+                [
+                    ".  .  .  .  .",
+                    ".  .  .  .  .",
+                    ".  .  .  .  .",
+                    "X  .  .  .  .",
+                    "X  .  X  .  .",
+                ]
+            ),
+        )
+        init_moves = engine.find_forced_moves(init_gs, find_all=True)
+        true_mines = {
+            (0, 1), (1, 1), (3, 1),
+            (0, 2), (4, 2),
+            (0, 3),
+            (0, 4), (1, 4), (2, 4), (3, 4),
+        }
+        true_locks = {(0, 0), (3, 1), (2, 2), (1, 3), (4, 4)}
+        sec_locks = {
+            (m.row, m.col)
+            for m in init_moves
+            if m.board_target == "secondary" and m.action == Action.SECONDARY_LOCK
+        }
+        self.assertEqual(sec_locks, true_locks)
+        for mv in init_moves:
+            if mv.board_target == "primary":
+                if mv.action == Action.FLAG:
+                    self.assertIn((mv.row, mv.col), true_mines)
+                else:
+                    self.assertNotIn((mv.row, mv.col), true_mines)
+            else:
+                self.assertEqual(mv.board_target, "secondary")
+                if mv.action == Action.SECONDARY_LOCK:
+                    self.assertIn((mv.row, mv.col), true_locks)
+                else:
+                    self.assertNotIn((mv.row, mv.col), true_locks)
+
 
 class TestNewVariationScreenshots(unittest.TestCase):
     """Verify exact forced moves and refutation soundness on all 4 real board screenshots."""
@@ -689,8 +825,15 @@ class TestBiregular2AndNewRulesFuzzSoundness(unittest.TestCase):
                         else:
                             self.assertNotIn((mv.row, mv.col), non_liars)
 
-        # 2. [2U] (5x5 and 5x4 rectangular) + 3-grid [2U][2E]
-        for rows, cols, with_2e in ((5, 5, False), (5, 4, False), (5, 5, True)):
+        # 2. [2U] (5x5 and 5x4 rectangular), 2-grid shared-secondary [2U][2E],
+        #    3-grid [2U][2L], and 3-grid shared-secondary [2U][2E][2L]
+        for rows, cols, mode in (
+            (5, 5, "2u"),
+            (5, 4, "2u"),
+            (5, 5, "2u2e"),
+            (5, 5, "2u2l"),
+            (5, 5, "2u2e2l"),
+        ):
             for _ in range(8):
                 col_counts = self.rng.sample(
                     list(range(cols if rows == cols else rows + 1)), cols
@@ -699,16 +842,26 @@ class TestBiregular2AndNewRulesFuzzSoundness(unittest.TestCase):
                 for c, cnt in enumerate(col_counts):
                     for r in self.rng.sample(list(range(rows)), cnt):
                         mines.add((r, c))
-                cipher = list(range(rows))
-                self.rng.shuffle(cipher)
+                # In MV2 [2U][2E], the cipher letters A.. equal the column mine counts
+                cipher = list(col_counts)
                 d2l = {d: chr(ord("A") + l) for l, d in enumerate(cipher)}
+                has_2e = "2e" in mode
+                has_2l = "2l" in mode
+                liar_perm = list(range(cols))
+                self.rng.shuffle(liar_perm)
+                liars = {(r, liar_perm[r]) for r in range(rows)} if has_2l else set()
+                if has_2l and (liars & mines):
+                    continue
                 safe_pool = [
                     (r, c) for r in range(rows) for c in range(cols) if (r, c) not in mines
                 ]
-                if with_2e and any(_count8(mines, rows, cols, r, c) >= rows for r, c in safe_pool):
+                if has_2e and not has_2l and any(
+                    _count8(mines, rows, cols, r, c) >= rows for r, c in safe_pool
+                ):
                     continue
                 rev = set(self.rng.sample(safe_pool, min(len(safe_pool), self.rng.randint(5, 10))))
                 pcells = []
+                bad_clue = False
                 for r in range(rows):
                     row = []
                     for c in range(cols):
@@ -716,22 +869,45 @@ class TestBiregular2AndNewRulesFuzzSoundness(unittest.TestCase):
                             row.append(Cell(r, c, CellState.UNREVEALED))
                         else:
                             cnt = _count8(mines, rows, cols, r, c)
-                            if with_2e:
-                                let = d2l[cnt]
+                            if (r, c) in liars:
+                                opts = [v for v in (cnt - 1, cnt + 1) if 0 <= v < (rows if has_2e else 9)]
+                                if not opts:
+                                    bad_clue = True
+                                    break
+                                disp = self.rng.choice(opts)
+                            else:
+                                disp = cnt
+                            if has_2e:
+                                if disp >= rows:
+                                    bad_clue = True
+                                    break
+                                let = d2l[disp]
                                 row.append(Cell(r, c, CellState.CLUE, clue_letter=let, raw_text=let))
                             else:
-                                row.append(Cell(r, c, CellState.CLUE, clue_value=cnt, raw_text=str(cnt)))
+                                row.append(Cell(r, c, CellState.CLUE, clue_value=disp, raw_text=str(disp)))
+                    if bad_clue:
+                        break
                     pcells.append(row)
+                if bad_clue:
+                    continue
                 u_rows = cols if rows == cols else rows + 1
                 u_board = _make_sec_board(u_rows, cols)
-                if with_2e:
-                    rules = [RuleId.R2E, RuleId.R2U]
-                    sec_b = _make_sec_board(rows, rows)
-                    tert_b: Board | None = u_board
-                else:
+                if mode == "2u":
                     rules = [RuleId.R2U]
                     sec_b = u_board
+                    tert_b: Board | None = None
+                elif mode == "2u2e":
+                    rules = [RuleId.R2E, RuleId.R2U]
+                    sec_b = u_board
                     tert_b = None
+                elif mode == "2u2l":
+                    rules = [RuleId.R2L, RuleId.R2U]
+                    sec_b = _make_sec_board(rows, cols)
+                    tert_b = u_board
+                else:  # 2u2e2l
+                    rules = [RuleId.R2E, RuleId.R2L, RuleId.R2U]
+                    sec_b = u_board
+                    tert_b = _make_sec_board(rows, cols)
                 gs = GameState(
                     status=GameStatus.PLAYING,
                     dialog=DialogInfo(),
@@ -747,7 +923,6 @@ class TestBiregular2AndNewRulesFuzzSoundness(unittest.TestCase):
                 )
                 moves = self.solver.find_forced_moves(gs, find_all=True, node_limit=20_000)
                 true_u = {(col_counts[c], c) for c in range(cols)}
-                true_e = {(cipher[l], l) for l in range(rows)}
                 for mv in moves:
                     if mv.board_target == "primary":
                         if mv.action == Action.FLAG:
@@ -755,16 +930,17 @@ class TestBiregular2AndNewRulesFuzzSoundness(unittest.TestCase):
                         else:
                             self.assertNotIn((mv.row, mv.col), mines)
                     elif mv.board_target == "secondary":
-                        truth = true_e if with_2e else true_u
+                        truth = liars if mode == "2u2l" else true_u
                         if mv.action == Action.SECONDARY_LOCK:
                             self.assertIn((mv.row, mv.col), truth)
                         else:
                             self.assertNotIn((mv.row, mv.col), truth)
                     else:
+                        truth = true_u if mode == "2u2l" else liars
                         if mv.action == Action.SECONDARY_LOCK:
-                            self.assertIn((mv.row, mv.col), true_u)
+                            self.assertIn((mv.row, mv.col), truth)
                         else:
-                            self.assertNotIn((mv.row, mv.col), true_u)
+                            self.assertNotIn((mv.row, mv.col), truth)
 
         # 3. 3-grid [2EL&] variants ([2E][2L], [2E^][2L], [2E][2L'], [2E][2L][2D])
         for e_rule, l_rule, extra in (

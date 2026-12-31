@@ -17,6 +17,7 @@ from mv_solver.solver.base import (
     UnsatisfiableBoardError,
 )
 from mv_solver.solver.rules import build_constraints
+from mv_solver.solver.rules.unbalanced_2u import unbalanced_uses_shared_secondary
 from mv_solver.solver.symmetry import compute_coupled_symmetries
 
 
@@ -45,6 +46,8 @@ class SolverEngine:
             return (e_rule or RuleId.R2I, l_rule)
         clue_sec = e_rule or l_rule or (RuleId.R2I if has_2i else None)
         if clue_sec is not None:
+            if has_2u and unbalanced_uses_shared_secondary(game_state, rset):
+                return (clue_sec, None)
             return (clue_sec, RuleId.R2U if has_2u else None)
         if has_2u:
             return (RuleId.R2U, None)

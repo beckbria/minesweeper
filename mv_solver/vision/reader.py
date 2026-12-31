@@ -49,6 +49,16 @@ def _orient_three_grids(
             return tert_grid, sec_grid
         return sec_grid, tert_grid
 
+    if has_unbal and has_enc:
+        # Non-shared 3-grid [2E][2U] (e.g. 3x3 [2E][2M] or 5x5 [2E][2X] next to wider [2U])
+        if RuleId.R2M in rules:
+            if (tert_grid.rows, tert_grid.cols) == (3, 3) and (sec_grid.rows, sec_grid.cols) != (3, 3):
+                return tert_grid, sec_grid
+        elif RuleId.R2X in rules:
+            if (tert_grid.rows, tert_grid.cols) == (5, 5) and (sec_grid.rows, sec_grid.cols) != (5, 5):
+                return tert_grid, sec_grid
+        return sec_grid, tert_grid
+
     return sec_grid, tert_grid
 
 

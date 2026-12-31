@@ -11,10 +11,18 @@ See [DESIGN.md](DESIGN.md) for the complete architecture and rule specifications
 
 ## Installation (Windows / Linux)
 
+The solver only requires **Python 3.10+** and **Pillow** (no `pywin32`, Tesseract, or extra GUI packages to `pip install` — `tkinter` is bundled with standard Python):
+
 ```bash
 pip install -r requirements.txt
 pip install -e .
 ```
+
+> **Windows note:** Install Python from [python.org](https://www.python.org/downloads/windows/) (or `winget install Python.Python.3.12`) and make sure **"tcl/tk and IDLE"** is checked in the installer if you plan to use the GUI. You can verify `tkinter` works with:
+>
+> ```cmd
+> python -m tkinter
+> ```
 
 ## CLI Usage
 
@@ -81,6 +89,30 @@ mv-solver gui
 # or (console-less script installed via pip)
 mv-solver-gui
 ```
+
+### Troubleshooting `TclError: Can't find a usable init.tcl`
+
+`tkinter` is part of the Python standard library and cannot be installed via `pip`. If `python -m mv_solver.gui` (or `python -m tkinter`) fails with `Can't find a usable init.tcl`:
+
+1. **Conflicting `TCL_LIBRARY` / `TK_LIBRARY` environment variables** — Third-party software (such as CSR BlueSuite, Ruby, Git/MSYS, or older Tcl installations) can set `TCL_LIBRARY` / `TK_LIBRARY` globally and override Python's bundled Tcl/Tk.
+   - Check them in **Command Prompt**:
+     ```cmd
+     echo %TCL_LIBRARY%
+     echo %TK_LIBRARY%
+     ```
+   - Clear them temporarily for the current terminal and re-run:
+     ```cmd
+     set TCL_LIBRARY=
+     set TK_LIBRARY=
+     python -m mv_solver.gui
+     ```
+     Or in **PowerShell**:
+     ```powershell
+     Remove-Item Env:TCL_LIBRARY, Env:TK_LIBRARY -ErrorAction SilentlyContinue
+     python -m mv_solver.gui
+     ```
+   - To fix permanently, remove `TCL_LIBRARY` and `TK_LIBRARY` in **Windows Settings → System → About → Advanced system settings → Environment Variables**.
+2. **Missing or broken Tcl/Tk in Microsoft Store Python / virtualenv** — If clearing those variables does not help, install the official [python.org](https://www.python.org/downloads/windows/) build (or `winget install Python.Python.3.12`) with **"tcl/tk and IDLE"** enabled (or open **Installed Apps → Python → Modify** to add it), then re-run `pip install -r requirements.txt` and `pip install -e .`.
 
 ## Running Tests
 

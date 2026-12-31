@@ -20,6 +20,7 @@ OUT_PATH = ROOT / "mv_solver" / "vision" / "glyph_templates.json"
 
 sys.path.insert(0, str(ROOT))
 from mv_solver.vision.board_detector import detect_grids as mv_detect_grids
+from mv_solver.vision.cell_classifier import _extract_hash_subscript_and_main
 
 TEMPLATE_SIZE = 16
 
@@ -874,9 +875,10 @@ def extract_hash_subscript_crop(
     x0, x1 = xs[c], xs[c + 1]
     y0, y1 = ys[r], ys[r + 1]
     cw, ch = x1 - x0, y1 - y0
-    pad_x = max(3, int(cw * 0.05))
+    pad_left = max(3, int(cw * 0.05))
+    pad_right = max(2, int(cw * 0.02))
     pad_y = max(3, int(ch * 0.05))
-    crop = im.crop((x0 + pad_x, y0 + pad_y, x1 - pad_x, y1 - pad_y)).convert("L")
+    crop = im.crop((x0 + pad_left, y0 + pad_y, x1 - pad_right, y1 - pad_y)).convert("L")
     iw, ih = crop.size
     raw = crop.tobytes()
     ring = []
@@ -889,72 +891,14 @@ def extract_hash_subscript_crop(
     ring.sort()
     bg_lum = ring[len(ring) // 4]
     denom = max(1, 255 - bg_lum)
-    fg = [
+    fg = bytes(
         min(255, int((v - bg_lum) * 255 / denom)) if v > bg_lum + 35 else 0
         for v in raw
-    ]
-    sx0, sy0 = int(iw * 0.66), int(ih * 0.755)
-    sw, sh = iw - sx0, ih - sy0
-    leak_y_end = int(ih * 0.785)
-    sub_mask = [1 if fg[(sy0 + y) * iw + (sx0 + x)] > 30 else 0 for y in range(sh) for x in range(sw)]
-    for y in range(min(sh, max(0, leak_y_end - sy0))):
-        gy = sy0 + y
-        if fg[gy * iw + sx0 - 1] > 30 or fg[gy * iw + sx0] > 30:
-            row_off = y * sw
-            x = 0
-            while x < sw and sub_mask[row_off + x]:
-                sub_mask[row_off + x] = 0
-                x += 1
-    vis = [0] * (sw * sh)
-    keep_boxes: list[tuple[int, int, int, int]] = []
-    all_comps: list[tuple[int, int, int, int, int]] = []
-    for idx in range(sw * sh):
-        if sub_mask[idx] and not vis[idx]:
-            st = [idx]
-            vis[idx] = 1
-            mnx, mny, mxx, mxy, area = sw, sh, -1, -1, 0
-            while st:
-                cur = st.pop()
-                area += 1
-                py, px = divmod(cur, sw)
-                if px < mnx:
-                    mnx = px
-                if px > mxx:
-                    mxx = px
-                if py < mny:
-                    mny = py
-                if py > mxy:
-                    mxy = py
-                for dy in (-1, 0, 1):
-                    for dx in (-1, 0, 1):
-                        nx, ny = px + dx, py + dy
-                        if 0 <= nx < sw and 0 <= ny < sh:
-                            ni = ny * sw + nx
-                            if sub_mask[ni] and not vis[ni]:
-                                vis[ni] = 1
-                                st.append(ni)
-            if area >= 6:
-                all_comps.append((mnx, mny, mxx + 1, mxy + 1, area))
-                if sy0 + mxy + 1 >= ih * 0.88:
-                    keep_boxes.append((mnx, mny, mxx + 1, mxy + 1))
-    if not keep_boxes and all_comps:
-        best = max(all_comps, key=lambda t: t[4])
-        keep_boxes.append(best[:4])
-    if not keep_boxes:
+    )
+    sub_crop, _ = _extract_hash_subscript_and_main(Image.frombytes("L", (iw, ih), fg))
+    if sub_crop is None:
         raise ValueError(f"No subscript found in cell ({r}, {c})")
-    bx0 = sx0 + min(b[0] for b in keep_boxes)
-    by0 = sy0 + min(b[1] for b in keep_boxes)
-    bx1 = sx0 + max(b[2] for b in keep_boxes)
-    by1 = sy0 + max(b[3] for b in keep_boxes)
-    sub_buf = bytearray((bx1 - bx0) * (by1 - by0))
-    for gy in range(by0, by1):
-        my = gy - sy0
-        dst = (gy - by0) * (bx1 - bx0)
-        for gx in range(bx0, bx1):
-            mx = gx - sx0
-            if sub_mask[my * sw + mx]:
-                sub_buf[dst + (gx - bx0)] = fg[gy * iw + gx]
-    return Image.frombytes("L", (bx1 - bx0, by1 - by0), bytes(sub_buf))
+    return sub_crop
 
 
 def extract_hash_subscript_templates() -> dict[str, dict]:
@@ -1024,7 +968,7 @@ def main() -> None:
     for k, v in sorted(board_letters.items()):
         print(f"  letter[{k!r}]: samples={v['samples']} aspect={v['aspect']} holes={v['holes']}")
     for k, v in sorted(hash_subscripts.items()):
-        print(f"  hash_sub[{k!r}]: samples={v['samples']} aspect={v['aspect']} holes={v['holes']}")
+        print(f"  hash_sub[{k!r}]: samples={v.get('samples')} aspect={v['aspect']} holes={v['holes']}")
 
 
 if __name__ == "__main__":

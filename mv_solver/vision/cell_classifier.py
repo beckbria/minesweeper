@@ -651,7 +651,7 @@ def _parse_hash_subscript_rules(sub_crop: Image.Image) -> tuple[tuple[RuleId, ..
 
     # Candidate 0: whole-crop single-letter match (prevents thin 720p strokes like
     # 'M'/'W' from over-splitting when the subscript is a single letter).
-    if sub_w / max(1, sub_h) <= 1.65:
+    if sub_w / max(1, sub_h) <= 1.75:
         w_ch, w_sc = recognize_hash_subscript(sub_crop)
         last_label = w_ch
         if w_ch and w_sc > 0.35 and w_ch in VALID_RULE_CODES:
@@ -664,9 +664,9 @@ def _parse_hash_subscript_rules(sub_crop: Image.Image) -> tuple[tuple[RuleId, ..
         boxes = [b for b in raw_boxes if (b[3] - b[1]) >= min_box_h]
         if not boxes or len(boxes) > 5:
             continue
-        # If any box is much wider than the widest single subscript letter ('W' ~1.43),
+        # If any box is much wider than the widest single subscript letter ('W' ~1.57),
         # adjacent letters are likely merged; prefer a higher split threshold if possible.
-        has_wide = any((b[2] - b[0]) / max(1, sub_h) > 1.75 for b in boxes)
+        has_wide = any((b[2] - b[0]) / max(1, sub_h) > 1.90 for b in boxes)
 
         parsed: list[RuleId] = []
         scores: list[float] = []
@@ -948,28 +948,35 @@ def _classify_cell(
         rid in rules
         for rid in (RuleId.HASH, RuleId.W, RuleId.E_PRIME, RuleId.E, RuleId.M)
     )
-    if is_tight_mv1:
-        pad_x = max(3, int(rect.w * 0.05))
+    if is_hash:
+        # Preserve right-edge subscript strokes (`W` right arm and prime `'`)
+        # while still trimming the 1-2px right cell border.
+        pad_left = max(3, int(rect.w * 0.05))
+        pad_right = max(2, int(rect.w * 0.02))
+        pad_y = max(3, int(rect.h * 0.05))
+    elif is_tight_mv1:
+        pad_left = pad_right = max(3, int(rect.w * 0.05))
         pad_y = max(3, int(rect.h * 0.05))
     elif is_2p and is_2l:
-        pad_x = max(2, int(rect.w * 0.04))
+        pad_left = pad_right = max(2, int(rect.w * 0.04))
         pad_y = max(2, int(rect.h * 0.06))
     elif is_2p:
-        pad_x = max(2, int(rect.w * 0.04))
+        pad_left = pad_right = max(2, int(rect.w * 0.04))
         pad_y = max(2, int(rect.h * 0.08))
     elif is_2l or (is_2x and is_2e):
-        pad_x = max(2, int(rect.w * 0.06))
+        pad_left = pad_right = max(2, int(rect.w * 0.06))
         pad_y = max(2, int(rect.h * 0.06))
     else:
-        pad_x = max(2, int(rect.w * 0.11))
+        pad_left = pad_right = max(2, int(rect.w * 0.11))
         pad_y = max(2, int(rect.h * 0.11))
     # At lower resolutions (e.g. 1280x720), small fractional padding can touch the
     # anti-aliased grid border line; ensure at least 3px inset when cell is wide enough.
     if (is_2p or is_2l or (is_2x and is_2e)) and rect.w >= 40:
-        pad_x = max(pad_x, 3)
+        pad_left = max(pad_left, 3)
+        pad_right = max(pad_right, 3)
         pad_y = max(pad_y, 3)
     crop_rgb = rgb_im.crop(
-        (rect.x + pad_x, rect.y + pad_y, rect.x + rect.w - pad_x, rect.y + rect.h - pad_y)
+        (rect.x + pad_left, rect.y + pad_y, rect.x + rect.w - pad_right, rect.y + rect.h - pad_y)
     )
     cw, ch = crop_rgb.size
     if cw <= 2 or ch <= 2:

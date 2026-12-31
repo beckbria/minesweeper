@@ -447,6 +447,98 @@ class TestVisionMV1(unittest.TestCase):
                 self.assertEqual(ctrl_w.wall_lengths, (1, 1, 1))
                 self.assertEqual(ctrl_w.raw_text, "1 1 1_W")
 
+    def test_hash_w_prime_and_flush_right_w_unclipped(self) -> None:
+        """Regression for [#'][@c]5x5-10-8130: standalone `W'` and flush-right `W` must both match unclipped `W`."""
+        from PIL import ImageDraw
+        from mv_solver.models import GridGeometry
+        from mv_solver.vision.cell_classifier import classify_board
+        from mv_solver.vision.glyphs import get_glyph_bank
+
+        bank = get_glyph_bank()
+        sub_map = {t.char: t for t in bank.hash_subscripts}
+        dig_map = {t.char: t for t in bank.board}
+        # Unclipped W template must preserve the full width/right arm (aspect ~1.57, not clipped ~1.43)
+        self.assertGreaterEqual(sub_map["W"].aspect, 1.50)
+
+        def render_tmpl(tmpl, w: int, h: int) -> Image.Image:
+            raw = bytes(min(255, max(0, int(round(v * 255)))) for v in tmpl.norm_vec)
+            return Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+
+        def paste_gray(dst: Image.Image, src: Image.Image, gx: int, gy: int) -> None:
+            for py in range(src.size[1]):
+                for px in range(src.size[0]):
+                    v = src.getpixel((px, py))
+                    if v > 35:
+                        cur = dst.getpixel((gx + px, gy + py))[0]
+                        nv = max(cur, v)
+                        dst.putpixel((gx + px, gy + py), (nv, nv, nv))
+
+        for cell_sz in (120, 50):
+            with self.subTest(cell_sz=cell_sz):
+                rows, cols = 1, 2
+                im = Image.new("RGB", (cols * cell_sz + 40, rows * cell_sz + 40), (0, 0, 0))
+                draw = ImageDraw.Draw(im)
+                ox, oy = 20, 20
+                xs = [ox + c * cell_sz for c in range(cols + 1)]
+                ys = [oy + r * cell_sz for r in range(rows + 1)]
+                for x in xs:
+                    draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+                for y in ys:
+                    draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+                s = cell_sz / 100.0
+                # Col 0: `2_W'` with prime mark flush near the right border (3px inset)
+                x0, y0 = xs[0], ys[0]
+                paste_gray(
+                    im,
+                    render_tmpl(dig_map["2"], max(14, int(round(36 * s))), max(18, int(round(46 * s)))),
+                    x0 + int(round(28 * s)),
+                    y0 + int(round(24 * s)),
+                )
+                sub_h = max(10, int(round(21 * s)))
+                sub_w = max(15, int(round(sub_h * sub_map["W"].aspect)))
+                prime_x = x0 + cell_sz - max(3, int(round(4 * s)))
+                draw.line(
+                    [(prime_x, y0 + cell_sz - int(round(3 * s)) - sub_h), (prime_x, y0 + cell_sz - int(round(3 * s)) - sub_h + max(4, int(round(7 * s))))],
+                    fill=(255, 255, 255),
+                    width=max(1, int(round(2 * s))),
+                )
+                paste_gray(
+                    im,
+                    render_tmpl(sub_map["W"], sub_w, sub_h),
+                    prime_x - max(2, int(round(4 * s))) - sub_w,
+                    y0 + cell_sz - int(round(3 * s)) - sub_h,
+                )
+
+                # Col 1: `1 1_W` with `W` flush near the right border (3px inset)
+                x0, y0 = xs[1], ys[0]
+                dw, dh = max(8, int(round(18 * s))), max(14, int(round(34 * s)))
+                one = render_tmpl(dig_map["1"], dw, dh)
+                paste_gray(im, one, x0 + int(round(20 * s)), y0 + int(round(26 * s)))
+                paste_gray(im, one, x0 + int(round(48 * s)), y0 + int(round(26 * s)))
+                paste_gray(
+                    im,
+                    render_tmpl(sub_map["W"], sub_w, sub_h),
+                    x0 + cell_sz - max(3, int(round(3 * s))) - sub_w,
+                    y0 + cell_sz - int(round(3 * s)) - sub_h,
+                )
+
+                grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+                board = classify_board(im, grid, has_coloring=False, rules=[RuleId.HASH])
+                self.assertEqual(board.count_state(CellState.UNKNOWN), 0)
+                c0 = board.cell(0, 0)
+                self.assertEqual(c0.state, CellState.CLUE)
+                self.assertEqual(c0.clue_value, 2)
+                self.assertEqual(c0.cell_rule, RuleId.W_PRIME)
+                self.assertEqual(c0.raw_text, "2_W'")
+                c1 = board.cell(0, 1)
+                self.assertEqual(c1.state, CellState.CLUE)
+                self.assertEqual(c1.wall_lengths, (1, 1))
+                self.assertEqual(c1.cell_rule, RuleId.W)
+                self.assertEqual(c1.raw_text, "1 1_W")
+
 
 if __name__ == "__main__":
     unittest.main()

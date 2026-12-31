@@ -15,9 +15,11 @@ from mv_solver.models import (
     HudInfo,
     RuleId,
 )
-from mv_solver.solver.base import MINE, SAFE, UNKNOWN
+from mv_solver.solver.base import MINE, SAFE, UNKNOWN, SolverState
 from mv_solver.solver.engine import SolverEngine
 from mv_solver.solver.rules.bijection import choose_liar_clue_branch
+from mv_solver.solver.rules.group_2g import DualDConstraint, Group2GConstraint, GroupPrime2GConstraint
+from mv_solver.solver.rules.mv1_snake import SnakeSConstraint
 
 
 def _make_sec_board(
@@ -231,6 +233,95 @@ class TestFinding1LiarBranchingAndMRV(unittest.TestCase):
                 )
             self.assertFalse(to2)
             self.assertIsNone(w2, f"Move {mv} was not actually forced!")
+
+
+class TestFinding2SnakeTarjanAndGroupBitmasks(unittest.TestCase):
+    def test_snake_is_expensive_and_tarjan_finds_all_articulation_bridges(self) -> None:
+        cons = SnakeSConstraint(5, 5)
+        self.assertTrue(cons.is_expensive)
+        # Two mine segments at (0, 0) and (4, 4), separated by a narrow corridor through (2, 2)
+        st = SolverState(5, 5, total_mines=9)
+        st.assign(0, MINE)  # (0, 0)
+        st.assign(24, MINE)  # (4, 4)
+        # Wall off row 2 except (2, 2), and wall off (2, 0), (2, 1), (2, 3), (2, 4)
+        for c in (0, 1, 3, 4):
+            st.assign(2 * 5 + c, SAFE)
+        ok = cons.propagate(st)
+        self.assertTrue(ok)
+        # (2, 2) is the sole cut vertex separating (0,0) and (4,4) -> must be forced MINE
+        self.assertEqual(st.vals[2 * 5 + 2], MINE)
+        # Also (1, 2) and (3, 2) are articulation points on the bridge!
+        self.assertEqual(st.vals[1 * 5 + 2], MINE)
+        self.assertEqual(st.vals[3 * 5 + 2], MINE)
+
+    def test_snake_cycle_detection_and_8x8_solve(self) -> None:
+        cons = SnakeSConstraint(4, 4)
+        # 2x2 cycle of mines must fail immediately
+        st = SolverState(4, 4, total_mines=4)
+        for idx in (0, 1, 4, 5):
+            st.assign(idx, MINE)
+        self.assertFalse(cons.propagate(st))
+        self.assertFalse(cons.check_complete(st))
+
+        # 3-cell L-shape: closing the 4th corner (1, 1) must be marked SAFE
+        st2 = SolverState(4, 4, total_mines=5)
+        for idx in (0, 1, 4):
+            st2.assign(idx, MINE)
+        self.assertTrue(cons.propagate(st2))
+        self.assertEqual(st2.vals[5], SAFE)
+
+        # Solve an 8x8 [S] board with clues
+        solver = SolverEngine()
+        gs = _make_game_state(
+            6,
+            6,
+            [RuleId.S],
+            total_mines=12,
+            clues={(0, 0): 1, (5, 5): 1, (2, 2): 2},
+        )
+        st3, c3 = solver._init_state(gs)
+        w, to = solver.solve_feasibility_full(st3, c3, node_limit=10_000)
+        self.assertFalse(to)
+        self.assertIsNotNone(w)
+
+    def test_group_bitmask_propagation_2g_2gprime_and_dual(self) -> None:
+        # [2G] exact size 4: merging two size-2 components across (0, 2) would make size 5 > 4 -> SAFE
+        cons4 = Group2GConstraint(4)
+        st = SolverState(4, 5, total_mines=8)
+        for idx in (0, 1, 3, 4):  # (0,0)-(0,1) size 2, (0,3)-(0,4) size 2
+            st.assign(idx, MINE)
+        self.assertTrue(cons4.propagate(st))
+        self.assertEqual(st.vals[2], SAFE)  # (0, 2) cannot merge them
+
+        # Dead pocket of size 3 in [2G] -> all SAFE
+        st2 = SolverState(4, 4, total_mines=4)
+        # Isolate top-left 3 cells {(0,0), (0,1), (1,0)} with SAFE cells at (0,2), (1,1), (2,0)
+        for r, c in ((0, 2), (1, 1), (2, 0)):
+            st2.assign(r * 4 + c, SAFE)
+        self.assertTrue(cons4.propagate(st2))
+        for r, c in ((0, 0), (0, 1), (1, 0)):
+            self.assertEqual(st2.vals[r * 4 + c], SAFE)
+
+        # [2G'] size 3 & [D] size 2 exact pocket fill
+        cons3 = GroupPrime2GConstraint()
+        st3 = SolverState(3, 3, total_mines=3)
+        for r, c in ((0, 2), (1, 1), (2, 0)):
+            st3.assign(r * 3 + c, SAFE)
+        st3.assign(0, MINE)  # (0,0) in pocket of exact size 3 -> fills (0,1) and (1,0)
+        self.assertTrue(cons3.propagate(st3))
+        self.assertEqual(st3.vals[1], MINE)
+        self.assertEqual(st3.vals[3], MINE)
+
+        cons2 = DualDConstraint()
+        st4 = SolverState(3, 3, total_mines=2)
+        st4.assign(0, MINE)
+        st4.assign(1, MINE)
+        self.assertTrue(cons2.propagate(st4))
+        # Completed size-2 group closes orthogonal neighbors (0,2), (1,0), (1,1)
+        self.assertEqual(st4.vals[2], SAFE)
+        self.assertEqual(st4.vals[3], SAFE)
+        self.assertEqual(st4.vals[4], SAFE)
+        self.assertTrue(cons2.check_complete(st4))
 
 
 if __name__ == "__main__":

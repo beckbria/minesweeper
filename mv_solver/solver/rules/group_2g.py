@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from mv_solver.models import RuleId
-from mv_solver.solver.base import MINE, SAFE, UNKNOWN, RuleConstraint, SolverState
+from mv_solver.solver.base import MINE, SAFE, RuleConstraint, SolverState
+from mv_solver.solver.rules.mv1_connectivity import _assign_mask, _mask_to_indices
 
 GROUP_SIZE = 4
 GROUP_PRIME_SIZE = 3
@@ -26,130 +27,118 @@ class Group2GConstraint(RuleConstraint):
         if state.total_mines is not None and state.total_mines % k != 0:
             return False
         n = state.n
-        vals = state.vals
+        if n == 0:
+            return True
+
+        mm = state.mine_mask
+        sm = state.safe_mask
+        all_m = state.all_mask
+        unk_m = all_m ^ mm ^ sm
+        non_safe = all_m ^ sm
         neigh4 = state.neigh4
 
-        # 1. Identify all 4-connected components of MINE cells
+        # 1. Identify all 4-connected components of MINE cells via bitmask flood-fill
+        completed_mask = 0
+        incomplete_mm = 0
         comp_id = [-1] * n
-        comp_sizes: list[int] = []
-        comp_cells_list: list[list[int]] = []
+        inc_comps: list[tuple[int, int]] = []  # (comp_mask, size)
 
-        for i in range(n):
-            if vals[i] == MINE and comp_id[i] == -1:
-                cid = len(comp_sizes)
-                stack = [i]
-                comp_id[i] = cid
-                cells: list[int] = []
-                while stack:
-                    cur = stack.pop()
-                    cells.append(cur)
-                    for nb in neigh4[cur]:
-                        if vals[nb] == MINE and comp_id[nb] == -1:
-                            comp_id[nb] = cid
-                            stack.append(nb)
-                size = len(cells)
-                if size > k:
-                    return False
-                comp_sizes.append(size)
-                comp_cells_list.append(cells)
-
-        # 2. Close completed components (size == k) -> all orthogonal neighbors are SAFE
-        for cid, size in enumerate(comp_sizes):
+        rem = mm
+        while rem:
+            seed = rem & -rem
+            comp_m = state.flood4(seed, rem)
+            rem ^= comp_m
+            size = comp_m.bit_count()
+            if size > k:
+                return False
             if size == k:
-                for cur in comp_cells_list[cid]:
-                    for nb in neigh4[cur]:
-                        if vals[nb] == UNKNOWN:
-                            if not state.assign(nb, SAFE):
-                                return False
+                completed_mask |= comp_m
+            else:
+                cid = len(inc_comps)
+                inc_comps.append((comp_m, size))
+                incomplete_mm |= comp_m
+                cb = comp_m
+                while cb:
+                    lsb = cb & -cb
+                    comp_id[lsb.bit_length() - 1] = cid
+                    cb ^= lsb
+
+        # 2. Close completed components (size == k) -> all orthogonal unknown neighbors are SAFE
+        if completed_mask:
+            close_u = state.expand4(completed_mask) & unk_m
+            if close_u:
+                if not _assign_mask(state, close_u, SAFE):
+                    return False
+                unk_m ^= close_u
+                non_safe ^= close_u
 
         # 3. Forbid any UNKNOWN cell whose orthogonal mine neighbors would merge to > k
-        if comp_sizes:
-            for u in range(n):
-                if vals[u] != UNKNOWN:
-                    continue
+        if len(inc_comps) >= 2:
+            cand_u = state.expand4(incomplete_mm) & unk_m
+            bad_u = 0
+            bits = cand_u
+            while bits:
+                lsb = bits & -bits
+                u = lsb.bit_length() - 1
+                bits ^= lsb
                 adj_sum = 1
-                seen_cids: list[int] = []
+                c0 = -1
+                c1 = -1
+                c2 = -1
                 for nb in neigh4[u]:
                     cid = comp_id[nb]
-                    if cid != -1 and cid not in seen_cids:
-                        seen_cids.append(cid)
-                        adj_sum += comp_sizes[cid]
+                    if cid != -1 and cid != c0 and cid != c1 and cid != c2:
+                        if c0 == -1:
+                            c0 = cid
+                        elif c1 == -1:
+                            c1 = cid
+                        else:
+                            c2 = cid
+                        adj_sum += inc_comps[cid][1]
                 if adj_sum > k:
-                    if not state.assign(u, SAFE):
-                        return False
-
-        # 4. For each incomplete component (size < k), compute reachable MINE|UNKNOWN size
-        #    and forced single-exit growth.
-        for cid, size in enumerate(comp_sizes):
-            if size == k:
-                continue
-            unk_border: list[int] = []
-            seen_b = set()
-            for cur in comp_cells_list[cid]:
-                for nb in neigh4[cur]:
-                    if vals[nb] == UNKNOWN and nb not in seen_b:
-                        seen_b.add(nb)
-                        unk_border.append(nb)
-            if not unk_border:
-                return False
-            if len(unk_border) == 1:
-                if not state.assign(unk_border[0], MINE):
+                    bad_u |= lsb
+            if bad_u:
+                if not _assign_mask(state, bad_u, SAFE):
                     return False
-                # Component grew/merged; return early so next fixpoint pass rebuilds fresh components!
+                unk_m ^= bad_u
+                non_safe ^= bad_u
+
+        # 4. For each incomplete component (size < k), check single-exit growth & reachable pocket size
+        for comp_m, _size in inc_comps:
+            unk_border = state.expand4(comp_m) & unk_m
+            if unk_border == 0:
+                return False
+            if (unk_border & (unk_border - 1)) == 0:
+                if not state.assign(unk_border.bit_length() - 1, MINE):
+                    return False
                 return True
 
-            # Flood-fill reachable non-SAFE cells starting from this component
-            # (Note: incompatible UNKNOWN cells were already marked SAFE in step 3!)
-            visited = [False] * n
-            stack = list(comp_cells_list[cid])
-            for c_idx in stack:
-                visited[c_idx] = True
-            reach: list[int] = []
-            while stack:
-                cur = stack.pop()
-                reach.append(cur)
-                for nb in neigh4[cur]:
-                    if not visited[nb] and vals[nb] != SAFE:
-                        visited[nb] = True
-                        stack.append(nb)
-            if len(reach) < k:
+            reach = state.flood4(comp_m, non_safe)
+            rsz = reach.bit_count()
+            if rsz < k:
                 return False
-            if len(reach) == k:
-                for c_idx in reach:
-                    if vals[c_idx] == UNKNOWN:
-                        if not state.assign(c_idx, MINE):
-                            return False
-                # Component is now complete; return early so next fixpoint pass rebuilds fresh components!
+            if rsz == k:
+                fill_u = reach & unk_m
+                if fill_u and not _assign_mask(state, fill_u, MINE):
+                    return False
                 return True
 
         # 5. Dead-pocket elimination + global packing upper bound
-        p_visited = [False] * n
+        rem = non_safe
         max_packable = 0
-        for i in range(n):
-            if vals[i] != SAFE and not p_visited[i]:
-                stack = [i]
-                p_visited[i] = True
-                pocket: list[int] = []
-                has_mine = False
-                while stack:
-                    cur = stack.pop()
-                    pocket.append(cur)
-                    if vals[cur] == MINE:
-                        has_mine = True
-                    for nb in neigh4[cur]:
-                        if vals[nb] != SAFE and not p_visited[nb]:
-                            p_visited[nb] = True
-                            stack.append(nb)
-                psize = len(pocket)
-                if psize < k:
-                    if has_mine:
-                        return False
-                    for c_idx in pocket:
-                        if vals[c_idx] == UNKNOWN:
-                            if not state.assign(c_idx, SAFE):
-                                return False
-                else:
-                    max_packable += k * (psize // k)
+        while rem:
+            seed = rem & -rem
+            pocket = state.flood4(seed, rem)
+            rem ^= pocket
+            psize = pocket.bit_count()
+            if psize < k:
+                if pocket & mm:
+                    return False
+                dead_u = pocket & unk_m
+                if dead_u and not _assign_mask(state, dead_u, SAFE):
+                    return False
+            else:
+                max_packable += k * (psize // k)
 
         if state.total_mines is not None and max_packable < state.total_mines:
             return False
@@ -158,61 +147,38 @@ class Group2GConstraint(RuleConstraint):
 
     def check_complete(self, state: SolverState) -> bool:
         k = self.group_size
-        n = state.n
-        vals = state.vals
-        neigh4 = state.neigh4
-        visited = [False] * n
-        for i in range(n):
-            if vals[i] == MINE and not visited[i]:
-                stack = [i]
-                visited[i] = True
-                size = 0
-                while stack:
-                    cur = stack.pop()
-                    size += 1
-                    for nb in neigh4[cur]:
-                        if vals[nb] == MINE and not visited[nb]:
-                            visited[nb] = True
-                            stack.append(nb)
-                if size != k:
-                    return False
+        rem = state.mine_mask
+        while rem:
+            seed = rem & -rem
+            comp_m = state.flood4(seed, rem)
+            rem ^= comp_m
+            if comp_m.bit_count() != k:
+                return False
         return True
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         """Prioritize unknowns orthogonally adjacent to incomplete mine groups."""
         k = self.group_size
-        n = state.n
-        vals = state.vals
-        neigh4 = state.neigh4
-        visited = [False] * n
+        mm = state.mine_mask
+        if mm == 0:
+            return []
+        unk_m = state.all_mask ^ mm ^ state.safe_mask
         best_key = (1000, 1000)
-        best_exits: list[int] = []
-        for i in range(n):
-            if vals[i] == MINE and not visited[i]:
-                stack = [i]
-                visited[i] = True
-                cells: list[int] = []
-                while stack:
-                    cur = stack.pop()
-                    cells.append(cur)
-                    for nb in neigh4[cur]:
-                        if vals[nb] == MINE and not visited[nb]:
-                            visited[nb] = True
-                            stack.append(nb)
-                if len(cells) < k:
-                    exits: list[int] = []
-                    seen = set()
-                    for cur in cells:
-                        for nb in neigh4[cur]:
-                            if vals[nb] == UNKNOWN and nb not in seen:
-                                seen.add(nb)
-                                exits.append(nb)
-                    if exits:
-                        key = (len(exits), k - len(cells))
-                        if key < best_key:
-                            best_key = key
-                            best_exits = exits
-        return best_exits
+        best_exits_m = 0
+        rem = mm
+        while rem:
+            seed = rem & -rem
+            comp_m = state.flood4(seed, rem)
+            rem ^= comp_m
+            sz = comp_m.bit_count()
+            if sz < k:
+                exits_m = state.expand4(comp_m) & unk_m
+                if exits_m:
+                    key = (exits_m.bit_count(), k - sz)
+                    if key < best_key:
+                        best_key = key
+                        best_exits_m = exits_m
+        return _mask_to_indices(best_exits_m) if best_exits_m else []
 
 
 class DualDConstraint(Group2GConstraint):

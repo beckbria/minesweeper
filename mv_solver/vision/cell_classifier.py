@@ -2878,7 +2878,7 @@ def tracking_board_rules(
 
 
 def has_dim_secondary_labels(im: Image.Image, grid: GridGeometry) -> bool:
-    """Return True if a tracking grid displays dim `X=N` coordinate tags on undecided cells."""
+    """Return True if a tracking grid displays `X=N` coordinate tags (on undecided or locked `O` cells)."""
     rgb = im.convert("RGB")
     for r in range(grid.rows):
         for c in range(grid.cols):
@@ -2896,23 +2896,66 @@ def has_dim_secondary_labels(im: Image.Image, grid: GridGeometry) -> bool:
                 continue
             raw_rgb = crop.tobytes()
             total_px = cw * ch
-            if sum(
+            yellow_px = sum(
                 1
                 for i in range(0, len(raw_rgb), 3)
                 if raw_rgb[i] > 160 and raw_rgb[i + 1] > 160 and raw_rgb[i + 2] < 70
-            ) > total_px * 0.005:
-                continue
-            raw_l = crop.convert("L").tobytes()
-            ring = sorted(
-                [raw_l[x] for x in range(cw)]
-                + [raw_l[(ch - 1) * cw + x] for x in range(cw)]
-                + [raw_l[y * cw] for y in range(ch)]
-                + [raw_l[y * cw + cw - 1] for y in range(ch)]
             )
-            bg_lum = ring[len(ring) // 2]
+            raw_l = crop.convert("L").tobytes()
+            ring_coords = (
+                [(x, 0) for x in range(cw)]
+                + [(x, ch - 1) for x in range(cw)]
+                + [(0, y) for y in range(ch)]
+                + [(cw - 1, y) for y in range(ch)]
+            )
+            ring_non_yel = []
+            for rx, ry in ring_coords:
+                off = ry * cw + rx
+                off3 = off * 3
+                if not (
+                    raw_rgb[off3] > 160
+                    and raw_rgb[off3 + 1] > 160
+                    and raw_rgb[off3 + 2] < 70
+                ):
+                    ring_non_yel.append(raw_l[off])
+            if ring_non_yel:
+                ring_non_yel.sort()
+                bg_lum = ring_non_yel[len(ring_non_yel) // 2]
+            else:
+                ring = sorted(raw_l[ry * cw + rx] for rx, ry in ring_coords)
+                bg_lum = ring[len(ring) // 2]
             fg_thresh = bg_lum + 30
+
+            if yellow_px > total_px * 0.005:
+                # Locked yellow 'O': [2E]/[2E^]/[2U] draw `X=N` inside the circle,
+                # whereas [2L]/[2L'] draw a hollow yellow ring with an empty interior.
+                cx_f = (cw - 1) / 2.0
+                cy_f = (ch - 1) / 2.0
+                rad2 = (min(cw, ch) * 0.28) ** 2
+                inner_tot = 0
+                inner_fg = 0
+                for y in range(ch):
+                    roff = y * cw
+                    dy = y - cy_f
+                    for x in range(cw):
+                        dx = x - cx_f
+                        if dx * dx + dy * dy <= rad2:
+                            inner_tot += 1
+                            off3 = (roff + x) * 3
+                            if (
+                                not (
+                                    raw_rgb[off3] > 160
+                                    and raw_rgb[off3 + 1] > 160
+                                    and raw_rgb[off3 + 2] < 70
+                                )
+                                and raw_l[roff + x] > fg_thresh
+                            ):
+                                inner_fg += 1
+                if inner_tot > 0 and inner_fg >= max(4, int(inner_tot * 0.04)):
+                    return True
+                continue
+
             fg_cnt = 0
-            peak = 0
             min_x, min_y, max_x, max_y = cw, ch, -1, -1
             for y in range(ch):
                 roff = y * cw
@@ -2920,8 +2963,6 @@ def has_dim_secondary_labels(im: Image.Image, grid: GridGeometry) -> bool:
                     v = raw_l[roff + x]
                     if v > fg_thresh:
                         fg_cnt += 1
-                        if v > peak:
-                            peak = v
                         if x < min_x:
                             min_x = x
                         if x > max_x:
@@ -2930,7 +2971,7 @@ def has_dim_secondary_labels(im: Image.Image, grid: GridGeometry) -> bool:
                             min_y = y
                         if y > max_y:
                             max_y = y
-            if fg_cnt >= total_px * 0.006 and max_x >= min_x and peak <= 165:
+            if fg_cnt >= total_px * 0.006 and max_x >= min_x:
                 rel_w = (max_x - min_x + 1) / cw
                 rel_h = (max_y - min_y + 1) / ch
                 if rel_h <= 0.45 and rel_w >= 0.35:

@@ -1617,5 +1617,309 @@ class TestEncryptedCaretPipeClues(unittest.TestCase):
         )
 
 
+class TestThreeGrid2ULAndLogging(unittest.TestCase):
+    """Regression tests for 3-grid [2U][2L] orientation when [2U] is solved and board-specific logging."""
+
+    def test_has_dim_labels_and_orient_three_grids_when_2u_fully_solved(self) -> None:
+        from PIL import Image, ImageDraw
+
+        from mv_solver.vision.cell_classifier import has_dim_secondary_labels
+        from mv_solver.vision.reader import _orient_three_grids
+
+        # Build a canvas with left 5x5 ([2L] liar) and right 5x5 (fully solved [2U])
+        cell = 44
+        im = Image.new("RGB", (960, 420), (0, 0, 0))
+        draw = ImageDraw.Draw(im)
+
+        def _make_grid(ox: int, oy: int, rows: int = 5, cols: int = 5) -> GridGeometry:
+            xs = [ox + c * cell for c in range(cols + 1)]
+            ys = [oy + r * cell for r in range(rows + 1)]
+            for x in xs:
+                draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+            for y in ys:
+                draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+            return GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+
+        def _draw_x(g: GridGeometry, r: int, c: int) -> None:
+            rect = g.cell_rect(r, c)
+            p = 10
+            draw.line(
+                [(rect.x + p, rect.y + p), (rect.x + rect.w - p, rect.y + rect.h - p)],
+                fill=(255, 255, 255),
+                width=2,
+            )
+            draw.line(
+                [(rect.x + rect.w - p, rect.y + p), (rect.x + p, rect.y + rect.h - p)],
+                fill=(255, 255, 255),
+                width=2,
+            )
+
+        def _draw_o(g: GridGeometry, r: int, c: int, *, with_inner_label: bool) -> None:
+            rect = g.cell_rect(r, c)
+            p = 6
+            draw.ellipse(
+                [rect.x + p, rect.y + p, rect.x + rect.w - p, rect.y + rect.h - p],
+                outline=(235, 225, 25),
+                width=3,
+            )
+            if with_inner_label:
+                # Simulate dim gray `C=0` horizontal text bars centered inside the yellow circle
+                cx = rect.x + rect.w // 2
+                cy = rect.y + rect.h // 2
+                draw.rectangle([cx - 10, cy - 3, cx + 10, cy + 3], fill=(95, 95, 95))
+
+        left_g = _make_grid(80, 100)
+        right_g = _make_grid(640, 100)
+
+        # Left grid ([2L]): hollow yellow O at (1, 4), X on several cells, undecided elsewhere
+        _draw_o(left_g, 1, 4, with_inner_label=False)
+        for r, c in ((0, 0), (0, 3), (0, 4), (1, 0), (1, 1), (1, 2), (1, 3)):
+            _draw_x(left_g, r, c)
+
+        # Right grid ([2U]): 100% solved — 5 yellow O's with X=N labels inside, 20 X's, 0 undecided
+        locks = {(0, 2), (1, 0), (2, 4), (3, 3), (4, 1)}
+        for r in range(5):
+            for c in range(5):
+                if (r, c) in locks:
+                    _draw_o(right_g, r, c, with_inner_label=True)
+                else:
+                    _draw_x(right_g, r, c)
+
+        self.assertTrue(has_dim_secondary_labels(im, right_g))
+        self.assertFalse(has_dim_secondary_labels(im, left_g))
+
+        # detect_all_grids passes (right_g, left_g); [2U][2L] must orient to (left=[2L], right=[2U])
+        sec, tert = _orient_three_grids(im, right_g, left_g, [RuleId.R2U, RuleId.R2L])
+        self.assertIs(sec, left_g)
+        self.assertIs(tert, right_g)
+        # Reversed input order must also orient identically
+        sec2, tert2 = _orient_three_grids(im, left_g, right_g, [RuleId.R2U, RuleId.R2L])
+        self.assertIs(sec2, left_g)
+        self.assertIs(tert2, right_g)
+
+        # [2E][2L] with fully solved labeled right grid must orient to (right=[2E], left=[2L])
+        sec_e, tert_e = _orient_three_grids(im, right_g, left_g, [RuleId.R2E, RuleId.R2L])
+        self.assertIs(sec_e, right_g)
+        self.assertIs(tert_e, left_g)
+
+        # Tie-breaker on blank grids defaults to MV2 canonical sides (left=[2L], right=[2U])
+        blank = Image.new("RGB", (960, 420), (0, 0, 0))
+        sec_b, tert_b = _orient_three_grids(blank, right_g, left_g, [RuleId.R2U, RuleId.R2L])
+        self.assertIs(sec_b, left_g)
+        self.assertIs(tert_b, right_g)
+
+        # Shape tie-breaker: non-square 6x5 [2U] vs 5x5 [2L] even if [2U] is on the left
+        nonsq_left = GridGeometry(
+            rows=6,
+            cols=5,
+            x_lines=[80 + i * cell for i in range(6)],
+            y_lines=[60 + i * cell for i in range(7)],
+        )
+        sq_right = GridGeometry(
+            rows=5,
+            cols=5,
+            x_lines=[640 + i * cell for i in range(6)],
+            y_lines=[100 + i * cell for i in range(6)],
+        )
+        sec_ns, tert_ns = _orient_three_grids(blank, nonsq_left, sq_right, [RuleId.R2U, RuleId.R2L])
+        self.assertIs(sec_ns, sq_right)
+        self.assertIs(tert_ns, nonsq_left)
+
+    def test_2ul_693_regression_proves_lower_left_liar(self) -> None:
+        """Exact board from [2U][2L][&&]5x15-10-693 failure report proves (4, 0) liar lock."""
+        pcells = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]
+        # Primary board:
+        #   .  . 2?  F  ?
+        #   3  F  4  3 4±
+        #   .  .  ?  F  F
+        #   ?  F 4?  .  4
+        #  3?  F  ?  .  F
+        for r, c in ((0, 3), (1, 1), (2, 3), (2, 4), (3, 1), (4, 1), (4, 4)):
+            pcells[r][c] = Cell(r, c, CellState.FLAG)
+        for r, c in ((0, 4), (2, 2), (3, 0), (4, 2)):
+            pcells[r][c] = Cell(r, c, CellState.HIDDEN_CLUE, raw_text="?")
+        clues = [
+            (0, 2, 2, False, "2?"),
+            (1, 0, 3, False, "3"),
+            (1, 2, 4, False, "4"),
+            (1, 3, 3, False, "3"),
+            (1, 4, 4, True, "4±"),
+            (3, 2, 4, False, "4?"),
+            (3, 4, 4, False, "4"),
+            (4, 0, 3, False, "3?"),
+        ]
+        for r, c, val, liar_marked, raw in clues:
+            pcells[r][c] = Cell(
+                r, c, CellState.CLUE, clue_value=val, liar_marked=liar_marked, raw_text=raw
+            )
+
+        # Secondary = left [2L] liar grid
+        liar_locks = {(1, 4)}
+        liar_undecided = {(0, 1), (0, 2), (2, 0), (2, 1), (3, 2), (3, 3), (4, 0), (4, 3)}
+        liar_rejs = {
+            (r, c)
+            for r in range(5)
+            for c in range(5)
+            if (r, c) not in liar_locks and (r, c) not in liar_undecided
+        }
+        # Tertiary = right [2U] unbalanced grid (fully solved: C=0, A=1, E=2, D=3, B=4)
+        unbal_locks = {(0, 2), (1, 0), (2, 4), (3, 3), (4, 1)}
+        unbal_rejs = {(r, c) for r in range(5) for c in range(5) if (r, c) not in unbal_locks}
+
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2U, RuleId.R2L],
+                total_mines=10,
+                remaining_mines=3,
+                remaining_cells=6,
+                puzzle_id="[2U][2L][&&]5x15-10-693",
+            ),
+            board=Board(5, 5, pcells),
+            secondary_board=_make_sec_board(5, 5, liar_locks, liar_rejs),
+            tertiary_board=_make_sec_board(5, 5, unbal_locks, unbal_rejs),
+        )
+        moves = SolverEngine().find_forced_moves(gs, find_all=True)
+        self.assertTrue(
+            any(
+                m.board_target == "secondary"
+                and m.action == Action.SECONDARY_LOCK
+                and (m.row, m.col) == (4, 0)
+                for m in moves
+            ),
+            f"Expected (4, 0) SECONDARY_LOCK on secondary [2L] board, got: {moves}",
+        )
+        primary_actions = {(m.row, m.col): m.action for m in moves if m.board_target == "primary"}
+        self.assertEqual(primary_actions.get((2, 1)), Action.REVEAL)
+        self.assertEqual(primary_actions.get((3, 3)), Action.REVEAL)
+        self.assertEqual(primary_actions.get((0, 1)), Action.FLAG)
+        self.assertEqual(primary_actions.get((4, 3)), Action.FLAG)
+
+    def test_logging_and_conflict_specify_secondary_board(self) -> None:
+        import logging
+
+        from PIL import Image
+
+        from mv_solver.controller import SolverController, format_failure_report
+        from mv_solver.solver.base import UnsatisfiableBoardError
+
+        left_geom = GridGeometry(
+            rows=5,
+            cols=5,
+            x_lines=[100 + i * 50 for i in range(6)],
+            y_lines=[100 + i * 50 for i in range(6)],
+        )
+        pri_geom = GridGeometry(
+            rows=5,
+            cols=5,
+            x_lines=[400 + i * 50 for i in range(6)],
+            y_lines=[100 + i * 50 for i in range(6)],
+        )
+        right_geom = GridGeometry(
+            rows=5,
+            cols=5,
+            x_lines=[700 + i * 50 for i in range(6)],
+            y_lines=[100 + i * 50 for i in range(6)],
+        )
+
+        # 1. Conflict error specifies which secondary board conflicted (rule + side)
+        pcells = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]
+        pcells[1][4] = Cell(1, 4, CellState.CLUE, clue_value=4, liar_marked=True, raw_text="4±")
+        gs_conflict = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2U, RuleId.R2L], total_mines=10),
+            board=Board(5, 5, pcells, geometry=pri_geom),
+            secondary_board=_make_sec_board(5, 5, set(), {(1, 4)}, geom=left_geom),
+            tertiary_board=_make_sec_board(5, 5, geom=right_geom),
+        )
+        with self.assertRaises(UnsatisfiableBoardError) as ctx:
+            SolverEngine().find_forced_moves(gs_conflict, find_all=True)
+        self.assertIn("secondary ([2L], left)", str(ctx.exception))
+
+        # 2. Failure report and controller step logs specify secondary/tertiary board rule + side
+        gs_ok = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2U, RuleId.R2L],
+                total_mines=10,
+                remaining_mines=10,
+                remaining_cells=24,
+                puzzle_id="[2U][2L][&&]5x15-10-693",
+            ),
+            board=Board(5, 5, pcells, geometry=pri_geom),
+            secondary_board=_make_sec_board(5, 5, {(1, 4)}, set(), geom=left_geom),
+            tertiary_board=_make_sec_board(5, 5, {(0, 2)}, set(), geom=right_geom),
+        )
+        sec_mv = Move(4, 0, Action.SECONDARY_LOCK, "secondary", "Proven by refutation")
+        tert_mv = Move(2, 4, Action.SECONDARY_LOCK, "tertiary", "Proven by refutation")
+        report = format_failure_report(
+            outcome="ERROR",
+            message="diag",
+            mode="batch",
+            puzzle_steps=1,
+            current_state=gs_ok,
+            initial_state=gs_ok,
+            final_board_state=gs_ok,
+            clicked_moves=[sec_mv, tert_mv],
+            puzzle_moves=[(1, sec_mv), (1, tert_mv)],
+        )
+        self.assertIn("Initial board secondary (5x5): [2L], left", report)
+        self.assertIn("Initial board tertiary (5x5): [2U], right", report)
+        self.assertIn("on secondary board ([2L], left)", report)
+        self.assertIn("on tertiary board ([2U], right)", report)
+
+        class _StubBackend:
+            def __init__(self) -> None:
+                self.clicks: list[tuple[int, int, str]] = []
+                self.step = 0
+
+            def capture(self) -> Image.Image:
+                return Image.new("RGB", (1024, 576), (self.step, 0, 0))
+
+            def read(self, _im: Image.Image) -> GameState:
+                if self.step >= 2:
+                    return GameState(
+                        status=GameStatus.PERFECT_CLEAR,
+                        dialog=DialogInfo(),
+                        hud=gs_ok.hud,
+                    )
+                return gs_ok
+
+            def click(self, x: int, y: int, button: str) -> None:
+                self.clicks.append((x, y, button))
+                self.step += 1
+
+            def should_abort(self) -> bool:
+                return False
+
+        class _StubSolver:
+            def find_forced_moves(self, _st: GameState, find_all: bool = True) -> list[Move]:
+                return [sec_mv, tert_mv]
+
+        backend = _StubBackend()
+        ctrl = SolverController(
+            backend=backend,  # type: ignore[arg-type]
+            reader=backend,  # type: ignore[arg-type]
+            solver=_StubSolver(),  # type: ignore[arg-type]
+        )
+        with self.assertLogs("mv_solver.controller", level=logging.INFO) as cm:
+            res = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.0)
+        self.assertEqual(res.outcome, "PERFECT_CLEAR")
+        log_text = "\n".join(cm.output)
+        self.assertIn("Initial secondary board ([2L], left) (5x5):", log_text)
+        self.assertIn("Initial tertiary board ([2U], right) (5x5):", log_text)
+        self.assertIn(
+            "Step 1: SECONDARY_LOCK (4, 0) on secondary board ([2L], left) via right click",
+            log_text,
+        )
+        self.assertIn(
+            "Step 1: SECONDARY_LOCK (2, 4) on tertiary board ([2U], right) via right click",
+            log_text,
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -111,14 +111,30 @@ class SolverEngine:
             tert_cols=tert_cols,
         )
 
+        def _track_label(target: str, rule: RuleId, tboard: Board | None) -> str:
+            parts = [f"[{rule.value}]"]
+            if (
+                board.geometry is not None
+                and tboard is not None
+                and tboard.geometry is not None
+            ):
+                if tboard.geometry.x_lines[0] < board.geometry.x_lines[0]:
+                    parts.append("left")
+                elif tboard.geometry.x_lines[0] > board.geometry.x_lines[0]:
+                    parts.append("right")
+            return f"{target} ({', '.join(parts)})"
+
         liar_assign: Callable[[int, int], bool] | None = None
         liar_is_prime = False
+        liar_label = "liar"
         if tert_rule in (RuleId.R2L, RuleId.R2L_PRIME) and state.tert_n == state.n:
             liar_assign = state.assign_tert
             liar_is_prime = tert_rule == RuleId.R2L_PRIME
+            liar_label = _track_label("tertiary", tert_rule, tert_board)
         elif sec_rule in (RuleId.R2L, RuleId.R2L_PRIME) and state.sec_n == state.n:
             liar_assign = state.assign_sec
             liar_is_prime = sec_rule == RuleId.R2L_PRIME
+            liar_label = _track_label("secondary", sec_rule, sec_board)
 
         for r in range(board.rows):
             for c in range(board.cols):
@@ -134,13 +150,13 @@ class SolverEngine:
                         if cell.state == CellState.HIDDEN_CLUE:
                             if not liar_assign(idx, SAFE):
                                 raise UnsatisfiableBoardError(
-                                    f"Conflict rejecting hidden clue on liar board at ({r}, {c})"
+                                    f"Conflict rejecting hidden clue on {liar_label} board at ({r}, {c})"
                                 )
                         elif cell.liar_marked:
                             lval = SAFE if liar_is_prime else MINE
                             if not liar_assign(idx, lval):
                                 raise UnsatisfiableBoardError(
-                                    f"Conflict assigning liar marker at ({r}, {c})"
+                                    f"Conflict assigning liar marker on {liar_label} board at ({r}, {c})"
                                 )
                 elif cell.state == CellState.UNKNOWN:
                     raise UnsatisfiableBoardError(
@@ -148,6 +164,7 @@ class SolverEngine:
                     )
 
         if sec_rule is not None and sec_board is not None:
+            sec_label = _track_label("secondary", sec_rule, sec_board)
             for r in range(sec_board.rows):
                 for c in range(sec_board.cols):
                     sidx = r * sec_board.cols + c
@@ -155,19 +172,20 @@ class SolverEngine:
                     if scell.state == CellState.SECONDARY_LOCKED:
                         if not state.assign_sec(sidx, MINE):
                             raise UnsatisfiableBoardError(
-                                f"Conflict assigning secondary lock at ({r}, {c})"
+                                f"Conflict assigning {sec_label} lock at ({r}, {c})"
                             )
                     elif scell.state == CellState.SECONDARY_REJECTED:
                         if not state.assign_sec(sidx, SAFE):
                             raise UnsatisfiableBoardError(
-                                f"Conflict assigning secondary reject at ({r}, {c})"
+                                f"Conflict assigning {sec_label} reject at ({r}, {c})"
                             )
                     elif scell.state == CellState.UNKNOWN:
                         raise UnsatisfiableBoardError(
-                            f"Unrecognized secondary cell at ({r}, {c}) (raw_text={scell.raw_text!r})"
+                            f"Unrecognized {sec_label} cell at ({r}, {c}) (raw_text={scell.raw_text!r})"
                         )
 
         if tert_rule is not None and tert_board is not None:
+            tert_label = _track_label("tertiary", tert_rule, tert_board)
             for r in range(tert_board.rows):
                 for c in range(tert_board.cols):
                     tidx = r * tert_board.cols + c
@@ -175,16 +193,16 @@ class SolverEngine:
                     if tcell.state == CellState.SECONDARY_LOCKED:
                         if not state.assign_tert(tidx, MINE):
                             raise UnsatisfiableBoardError(
-                                f"Conflict assigning tertiary lock at ({r}, {c})"
+                                f"Conflict assigning {tert_label} lock at ({r}, {c})"
                             )
                     elif tcell.state == CellState.SECONDARY_REJECTED:
                         if not state.assign_tert(tidx, SAFE):
                             raise UnsatisfiableBoardError(
-                                f"Conflict assigning tertiary reject at ({r}, {c})"
+                                f"Conflict assigning {tert_label} reject at ({r}, {c})"
                             )
                     elif tcell.state == CellState.UNKNOWN:
                         raise UnsatisfiableBoardError(
-                            f"Unrecognized tertiary cell at ({r}, {c}) (raw_text={tcell.raw_text!r})"
+                            f"Unrecognized {tert_label} cell at ({r}, {c}) (raw_text={tcell.raw_text!r})"
                         )
 
         if not self._propagate_all(state, constraints):

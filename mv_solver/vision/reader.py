@@ -34,18 +34,43 @@ def _orient_three_grids(
     has_unbal = RuleId.R2U in rules
 
     if has_enc and has_liar:
-        # secondary = [2E]/[2E^] (dim X=N labels), tertiary = [2L]/[2L'] (no dim labels)
+        # secondary = [2E]/[2E^] (X=N labels), tertiary = [2L]/[2L'] (no X=N labels)
         sec_dim = has_dim_secondary_labels(canvas, sec_grid)
         tert_dim = has_dim_secondary_labels(canvas, tert_grid)
         if tert_dim and not sec_dim:
             return tert_grid, sec_grid
+        if sec_dim and not tert_dim:
+            return sec_grid, tert_grid
+        if RuleId.R2M in rules:
+            if (tert_grid.rows, tert_grid.cols) == (3, 3) and (sec_grid.rows, sec_grid.cols) != (3, 3):
+                return tert_grid, sec_grid
+            if (sec_grid.rows, sec_grid.cols) == (3, 3) and (tert_grid.rows, tert_grid.cols) != (3, 3):
+                return sec_grid, tert_grid
+        elif RuleId.R2X in rules:
+            if (tert_grid.rows, tert_grid.cols) == (5, 5) and (sec_grid.rows, sec_grid.cols) != (5, 5):
+                return tert_grid, sec_grid
+            if (sec_grid.rows, sec_grid.cols) == (5, 5) and (tert_grid.rows, tert_grid.cols) != (5, 5):
+                return sec_grid, tert_grid
+        # MV2 canonical layout: right grid is [2E]/[2E^], left grid is [2L]/[2L']
+        if tert_grid.x_lines[0] > sec_grid.x_lines[0]:
+            return tert_grid, sec_grid
         return sec_grid, tert_grid
 
     if has_unbal and has_liar:
-        # secondary = [2L]/[2L'] (no dim labels), tertiary = [2U] (dim X=N labels)
+        # secondary = [2L]/[2L'] (no X=N labels), tertiary = [2U] (X=N labels)
         sec_dim = has_dim_secondary_labels(canvas, sec_grid)
         tert_dim = has_dim_secondary_labels(canvas, tert_grid)
         if sec_dim and not tert_dim:
+            return tert_grid, sec_grid
+        if tert_dim and not sec_dim:
+            return sec_grid, tert_grid
+        # Non-square [2U] ((rows+1) x cols) vs square [2L]/[2L']
+        if sec_grid.rows != sec_grid.cols and tert_grid.rows == tert_grid.cols:
+            return tert_grid, sec_grid
+        if tert_grid.rows != tert_grid.cols and sec_grid.rows == sec_grid.cols:
+            return sec_grid, tert_grid
+        # MV2 canonical layout: left grid is [2L]/[2L'] (secondary), right grid is [2U] (tertiary)
+        if sec_grid.x_lines[0] > tert_grid.x_lines[0]:
             return tert_grid, sec_grid
         return sec_grid, tert_grid
 

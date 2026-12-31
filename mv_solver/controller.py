@@ -486,9 +486,66 @@ def _move_belief(action: Action) -> str:
     return action.value
 
 
-def _format_move_detail(mv: Move) -> str:
+_TRACKING_RULE_IDS: frozenset[RuleId] = frozenset(
+    {
+        RuleId.R2E,
+        RuleId.R2E_CARET,
+        RuleId.R2L,
+        RuleId.R2L_PRIME,
+        RuleId.R2I,
+        RuleId.R2U,
+    }
+)
+
+
+def board_target_qualifier(board_target: str, state: GameState | None) -> str:
+    """Return a concise qualifier like `'[2L], left'` for secondary/tertiary tracking boards."""
+    if state is None or board_target not in ("secondary", "tertiary"):
+        return ""
+    parts: list[str] = []
+    has_tert = state.tertiary_board is not None
+    if state.hud.rules:
+        raw_trules = tracking_board_rules(
+            state.hud.rules, board_target, has_tertiary=has_tert
+        )
+        trules = [r for r in raw_trules if r in _TRACKING_RULE_IDS]
+        # In 3-grid [2U][2E][2L], [2U] shares the secondary board with [2E]
+        if (
+            board_target == "secondary"
+            and has_tert
+            and RuleId.R2U in state.hud.rules
+            and RuleId.R2E in trules
+            and RuleId.R2U not in trules
+        ):
+            trules.append(RuleId.R2U)
+        if trules:
+            parts.append("/".join(f"[{r.value}]" for r in trules))
+    tboard = state.tertiary_board if board_target == "tertiary" else state.secondary_board
+    if (
+        state.board is not None
+        and state.board.geometry is not None
+        and tboard is not None
+        and tboard.geometry is not None
+    ):
+        if tboard.geometry.x_lines[0] < state.board.geometry.x_lines[0]:
+            parts.append("left")
+        elif tboard.geometry.x_lines[0] > state.board.geometry.x_lines[0]:
+            parts.append("right")
+    return ", ".join(parts)
+
+
+def describe_board_target(board_target: str, state: GameState | None = None) -> str:
+    """Return a human-readable board label such as `'secondary board ([2L], left)'`."""
+    qual = board_target_qualifier(board_target, state)
+    if qual:
+        return f"{board_target} board ({qual})"
+    return f"{board_target} board"
+
+
+def _format_move_detail(mv: Move, state: GameState | None = None) -> str:
+    board_desc = describe_board_target(mv.board_target, state)
     return (
-        f"({mv.row}, {mv.col}) on {mv.board_target} board — "
+        f"({mv.row}, {mv.col}) on {board_desc} — "
         f"believed {_move_belief(mv.action)} "
         f"[action={mv.action.value}, button={_button_for_action(mv.action)}, reason={mv.reason!r}]"
     )
@@ -523,11 +580,15 @@ def _format_board_section(label: str, state: GameState | None) -> list[str]:
     lines.extend(_format_coloring(b))
     if state.secondary_board is not None:
         sb = state.secondary_board
-        lines.append(f"{label} secondary ({sb.rows}x{sb.cols}):")
+        sec_qual = board_target_qualifier("secondary", state)
+        sec_suffix = f" {sec_qual}" if sec_qual else ""
+        lines.append(f"{label} secondary ({sb.rows}x{sb.cols}):{sec_suffix}")
         lines.append(sb.to_ascii())
     if state.tertiary_board is not None:
         tb = state.tertiary_board
-        lines.append(f"{label} tertiary ({tb.rows}x{tb.cols}):")
+        tert_qual = board_target_qualifier("tertiary", state)
+        tert_suffix = f" {tert_qual}" if tert_qual else ""
+        lines.append(f"{label} tertiary ({tb.rows}x{tb.cols}):{tert_suffix}")
         lines.append(tb.to_ascii())
     return lines
 
@@ -581,13 +642,14 @@ def format_failure_report(
     else:
         lines.append(f"Mines/Grid: total=None grid_spec=None mode={mode} puzzle_steps={puzzle_steps}")
 
+    move_ctx_state = final_board_state or initial_state or current_state
     if len(clicked_moves) == 1:
         lines.append("Clicked space:")
-        lines.append(f"  {_format_move_detail(clicked_moves[0])}")
+        lines.append(f"  {_format_move_detail(clicked_moves[0], move_ctx_state)}")
     elif len(clicked_moves) > 1:
         lines.append("Clicked spaces (batch step — one of these triggered the error):")
         for idx, mv in enumerate(clicked_moves, start=1):
-            lines.append(f"  {idx}. {_format_move_detail(mv)}")
+            lines.append(f"  {idx}. {_format_move_detail(mv, move_ctx_state)}")
     else:
         lines.append("Clicked space: <none>")
 
@@ -602,7 +664,7 @@ def format_failure_report(
     if puzzle_moves:
         lines.append(f"Puzzle move history ({len(puzzle_moves)} move(s)):")
         for step_no, mv in puzzle_moves:
-            lines.append(f"  Step {step_no}: {_format_move_detail(mv)}")
+            lines.append(f"  Step {step_no}: {_format_move_detail(mv, move_ctx_state)}")
 
     lines.append(FAILURE_REPORT_END)
     return "\n".join(lines)
@@ -1516,14 +1578,16 @@ class SolverController:
                         )
                         if state.secondary_board is not None:
                             logger.info(
-                                "Initial secondary board (%dx%d):\n%s",
+                                "Initial %s (%dx%d):\n%s",
+                                describe_board_target("secondary", state),
                                 state.secondary_board.rows,
                                 state.secondary_board.cols,
                                 state.secondary_board.to_ascii(),
                             )
                         if state.tertiary_board is not None:
                             logger.info(
-                                "Initial tertiary board (%dx%d):\n%s",
+                                "Initial %s (%dx%d):\n%s",
+                                describe_board_target("tertiary", state),
                                 state.tertiary_board.rows,
                                 state.tertiary_board.cols,
                                 state.tertiary_board.to_ascii(),
@@ -1545,12 +1609,14 @@ class SolverController:
                             )
                         if sec_changes:
                             logger.info(
-                                "Secondary board update: %s",
+                                "%s update: %s",
+                                describe_board_target("secondary", state).capitalize(),
                                 ", ".join(sec_changes),
                             )
                         if tert_changes:
                             logger.info(
-                                "Tertiary board update: %s",
+                                "%s update: %s",
+                                describe_board_target("tertiary", state).capitalize(),
                                 ", ".join(tert_changes),
                             )
                         if not changes and not sec_changes and not tert_changes:
@@ -1725,28 +1791,32 @@ class SolverController:
                             message=msg,
                             failure_report=report,
                         )
+                    board_desc = describe_board_target(mv.board_target, state)
+                    board_suffix = f" on {board_desc}" if mv.board_target != "primary" else ""
                     if mv.board_target in ("secondary", "tertiary") and clicks_in_batch > 0:
                         if not live_im_settled and (click_delay > 0 or frame_wait_timeout <= 0):
                             live_im = self.backend.capture()
                             norm_live = normalize_canvas(live_im)[0]
                             if has_modal_dialog(norm_live):
                                 logger.info(
-                                    "Modal dialog detected mid-batch before %s (%d, %d); "
+                                    "Modal dialog detected mid-batch before %s (%d, %d)%s; "
                                     "stopping batch early.",
                                     mv.action.value,
                                     mv.row,
                                     mv.col,
+                                    board_suffix,
                                 )
                                 break
                             if auto_finish_eligible and _has_finish_button(
                                 self.reader, live_im, norm_canvas=norm_live
                             ):
                                 logger.info(
-                                    "Yellow checkmark auto-finish button detected mid-batch before %s (%d, %d); "
+                                    "Yellow checkmark auto-finish button detected mid-batch before %s (%d, %d)%s; "
                                     "stopping batch early.",
                                     mv.action.value,
                                     mv.row,
                                     mv.col,
+                                    board_suffix,
                                 )
                                 break
                             prev_im = live_im
@@ -1765,32 +1835,34 @@ class SolverController:
                         )
                         if stop_batch:
                             logger.info(
-                                "Game state changed mid-batch before %s (%d, %d); "
+                                "Game state changed mid-batch before %s (%d, %d)%s; "
                                 "stopping batch early.",
                                 mv.action.value,
                                 mv.row,
                                 mv.col,
+                                board_suffix,
                             )
                             break
                         if already_marked:
                             logger.info(
-                                "Step %d: skipping %s (%d, %d) — already marked on %s board.",
+                                "Step %d: skipping %s (%d, %d) — already marked on %s.",
                                 total_steps,
                                 mv.action.value,
                                 mv.row,
                                 mv.col,
-                                mv.board_target,
+                                board_desc,
                             )
                             continue
 
                     cx, cy = target_board.geometry.cell_center(mv.row, mv.col)
                     btn = _button_for_action(mv.action)
                     logger.info(
-                        "Step %d: %s (%d, %d) via %s click at (%d, %d) [%s]",
+                        "Step %d: %s (%d, %d)%s via %s click at (%d, %d) [%s]",
                         total_steps,
                         mv.action.value,
                         mv.row,
                         mv.col,
+                        board_suffix,
                         btn,
                         cx,
                         cy,
@@ -1838,32 +1910,35 @@ class SolverController:
                         if move_idx + 1 < len(to_run):
                             if not frame_changed:
                                 logger.warning(
-                                    "No visual change detected after %s (%d, %d); "
+                                    "No visual change detected after %s (%d, %d)%s; "
                                     "stopping batch early to re-sync board state.",
                                     mv.action.value,
                                     mv.row,
                                     mv.col,
+                                    board_suffix,
                                 )
                                 break
                             norm_prev = normalize_canvas(prev_im)[0]
                             if has_modal_dialog(norm_prev):
                                 logger.info(
-                                    "Modal dialog detected mid-batch after %s (%d, %d); "
+                                    "Modal dialog detected mid-batch after %s (%d, %d)%s; "
                                     "stopping batch early.",
                                     mv.action.value,
                                     mv.row,
                                     mv.col,
+                                    board_suffix,
                                 )
                                 break
                             if auto_finish_eligible and _has_finish_button(
                                 self.reader, prev_im, norm_canvas=norm_prev
                             ):
                                 logger.info(
-                                    "Yellow checkmark auto-finish button detected mid-batch after %s (%d, %d); "
+                                    "Yellow checkmark auto-finish button detected mid-batch after %s (%d, %d)%s; "
                                     "stopping batch early.",
                                     mv.action.value,
                                     mv.row,
                                     mv.col,
+                                    board_suffix,
                                 )
                                 break
 
@@ -1874,20 +1949,22 @@ class SolverController:
                             norm_post = normalize_canvas(post_im)[0]
                             if has_modal_dialog(norm_post):
                                 logger.info(
-                                    "Modal dialog detected mid-batch after %s (%d, %d); "
+                                    "Modal dialog detected mid-batch after %s (%d, %d)%s; "
                                     "stopping batch early.",
                                     mv.action.value,
                                     mv.row,
                                     mv.col,
+                                    board_suffix,
                                 )
                                 break
                             if _has_finish_button(self.reader, post_im, norm_canvas=norm_post):
                                 logger.info(
-                                    "Yellow checkmark auto-finish button detected mid-batch after %s (%d, %d); "
+                                    "Yellow checkmark auto-finish button detected mid-batch after %s (%d, %d)%s; "
                                     "stopping batch early.",
                                     mv.action.value,
                                     mv.row,
                                     mv.col,
+                                    board_suffix,
                                 )
                                 break
                             prev_im = post_im
@@ -1901,11 +1978,12 @@ class SolverController:
                         norm_post = normalize_canvas(post_im)[0]
                         if _has_finish_button(self.reader, post_im, norm_canvas=norm_post):
                             logger.info(
-                                "Yellow checkmark auto-finish button detected mid-batch after %s (%d, %d); "
+                                "Yellow checkmark auto-finish button detected mid-batch after %s (%d, %d)%s; "
                                 "stopping batch early.",
                                 mv.action.value,
                                 mv.row,
                                 mv.col,
+                                board_suffix,
                             )
                             break
                         prev_im = post_im

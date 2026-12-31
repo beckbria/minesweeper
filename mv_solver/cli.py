@@ -9,7 +9,7 @@ from pathlib import Path
 
 from PIL import Image
 
-from mv_solver.controller import SolverController, Win32Backend
+from mv_solver.controller import SolverController, Win32Backend, board_target_qualifier
 from mv_solver.models import (
     DialogKind,
     GameState,
@@ -50,13 +50,17 @@ def _format_state(state: GameState) -> str:
         lines.append(f"Board:    {state.board.rows}x{state.board.cols}")
         lines.append(state.board.to_ascii())
     if state.secondary_board is not None:
+        sec_qual = board_target_qualifier("secondary", state)
+        sec_suffix = f" ({sec_qual})" if sec_qual else ""
         lines.append(
-            f"Secondary:{state.secondary_board.rows}x{state.secondary_board.cols}"
+            f"Secondary:{state.secondary_board.rows}x{state.secondary_board.cols}{sec_suffix}"
         )
         lines.append(state.secondary_board.to_ascii())
     if state.tertiary_board is not None:
+        tert_qual = board_target_qualifier("tertiary", state)
+        tert_suffix = f" ({tert_qual})" if tert_qual else ""
         lines.append(
-            f"Tertiary: {state.tertiary_board.rows}x{state.tertiary_board.cols}"
+            f"Tertiary: {state.tertiary_board.rows}x{state.tertiary_board.cols}{tert_suffix}"
         )
         lines.append(state.tertiary_board.to_ascii())
     return "\n".join(lines)
@@ -104,10 +108,12 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             for mv in moves:
                 if mv.board_target == "tertiary":
                     tboard = state.tertiary_board
-                    tag = " [tert]"
+                    qual = board_target_qualifier("tertiary", state)
+                    tag = f" [tert] ({qual})" if qual else " [tert]"
                 elif mv.board_target == "secondary":
                     tboard = state.secondary_board
-                    tag = " [sec]"
+                    qual = board_target_qualifier("secondary", state)
+                    tag = f" [sec] ({qual})" if qual else " [sec]"
                 else:
                     tboard = state.board
                     tag = ""
@@ -223,11 +229,14 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         print(f"\nResult: {result.outcome} ({result.steps} steps{cleared_info}) — {result.message}")
         if result.outcome == "DRY_RUN":
             for mv in result.moves_executed:
-                tag = (
-                    " [tert]"
-                    if mv.board_target == "tertiary"
-                    else (" [sec]" if mv.board_target == "secondary" else "")
-                )
+                if mv.board_target == "tertiary":
+                    qual = board_target_qualifier("tertiary", result.last_state)
+                    tag = f" [tert] ({qual})" if qual else " [tert]"
+                elif mv.board_target == "secondary":
+                    qual = board_target_qualifier("secondary", result.last_state)
+                    tag = f" [sec] ({qual})" if qual else " [sec]"
+                else:
+                    tag = ""
                 print(f"  - {mv.action.value:6s}{tag} ({mv.row}, {mv.col}) [{mv.reason}]")
         return 0 if result.outcome in ("PERFECT_CLEAR", "SOLVED", "DRY_RUN", "AUTOCOMPLETE_DONE") else 1
     finally:

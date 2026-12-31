@@ -247,10 +247,13 @@ def _detect_secondary_grid_right(
             if cnt >= min_col_white:
                 v_cols.append(x)
         xs_all = _group_centers(v_cols, max_gap=max_gap)
-        xs = _select_best_uniform_run(xs_all, min_cells=sec_rows, max_cells=sec_rows)
+        xs = _select_best_uniform_run(
+            xs_all, min_cells=max(3, sec_rows - 1), max_cells=sec_rows
+        )
         if xs is None:
             continue
-        sec_cw = (xs[-1] - xs[0]) / sec_rows
+        sec_cols = len(xs) - 1
+        sec_cw = (xs[-1] - xs[0]) / sec_cols
         if not (0.80 <= sec_cw / max(1.0, sec_ch) <= 1.25):
             continue
         if not all(
@@ -258,7 +261,76 @@ def _detect_secondary_grid_right(
             for y in ys
         ):
             continue
-        return GridGeometry(rows=sec_rows, cols=sec_rows, x_lines=xs, y_lines=ys)
+        return GridGeometry(rows=sec_rows, cols=sec_cols, x_lines=xs, y_lines=ys)
+
+    return None
+
+
+def _detect_secondary_grid_left(
+    data: bytes,
+    w: int,
+    h: int,
+    primary: GridGeometry,
+    y_lo: int,
+    y_hi: int,
+    x_lo: int,
+    max_gap: int,
+    lum_thresh: int,
+) -> GridGeometry | None:
+    """Detect a secondary board (3x3..10x10) to the left of `primary`."""
+    pri_ch = (primary.y_lines[-1] - primary.y_lines[0]) / max(1, primary.rows)
+    sec_x_hi = primary.x_lines[0] - max(8, int(pri_ch * 0.35))
+    if x_lo + 30 >= sec_x_hi:
+        return None
+
+    min_row_white = max(30, int(pri_ch * 2.2))
+    thresholds = [lum_thresh]
+    lower = max(150, lum_thresh - 30)
+    if lower < lum_thresh:
+        thresholds.append(lower)
+
+    for thresh in thresholds:
+        h_rows: list[int] = []
+        for y in range(y_lo, y_hi):
+            row = data[y * w + x_lo : y * w + sec_x_hi]
+            if sum(1 for v in row if v > thresh) >= min_row_white:
+                h_rows.append(y)
+        ys_all = _group_centers(h_rows, max_gap=max_gap)
+        ys = _select_best_uniform_run(ys_all, min_cells=3, max_cells=10)
+        if ys is None:
+            continue
+        sec_rows = len(ys) - 1
+        sy0, sy1 = ys[0], ys[-1]
+        sec_ch = (sy1 - sy0) / sec_rows
+        if not (0.55 <= sec_ch / max(1.0, pri_ch) <= 1.45):
+            continue
+
+        span = max(1, sy1 - sy0 + 1)
+        min_col_white = int(span * 0.82)
+        v_cols: list[int] = []
+        for x in range(x_lo, sec_x_hi):
+            cnt = 0
+            for y in range(sy0, sy1 + 1):
+                if data[y * w + x] > thresh:
+                    cnt += 1
+            if cnt >= min_col_white:
+                v_cols.append(x)
+        xs_all = _group_centers(v_cols, max_gap=max_gap)
+        xs = _select_best_uniform_run(
+            xs_all, min_cells=max(3, sec_rows - 1), max_cells=sec_rows
+        )
+        if xs is None:
+            continue
+        sec_cols = len(xs) - 1
+        sec_cw = (xs[-1] - xs[0]) / sec_cols
+        if not (0.80 <= sec_cw / max(1.0, sec_ch) <= 1.25):
+            continue
+        if not all(
+            _line_has_span_coverage(data, w, h, y, xs[0], xs[-1], thresh, min_frac=0.70)
+            for y in ys
+        ):
+            continue
+        return GridGeometry(rows=sec_rows, cols=sec_cols, x_lines=xs, y_lines=ys)
 
     return None
 
@@ -345,13 +417,14 @@ def _scan_primary_and_same_height_grids(
     return valid_grids
 
 
-def detect_grids(
+def detect_all_grids(
     im: Image.Image, lum_thresh: int = 190
-) -> tuple[GridGeometry | None, GridGeometry | None]:
-    """Detect primary and optional secondary board grid geometries.
+) -> tuple[GridGeometry | None, GridGeometry | None, GridGeometry | None]:
+    """Detect primary, optional secondary (right), and optional tertiary (left) grid geometries.
 
-    Handles 5x5 through 8x8 primary boards and 3x3 through 10x10 square
-    secondary boards across arbitrary screen resolutions.
+    Handles single boards (5x5..8x8), dual boards (primary + right secondary),
+    and three-grid layouts (left tertiary + center primary + right secondary,
+    such as `[2E][2L][&&]`) across arbitrary screen resolutions.
     """
     gray = im.convert("L")
     w, h = gray.size
@@ -368,28 +441,68 @@ def detect_grids(
         data, w, h, x_lo, x_hi, y_lo, y_hi, min_row_white, max_gap, lum_thresh
     )
     if not valid_grids:
-        # Fallback for dual boards whose secondary grid has different height (e.g. 6x6 + 5x5
-        # or 6x6 + 3x3), where full-width horizontal lines interleave at half-cell spacing.
-        left_x_hi = int(w * 0.56)
-        valid_grids = _scan_primary_and_same_height_grids(
-            data,
-            w,
-            h,
-            x_lo,
-            left_x_hi,
-            y_lo,
-            y_hi,
-            max(40, int(w * 0.12)),
-            max_gap,
-            lum_thresh,
-        )
+        # Fallback for 3-grid or 2-grid boards whose rightmost secondary grid has different height
+        # (e.g. 6x6 + 6x6 + 3x3, 6x6 + 5x5, or 5x5 + 3x3), where full-width horizontal lines interleave.
+        for sub_x_lo, sub_x_hi, wf in (
+            (x_lo, int(w * 0.66), 0.12),
+            (x_lo, int(w * 0.56), 0.12),
+            (int(w * 0.34), int(w * 0.66), 0.10),
+        ):
+            valid_grids = _scan_primary_and_same_height_grids(
+                data,
+                w,
+                h,
+                sub_x_lo,
+                sub_x_hi,
+                y_lo,
+                y_hi,
+                max(40, int(w * wf)),
+                max_gap,
+                lum_thresh,
+            )
+            if valid_grids:
+                break
 
     if not valid_grids:
-        return None, None
-    primary = valid_grids[0]
-    secondary = valid_grids[1] if len(valid_grids) >= 2 else None
-    if secondary is None:
-        secondary = _detect_secondary_grid_right(
-            data, w, h, primary, y_lo, y_hi, x_hi, max_gap, lum_thresh
+        return None, None, None
+
+    if len(valid_grids) >= 3:
+        # 3-grid layout: [left_tertiary, center_primary, right_secondary]
+        return valid_grids[1], valid_grids[2], valid_grids[0]
+
+    if len(valid_grids) == 2:
+        g0, g1 = valid_grids[0], valid_grids[1]
+        right3 = _detect_secondary_grid_right(
+            data, w, h, g1, y_lo, y_hi, x_hi, max_gap, lum_thresh
         )
-    return primary, secondary
+        if right3 is not None:
+            return g1, right3, g0
+        left3 = _detect_secondary_grid_left(
+            data, w, h, g0, y_lo, y_hi, x_lo, max_gap, lum_thresh
+        )
+        if left3 is not None:
+            return g0, g1, left3
+        return g0, g1, None
+
+    primary = valid_grids[0]
+    right_sec = _detect_secondary_grid_right(
+        data, w, h, primary, y_lo, y_hi, x_hi, max_gap, lum_thresh
+    )
+    left_sec = _detect_secondary_grid_left(
+        data, w, h, primary, y_lo, y_hi, x_lo, max_gap, lum_thresh
+    )
+    if right_sec is not None and left_sec is not None:
+        return primary, right_sec, left_sec
+    if right_sec is not None:
+        return primary, right_sec, None
+    if left_sec is not None:
+        return primary, left_sec, None
+    return primary, None, None
+
+
+def detect_grids(
+    im: Image.Image, lum_thresh: int = 190
+) -> tuple[GridGeometry | None, GridGeometry | None]:
+    """Detect primary and optional secondary board grid geometries."""
+    pri, sec, _tert = detect_all_grids(im, lum_thresh=lum_thresh)
+    return pri, sec

@@ -717,10 +717,13 @@ class TestPhase4PlaythroughsAndGuards(unittest.TestCase):
             self.assertIsNone(w, f"Move {mv} had counterexample witness!")
 
     def test_guards_and_error_handling(self) -> None:
-        # Conflicting [2E][2L]
-        gs_dual = _make_2e_state([RuleId.R2L], 5, 5, set(), set(), [0, 1, 2, 3, 4])
+        # Conflicting [2E][2I] and [2E][2E^]
+        gs_dual = _make_2e_state([RuleId.R2I], 5, 5, set(), set(), [0, 1, 2, 3, 4])
         with self.assertRaises(UnsupportedRuleError):
             build_constraints(gs_dual)
+        gs_dual_caret = _make_2e_state([RuleId.R2E_CARET], 5, 5, set(), set(), [0, 1, 2, 3, 4])
+        with self.assertRaises(UnsupportedRuleError):
+            build_constraints(gs_dual_caret)
 
         # Missing clue_letter and clue_value on 2E clue
         p = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]

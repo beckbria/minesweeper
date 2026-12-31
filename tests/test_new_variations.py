@@ -1,0 +1,1136 @@
+"""Comprehensive tests for [2E^], [2L'], [2U], and 3-grid [2EL&] variations."""
+
+from __future__ import annotations
+
+import io
+import random
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+
+from PIL import Image
+
+from mv_solver.cli import main as cli_main
+from mv_solver.controller import (
+    SolverController,
+    _prune_redundant_batch_moves,
+    format_failure_report,
+)
+from mv_solver.models import (
+    Action,
+    Board,
+    Cell,
+    CellState,
+    DialogInfo,
+    DialogKind,
+    GameState,
+    GameStatus,
+    GridGeometry,
+    HudInfo,
+    Move,
+    RuleId,
+)
+from mv_solver.solver.base import MINE, SAFE, UNKNOWN, SolverState
+from mv_solver.solver.engine import SolverEngine
+from mv_solver.solver.rules import build_constraints
+from mv_solver.solver.rules.bijection import (
+    check_biregular2_complete,
+    propagate_biregular2,
+)
+from mv_solver.solver.rules.encrypted_2e import EncryptedCaret2ECaretConstraint
+from mv_solver.solver.rules.encrypted_liar_2el import EncryptedLiar2E2LConstraint
+from mv_solver.solver.rules.liar_2l import Liar2LConstraint
+from mv_solver.solver.rules.unbalanced_2u import Unbalanced2UConstraint
+from mv_solver.vision.reader import ScreenReader
+
+RULES2 = Path(__file__).resolve().parent.parent / "rules2"
+
+
+def _count8(mines: set[tuple[int, int]], rows: int, cols: int, r: int, c: int) -> int:
+    return sum(
+        1
+        for dr in (-1, 0, 1)
+        for dc in (-1, 0, 1)
+        if (dr or dc)
+        and 0 <= r + dr < rows
+        and 0 <= c + dc < cols
+        and (r + dr, c + dc) in mines
+    )
+
+
+def _make_sec_board(
+    rows: int,
+    cols: int,
+    locked: set[tuple[int, int]] | None = None,
+    rejected: set[tuple[int, int]] | None = None,
+    geom: GridGeometry | None = None,
+) -> Board:
+    lset = locked or set()
+    rset = rejected or set()
+    cells: list[list[Cell]] = []
+    for r in range(rows):
+        row: list[Cell] = []
+        for c in range(cols):
+            if (r, c) in lset:
+                row.append(Cell(r, c, CellState.SECONDARY_LOCKED, raw_text="O"))
+            elif (r, c) in rset:
+                row.append(Cell(r, c, CellState.SECONDARY_REJECTED, raw_text="X"))
+            else:
+                row.append(Cell(r, c, CellState.SECONDARY_UNDECIDED, raw_text="."))
+        cells.append(row)
+    return Board(rows, cols, cells, geometry=geom)
+
+
+class TestNewRuleIllustrations(unittest.TestCase):
+    """Verify exact rule-spreadsheet diagrams from commit 10a2245."""
+
+    def test_2ecaret_rule_png(self) -> None:
+        # 2ecaret-rule.png: 5x5, A->{2,4}, B->{0,4}, C->{1,3}, D->{0,2}, E->{1,3}
+        # Note (0,0)=A has actual count 2 while (1,3)=A has actual count 4!
+        mines = {
+            (0, 1),
+            (0, 3),
+            (0, 4),
+            (1, 0),
+            (1, 2),
+            (2, 0),
+            (2, 4),
+            (3, 2),
+            (4, 0),
+            (4, 2),
+        }
+        letters = {
+            (0, 0): "A",
+            (0, 2): "E",
+            (1, 1): "B",
+            (1, 3): "A",
+            (1, 4): "C",
+            (2, 1): "B",
+            (2, 2): "D",
+            (2, 3): "E",
+            (3, 0): "A",
+            (3, 1): "B",
+            (3, 3): "E",
+            (3, 4): "C",
+            (4, 1): "E",
+            (4, 3): "D",
+            (4, 4): "B",
+        }
+        cipher_pairs = {
+            0: {2, 4},  # A
+            1: {0, 4},  # B
+            2: {1, 3},  # C
+            3: {0, 2},  # D
+            4: {1, 3},  # E
+        }
+        pcells = [
+            [
+                Cell(r, c, CellState.FLAG)
+                if (r, c) in mines
+                else Cell(
+                    r,
+                    c,
+                    CellState.CLUE,
+                    clue_letter=letters[(r, c)],
+                    raw_text=letters[(r, c)],
+                )
+                for c in range(5)
+            ]
+            for r in range(5)
+        ]
+        locked = {(d, l) for l, ds in cipher_pairs.items() for d in ds}
+        rejected = {(d, l) for d in range(5) for l in range(5) if (d, l) not in locked}
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E_CARET], total_mines=len(mines)),
+            board=Board(5, 5, pcells),
+            secondary_board=_make_sec_board(5, 5, locked=locked, rejected=rejected),
+        )
+        cons = EncryptedCaret2ECaretConstraint(gs)
+        st = SolverState(5, 5, total_mines=len(mines), sec_rows=5, sec_cols=5)
+        for r in range(5):
+            for c in range(5):
+                st.assign(r * 5 + c, MINE if (r, c) in mines else SAFE)
+                st.assign_sec(r * 5 + c, MINE if (r, c) in locked else SAFE)
+        self.assertTrue(cons.check_complete(st))
+
+    def test_2lprime_rule_png(self) -> None:
+        # 2lprime-rule.png: 5x5, O marks exact 1 NON-LIAR per row and column
+        mines = {
+            (0, 0),
+            (0, 1),
+            (0, 3),
+            (1, 4),
+            (2, 2),
+            (3, 0),
+            (3, 1),
+            (4, 0),
+            (4, 2),
+            (4, 3),
+        }
+        non_liars = {(0, 2), (1, 3), (2, 0), (3, 4), (4, 1)}
+        clues = {
+            (0, 2): (2, False),
+            (0, 4): (3, True),
+            (1, 0): (3, True),
+            (1, 1): (2, True),
+            (1, 2): (4, True),
+            (1, 3): (3, False),
+            (2, 0): (2, False),
+            (2, 1): (2, True),
+            (2, 3): (1, True),
+            (2, 4): (2, True),
+            (3, 2): (5, True),
+            (3, 3): (2, True),
+            (3, 4): (1, False),
+            (4, 1): (4, False),
+            (4, 4): (0, True),
+        }
+        pcells = [
+            [
+                Cell(r, c, CellState.FLAG)
+                if (r, c) in mines
+                else Cell(
+                    r,
+                    c,
+                    CellState.CLUE,
+                    clue_value=clues[(r, c)][0],
+                    liar_marked=clues[(r, c)][1],
+                    raw_text=f"{clues[(r, c)][0]}±"
+                    if clues[(r, c)][1]
+                    else str(clues[(r, c)][0]),
+                )
+                for c in range(5)
+            ]
+            for r in range(5)
+        ]
+        rejected = {(r, c) for r in range(5) for c in range(5) if (r, c) not in non_liars}
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2L_PRIME], total_mines=len(mines)),
+            board=Board(5, 5, pcells),
+            secondary_board=_make_sec_board(5, 5, locked=non_liars, rejected=rejected),
+        )
+        cons = Liar2LConstraint(gs, liar_prime=True)
+        st = SolverState(5, 5, total_mines=len(mines), sec_rows=5, sec_cols=5)
+        for r in range(5):
+            for c in range(5):
+                st.assign(r * 5 + c, MINE if (r, c) in mines else SAFE)
+                st.assign_sec(r * 5 + c, MINE if (r, c) in non_liars else SAFE)
+        self.assertTrue(cons.check_complete(st))
+
+    def test_2u_rule_png(self) -> None:
+        # 2u-rule.png: 5x5, column mine counts [A=2, B=0, C=4, D=1, E=3]
+        mines = {
+            (0, 0),
+            (3, 0),
+            (0, 2),
+            (1, 2),
+            (2, 2),
+            (3, 2),
+            (2, 3),
+            (0, 4),
+            (2, 4),
+            (3, 4),
+        }
+        locked = {(2, 0), (0, 1), (4, 2), (1, 3), (3, 4)}
+        rejected = {(r, c) for r in range(5) for c in range(5) if (r, c) not in locked}
+        pcells = [
+            [
+                Cell(r, c, CellState.FLAG if (r, c) in mines else CellState.HIDDEN_CLUE)
+                for c in range(5)
+            ]
+            for r in range(5)
+        ]
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2U], total_mines=len(mines)),
+            board=Board(5, 5, pcells),
+            secondary_board=_make_sec_board(5, 5, locked=locked, rejected=rejected),
+        )
+        cons = Unbalanced2UConstraint(gs)
+        st = SolverState(5, 5, total_mines=len(mines), sec_rows=5, sec_cols=5)
+        for r in range(5):
+            for c in range(5):
+                st.assign(r * 5 + c, MINE if (r, c) in mines else SAFE)
+                st.assign_sec(r * 5 + c, MINE if (r, c) in locked else SAFE)
+        self.assertTrue(cons.check_complete(st))
+
+
+class TestNewVariationScreenshots(unittest.TestCase):
+    """Verify exact forced moves and refutation soundness on all 4 real board screenshots."""
+
+    def setUp(self) -> None:
+        self.reader = ScreenReader()
+        self.solver = SolverEngine()
+
+    def _assert_all_moves_refuted(self, st: GameState, moves: list[Move]) -> None:
+        sstate, cons = self.solver._init_state(st)
+        assert st.board is not None
+        pcols = st.board.cols
+        scols = st.secondary_board.cols if st.secondary_board is not None else 0
+        tcols = st.tertiary_board.cols if st.tertiary_board is not None else 0
+        for mv in moves:
+            if mv.board_target == "primary":
+                alt = SAFE if mv.action == Action.FLAG else MINE
+                w, to = self.solver.solve_feasibility_full(
+                    sstate, cons, assumptions=[(mv.row * pcols + mv.col, alt)]
+                )
+            elif mv.board_target == "secondary":
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = self.solver.solve_feasibility_full(
+                    sstate, cons, sec_assumptions=[(mv.row * scols + mv.col, alt)]
+                )
+            else:
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = self.solver.solve_feasibility_full(
+                    sstate, cons, tert_assumptions=[(mv.row * tcols + mv.col, alt)]
+                )
+            self.assertFalse(to, f"Timeout refuting {mv}")
+            self.assertIsNone(w, f"Counterexample witness found for {mv}!")
+
+    def test_2ecaret_board_png_exact_forced_moves(self) -> None:
+        st = self.reader.read(Image.open(RULES2 / "2ecaret-board.png"))
+        moves = self.solver.find_forced_moves(st, find_all=True)
+        self._assert_all_moves_refuted(st, moves)
+
+        pri_rev = {(m.row, m.col) for m in moves if m.board_target == "primary" and m.action == Action.REVEAL}
+        pri_flg = {(m.row, m.col) for m in moves if m.board_target == "primary" and m.action == Action.FLAG}
+        sec_lck = {(m.row, m.col) for m in moves if m.board_target == "secondary" and m.action == Action.SECONDARY_LOCK}
+        sec_rej = {(m.row, m.col) for m in moves if m.board_target == "secondary" and m.action == Action.SECONDARY_REJECT}
+
+        self.assertEqual(pri_rev, {(1, 1), (3, 1), (4, 1)})
+        self.assertEqual(pri_flg, {(0, 1), (2, 1), (3, 2), (4, 3)})
+        self.assertEqual(
+            sec_lck,
+            {(0, 2), (0, 4), (1, 2), (1, 3), (2, 1), (2, 4), (3, 0), (4, 0)},
+        )
+        self.assertEqual(
+            sec_rej,
+            {(0, 0), (0, 3), (1, 0), (2, 0), (2, 2), (3, 2), (4, 2)},
+        )
+
+    def test_2lprime_board_png_exact_forced_moves(self) -> None:
+        st = self.reader.read(Image.open(RULES2 / "2lprime-board.png"))
+        moves = self.solver.find_forced_moves(st, find_all=True)
+        self._assert_all_moves_refuted(st, moves)
+
+        pri_rev = {(m.row, m.col) for m in moves if m.board_target == "primary" and m.action == Action.REVEAL}
+        pri_flg = {(m.row, m.col) for m in moves if m.board_target == "primary" and m.action == Action.FLAG}
+        sec_lck = {(m.row, m.col) for m in moves if m.board_target == "secondary" and m.action == Action.SECONDARY_LOCK}
+        sec_rej = {(m.row, m.col) for m in moves if m.board_target == "secondary" and m.action == Action.SECONDARY_REJECT}
+
+        self.assertEqual(pri_rev, {(3, 2), (4, 2)})
+        self.assertEqual(pri_flg, set())
+        self.assertEqual(sec_lck, set())
+        self.assertEqual(sec_rej, {(4, 0), (4, 1)})
+
+    def test_2u_board_png_exact_forced_moves(self) -> None:
+        st = self.reader.read(Image.open(RULES2 / "2u-board.png"))
+        moves = self.solver.find_forced_moves(st, find_all=True)
+        self._assert_all_moves_refuted(st, moves)
+
+        pri_rev = {(m.row, m.col) for m in moves if m.board_target == "primary" and m.action == Action.REVEAL}
+        pri_flg = {(m.row, m.col) for m in moves if m.board_target == "primary" and m.action == Action.FLAG}
+        sec_lck = {(m.row, m.col) for m in moves if m.board_target == "secondary" and m.action == Action.SECONDARY_LOCK}
+        sec_rej = {(m.row, m.col) for m in moves if m.board_target == "secondary" and m.action == Action.SECONDARY_REJECT}
+
+        self.assertEqual(pri_rev, {(0, 4), (3, 2), (4, 3), (4, 4)})
+        self.assertEqual(pri_flg, {(0, 2), (1, 2), (2, 2), (4, 2)})
+        self.assertEqual(sec_lck, {(0, 4), (4, 2)})
+        self.assertEqual(
+            sec_rej,
+            {
+                (0, 0),
+                (0, 1),
+                (0, 2),
+                (0, 3),
+                (1, 2),
+                (1, 4),
+                (2, 2),
+                (2, 4),
+                (3, 2),
+                (3, 3),
+                (4, 0),
+                (4, 1),
+                (4, 3),
+            },
+        )
+
+    def test_2el_board_png_exact_forced_moves_and_cli_inspect(self) -> None:
+        img_path = RULES2 / "2el-board.png"
+        st = self.reader.read(Image.open(img_path))
+        moves = self.solver.find_forced_moves(st, find_all=True)
+        self._assert_all_moves_refuted(st, moves)
+
+        pri_rev = {(m.row, m.col) for m in moves if m.board_target == "primary" and m.action == Action.REVEAL}
+        pri_flg = {(m.row, m.col) for m in moves if m.board_target == "primary" and m.action == Action.FLAG}
+        sec_lck = {(m.row, m.col) for m in moves if m.board_target == "secondary" and m.action == Action.SECONDARY_LOCK}
+        tert_lck = {(m.row, m.col) for m in moves if m.board_target == "tertiary" and m.action == Action.SECONDARY_LOCK}
+        sec_rej = {(m.row, m.col) for m in moves if m.board_target == "secondary" and m.action == Action.SECONDARY_REJECT}
+        tert_rej = {(m.row, m.col) for m in moves if m.board_target == "tertiary" and m.action == Action.SECONDARY_REJECT}
+
+        self.assertEqual(pri_rev, {(2, 4), (3, 4), (4, 4)})
+        self.assertEqual(
+            pri_flg,
+            {(0, 0), (0, 1), (1, 0), (1, 2), (2, 3), (3, 1), (3, 3), (4, 2), (4, 3)},
+        )
+        self.assertEqual(sec_lck, {(0, 4), (1, 3), (2, 1), (3, 0), (4, 2)})
+        self.assertEqual(tert_lck, {(0, 3), (1, 1), (2, 0), (3, 2), (4, 4)})
+        self.assertEqual(len(sec_rej), 17)
+        self.assertEqual(len(tert_rej), 16)
+
+        # Verify CLI inspect renders all 3 grids and [sec]/[tert] tags cleanly
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = cli_main(["inspect", str(img_path)])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("Tertiary: 5x5", out)
+        self.assertIn("[sec]", out)
+        self.assertIn("[tert]", out)
+
+
+class TestBiregular2AndNewRulesFuzzSoundness(unittest.TestCase):
+    """Exact domain-consistency and soundness fuzzing for [2E^], [2L'], [2U], and [2EL&]."""
+
+    def setUp(self) -> None:
+        self.rng = random.Random(102245)
+        self.solver = SolverEngine()
+
+    def test_propagate_biregular2_exact_domain_consistency(self) -> None:
+        # Compare propagate_biregular2 against brute-force enumeration of all 2-regular 4x4 matrices
+        k = 4
+        all_2reg: list[list[int]] = []
+        row_pairs = [(a, b) for a in range(k) for b in range(a + 1, k)]
+        for r0 in row_pairs:
+            for r1 in row_pairs:
+                for r2 in row_pairs:
+                    for r3 in row_pairs:
+                        col_cnt = [0] * k
+                        mat = [SAFE] * (k * k)
+                        for r, (c1, c2) in enumerate((r0, r1, r2, r3)):
+                            mat[r * k + c1] = MINE
+                            mat[r * k + c2] = MINE
+                            col_cnt[c1] += 1
+                            col_cnt[c2] += 1
+                        if all(x == 2 for x in col_cnt):
+                            all_2reg.append(mat)
+        self.assertEqual(len(all_2reg), 90)
+
+        for _ in range(80):
+            partial = [UNKNOWN] * (k * k)
+            for idx in range(k * k):
+                p = self.rng.random()
+                if p < 0.18:
+                    partial[idx] = SAFE
+                elif p < 0.28:
+                    partial[idx] = MINE
+
+            compatible = [
+                mat
+                for mat in all_2reg
+                if all(partial[i] in (UNKNOWN, mat[i]) for i in range(k * k))
+            ]
+            st = SolverState(k, k, sec_rows=k, sec_cols=k)
+            for i, v in enumerate(partial):
+                if v != UNKNOWN:
+                    st.assign_sec(i, v)
+            ok = propagate_biregular2(st, k)
+            self.assertEqual(ok, bool(compatible))
+            if compatible:
+                for i in range(k * k):
+                    vals_i = {mat[i] for mat in compatible}
+                    if len(vals_i) == 1:
+                        self.assertEqual(st.sec_vals[i], next(iter(vals_i)))
+                    else:
+                        self.assertEqual(st.sec_vals[i], UNKNOWN)
+                for mat in compatible[:3]:
+                    st_c = SolverState(k, k, sec_rows=k, sec_cols=k)
+                    for i, v in enumerate(mat):
+                        st_c.assign_sec(i, v)
+                    self.assertTrue(check_biregular2_complete(st_c, k))
+
+    def _random_biregular2(self, k: int) -> list[set[int]]:
+        # Construct a valid 2-regular bipartite graph via union of two disjoint permutations
+        while True:
+            p1 = list(range(k))
+            p2 = list(range(k))
+            self.rng.shuffle(p1)
+            self.rng.shuffle(p2)
+            if all(p1[l] != p2[l] for l in range(k)):
+                return [{p1[l], p2[l]} for l in range(k)]
+
+    def test_fuzz_2ecaret_and_combinations_soundness(self) -> None:
+        k = 5
+        for extra in ([], [RuleId.R2D], [RuleId.R2M], [RuleId.R2X], [RuleId.R2A]):
+            use_mod = RuleId.R2M in extra
+            ck = 3 if use_mod else k
+            for _ in range(8):
+                mines = set(
+                    self.rng.sample(
+                        [(r, c) for r in range(k) for c in range(k)],
+                        self.rng.randint(5, 11),
+                    )
+                )
+                cipher = self._random_biregular2(ck)
+                digit_to_letters: dict[int, list[int]] = {d: [] for d in range(ck)}
+                for l_idx, ds in enumerate(cipher):
+                    for d in ds:
+                        digit_to_letters[d].append(l_idx)
+
+                safe_cells = [(r, c) for r in range(k) for c in range(k) if (r, c) not in mines]
+                pcells: list[list[Cell]] = []
+                valid_board = True
+                rev_set = set(self.rng.sample(safe_cells, min(len(safe_cells), self.rng.randint(5, 10))))
+
+                # Precompute area components if [2A]
+                comp_area: dict[tuple[int, int], int] = {}
+                comp_id_map: dict[tuple[int, int], int] = {}
+                if RuleId.R2A in extra:
+                    cid = 0
+                    rem_m = set(mines)
+                    while rem_m:
+                        seed = next(iter(rem_m))
+                        stack = [seed]
+                        rem_m.remove(seed)
+                        comp = [seed]
+                        while stack:
+                            cr, cc = stack.pop()
+                            for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                                nb = (cr + dr, cc + dc)
+                                if nb in rem_m:
+                                    rem_m.remove(nb)
+                                    stack.append(nb)
+                                    comp.append(nb)
+                        for cell_xy in comp:
+                            comp_id_map[cell_xy] = cid
+                            comp_area[cell_xy] = len(comp)
+                        cid += 1
+
+                for r in range(k):
+                    row: list[Cell] = []
+                    for c in range(k):
+                        colored = (r + c) % 2 == 1
+                        if (r, c) not in rev_set:
+                            row.append(Cell(r, c, CellState.UNREVEALED, colored=colored))
+                            continue
+                        if RuleId.R2X in extra:
+                            cm = sum(
+                                1
+                                for dr in (-1, 0, 1)
+                                for dc in (-1, 0, 1)
+                                if (dr or dc)
+                                and 0 <= r + dr < k
+                                and 0 <= c + dc < k
+                                and (r + dr, c + dc) in mines
+                                and ((r + dr + c + dc) % 2 == 1)
+                            )
+                            um = _count8(mines, k, k, r, c) - cm
+                            if cm >= ck or um >= ck:
+                                valid_board = False
+                                break
+                            t1 = chr(ord("A") + self.rng.choice(digit_to_letters[cm]))
+                            t2 = chr(ord("A") + self.rng.choice(digit_to_letters[um]))
+                            if self.rng.random() < 0.5:
+                                t1, t2 = t2, t1
+                            row.append(
+                                Cell(
+                                    r,
+                                    c,
+                                    CellState.CLUE,
+                                    colored=colored,
+                                    clue_pair_tokens=(t1, t2),
+                                    raw_text=f"{t1}{t2}",
+                                )
+                            )
+                        else:
+                            if RuleId.R2A in extra:
+                                seen_cids = {
+                                    comp_id_map[(r + dr, c + dc)]
+                                    for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                                    if (r + dr, c + dc) in comp_id_map
+                                }
+                                cnt = sum(
+                                    next(
+                                        comp_area[xy]
+                                        for xy, id_v in comp_id_map.items()
+                                        if id_v == scid
+                                    )
+                                    for scid in seen_cids
+                                )
+                            elif RuleId.R2D in extra:
+                                cnt = sum(
+                                    1
+                                    for rr in range(r - 2, r + 1)
+                                    for cc in range(c - 1, c + 2)
+                                    if 0 <= rr < k and 0 <= cc < k and (rr, cc) in mines
+                                )
+                            else:
+                                cnt = _count8(mines, k, k, r, c)
+                            if use_mod:
+                                cnt %= 3
+                            if cnt >= ck:
+                                valid_board = False
+                                break
+                            let = chr(ord("A") + self.rng.choice(digit_to_letters[cnt]))
+                            row.append(
+                                Cell(
+                                    r,
+                                    c,
+                                    CellState.CLUE,
+                                    colored=colored,
+                                    clue_letter=let,
+                                    raw_text=let,
+                                )
+                            )
+                    if not valid_board:
+                        break
+                    pcells.append(row)
+                if not valid_board:
+                    continue
+
+                true_sec = {(d, l) for l, ds in enumerate(cipher) for d in ds}
+                false_sec = [(d, l) for d in range(ck) for l in range(ck) if (d, l) not in true_sec]
+                pre_rej = set(self.rng.sample(false_sec, min(len(false_sec), 3)))
+                rules = [RuleId.R2E_CARET, *extra]
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(
+                        rules=rules,
+                        has_coloring=RuleId.R2X in extra,
+                        total_mines=len(mines),
+                        remaining_mines=len(mines),
+                        remaining_cells=k * k - len(rev_set),
+                    ),
+                    board=Board(k, k, pcells),
+                    secondary_board=_make_sec_board(ck, ck, rejected=pre_rej),
+                )
+                moves = self.solver.find_forced_moves(gs, find_all=True, node_limit=20_000)
+                for mv in moves:
+                    if mv.board_target == "primary":
+                        if mv.action == Action.FLAG:
+                            self.assertIn((mv.row, mv.col), mines)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), mines)
+                    else:
+                        if mv.action == Action.SECONDARY_LOCK:
+                            self.assertIn((mv.row, mv.col), true_sec)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), true_sec)
+
+    def test_fuzz_2lprime_and_2u_and_2el_soundness(self) -> None:
+        k = 5
+        # 1. [2L'] + optional [2D] / [2M]
+        for extra in ([], [RuleId.R2D], [RuleId.R2M]):
+            use_mod = RuleId.R2M in extra
+            for _ in range(10):
+                perm = list(range(k))
+                self.rng.shuffle(perm)
+                non_liars = {(r, perm[r]) for r in range(k)}
+                rem_pool = [(r, c) for r in range(k) for c in range(k) if (r, c) not in non_liars]
+                mines = set(self.rng.sample(rem_pool, self.rng.randint(6, 10)))
+                safe_pool = [xy for xy in [(r, c) for r in range(k) for c in range(k)] if xy not in mines]
+                rev = set(self.rng.sample(safe_pool, min(len(safe_pool), self.rng.randint(6, 11))))
+
+                pcells: list[list[Cell]] = []
+                for r in range(k):
+                    row: list[Cell] = []
+                    for c in range(k):
+                        if (r, c) not in rev:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                            continue
+                        if RuleId.R2D in extra:
+                            actual = sum(
+                                1
+                                for rr in range(r - 2, r + 1)
+                                for cc in range(c - 1, c + 2)
+                                if 0 <= rr < k and 0 <= cc < k and (rr, cc) in mines
+                            )
+                        else:
+                            actual = _count8(mines, k, k, r, c)
+                        if use_mod:
+                            actual %= 3
+                        if (r, c) in non_liars:
+                            val = actual
+                        else:
+                            max_v = 3 if use_mod else 8
+                            opts = [v for v in (actual - 1, actual + 1) if 0 <= v <= max_v]
+                            val = self.rng.choice(opts)
+                        row.append(Cell(r, c, CellState.CLUE, clue_value=val, raw_text=f"{val}?"))
+                    pcells.append(row)
+
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(
+                        rules=[RuleId.R2L_PRIME, *extra],
+                        total_mines=len(mines),
+                        remaining_mines=len(mines),
+                        remaining_cells=k * k - len(rev),
+                    ),
+                    board=Board(k, k, pcells),
+                    secondary_board=_make_sec_board(k, k),
+                )
+                moves = self.solver.find_forced_moves(gs, find_all=True, node_limit=20_000)
+                for mv in moves:
+                    if mv.board_target == "primary":
+                        if mv.action == Action.FLAG:
+                            self.assertIn((mv.row, mv.col), mines)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), mines)
+                    else:
+                        if mv.action == Action.SECONDARY_LOCK:
+                            self.assertIn((mv.row, mv.col), non_liars)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), non_liars)
+
+        # 2. [2U] (5x5 and 5x4 rectangular) + 3-grid [2U][2E]
+        for rows, cols, with_2e in ((5, 5, False), (5, 4, False), (5, 5, True)):
+            for _ in range(8):
+                col_counts = self.rng.sample(
+                    list(range(cols if rows == cols else rows + 1)), cols
+                )
+                mines: set[tuple[int, int]] = set()
+                for c, cnt in enumerate(col_counts):
+                    for r in self.rng.sample(list(range(rows)), cnt):
+                        mines.add((r, c))
+                cipher = list(range(rows))
+                self.rng.shuffle(cipher)
+                d2l = {d: chr(ord("A") + l) for l, d in enumerate(cipher)}
+                safe_pool = [
+                    (r, c) for r in range(rows) for c in range(cols) if (r, c) not in mines
+                ]
+                if with_2e and any(_count8(mines, rows, cols, r, c) >= rows for r, c in safe_pool):
+                    continue
+                rev = set(self.rng.sample(safe_pool, min(len(safe_pool), self.rng.randint(5, 10))))
+                pcells = []
+                for r in range(rows):
+                    row = []
+                    for c in range(cols):
+                        if (r, c) not in rev:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                        else:
+                            cnt = _count8(mines, rows, cols, r, c)
+                            if with_2e:
+                                let = d2l[cnt]
+                                row.append(Cell(r, c, CellState.CLUE, clue_letter=let, raw_text=let))
+                            else:
+                                row.append(Cell(r, c, CellState.CLUE, clue_value=cnt, raw_text=str(cnt)))
+                    pcells.append(row)
+                u_rows = cols if rows == cols else rows + 1
+                u_board = _make_sec_board(u_rows, cols)
+                if with_2e:
+                    rules = [RuleId.R2E, RuleId.R2U]
+                    sec_b = _make_sec_board(rows, rows)
+                    tert_b: Board | None = u_board
+                else:
+                    rules = [RuleId.R2U]
+                    sec_b = u_board
+                    tert_b = None
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(
+                        rules=rules,
+                        total_mines=len(mines),
+                        remaining_mines=len(mines),
+                        remaining_cells=rows * cols - len(rev),
+                    ),
+                    board=Board(rows, cols, pcells),
+                    secondary_board=sec_b,
+                    tertiary_board=tert_b,
+                )
+                moves = self.solver.find_forced_moves(gs, find_all=True, node_limit=20_000)
+                true_u = {(col_counts[c], c) for c in range(cols)}
+                true_e = {(cipher[l], l) for l in range(rows)}
+                for mv in moves:
+                    if mv.board_target == "primary":
+                        if mv.action == Action.FLAG:
+                            self.assertIn((mv.row, mv.col), mines)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), mines)
+                    elif mv.board_target == "secondary":
+                        truth = true_e if with_2e else true_u
+                        if mv.action == Action.SECONDARY_LOCK:
+                            self.assertIn((mv.row, mv.col), truth)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), truth)
+                    else:
+                        if mv.action == Action.SECONDARY_LOCK:
+                            self.assertIn((mv.row, mv.col), true_u)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), true_u)
+
+        # 3. 3-grid [2EL&] variants ([2E][2L], [2E^][2L], [2E][2L'], [2E][2L][2D])
+        for e_rule, l_rule, extra in (
+            (RuleId.R2E, RuleId.R2L, []),
+            (RuleId.R2E_CARET, RuleId.R2L, []),
+            (RuleId.R2E, RuleId.R2L_PRIME, []),
+            (RuleId.R2E, RuleId.R2L, [RuleId.R2D]),
+        ):
+            is_caret = e_rule == RuleId.R2E_CARET
+            is_lprime = l_rule == RuleId.R2L_PRIME
+            for _ in range(8):
+                perm = list(range(k))
+                self.rng.shuffle(perm)
+                tert_ones = {(r, perm[r]) for r in range(k)}
+                non_ones = [(r, c) for r in range(k) for c in range(k) if (r, c) not in tert_ones]
+                mines = set(self.rng.sample(non_ones, self.rng.randint(6, 10)))
+
+                if is_caret:
+                    ciph_sets = self._random_biregular2(k)
+                else:
+                    cp = list(range(k))
+                    self.rng.shuffle(cp)
+                    ciph_sets = [{cp[l]} for l in range(k)]
+                true_sec = {(d, l) for l, ds in enumerate(ciph_sets) for d in ds}
+
+                safe_pool = [(r, c) for r in range(k) for c in range(k) if (r, c) not in mines]
+                pcells = []
+                rev = set(self.rng.sample(safe_pool, min(len(safe_pool), self.rng.randint(7, 12))))
+                ok_puzzle = True
+                for r in range(k):
+                    row = []
+                    for c in range(k):
+                        if (r, c) not in rev:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                            continue
+                        if RuleId.R2D in extra:
+                            actual = sum(
+                                1
+                                for rr in range(r - 2, r + 1)
+                                for cc in range(c - 1, c + 2)
+                                if 0 <= rr < k and 0 <= cc < k and (rr, cc) in mines
+                            )
+                        else:
+                            actual = _count8(mines, k, k, r, c)
+                        is_truth = ((r, c) in tert_ones) if is_lprime else ((r, c) not in tert_ones)
+                        cand_letters = [
+                            l_idx
+                            for l_idx, ds in enumerate(ciph_sets)
+                            if (actual in ds if is_truth else any(abs(actual - d) == 1 for d in ds))
+                        ]
+                        if not cand_letters:
+                            ok_puzzle = False
+                            break
+                        let = chr(ord("A") + self.rng.choice(cand_letters))
+                        row.append(Cell(r, c, CellState.CLUE, clue_letter=let, raw_text=f"{let}?"))
+                    if not ok_puzzle:
+                        break
+                    pcells.append(row)
+                if not ok_puzzle:
+                    continue
+
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(
+                        rules=[e_rule, l_rule, *extra],
+                        total_mines=len(mines),
+                        remaining_mines=len(mines),
+                        remaining_cells=k * k - len(rev),
+                    ),
+                    board=Board(k, k, pcells),
+                    secondary_board=_make_sec_board(k, k),
+                    tertiary_board=_make_sec_board(k, k),
+                )
+                cons = build_constraints(gs)
+                self.assertTrue(any(isinstance(c, EncryptedLiar2E2LConstraint) for c in cons))
+                moves = self.solver.find_forced_moves(gs, find_all=True, node_limit=20_000)
+                for mv in moves:
+                    if mv.board_target == "primary":
+                        if mv.action == Action.FLAG:
+                            self.assertIn((mv.row, mv.col), mines)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), mines)
+                    elif mv.board_target == "secondary":
+                        if mv.action == Action.SECONDARY_LOCK:
+                            self.assertIn((mv.row, mv.col), true_sec)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), true_sec)
+                    else:
+                        if mv.action == Action.SECONDARY_LOCK:
+                            self.assertIn((mv.row, mv.col), tert_ones)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), tert_ones)
+
+
+class TestControllerThreeGridAndBatchPruning(unittest.TestCase):
+    """Verify batch pruning and end-to-end 3-grid controller execution."""
+
+    def test_prune_redundant_batch_moves_2ecaret_2lprime_2u_and_3grid_2el(self) -> None:
+        empty5 = Board(5, 5, [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)])
+
+        # 1. [2E^]: 1 lock in row 0 does NOT prune row 0; 1 pre-locked + 1 batch lock in row 1 DOES prune row 1
+        sec_caret = _make_sec_board(5, 5, locked={(1, 4)})
+        gs_caret = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E_CARET]),
+            board=empty5,
+            secondary_board=sec_caret,
+        )
+        moves_caret = [
+            Move(0, 1, Action.SECONDARY_LOCK, "secondary"),
+            Move(1, 2, Action.SECONDARY_LOCK, "secondary"),
+            Move(0, 3, Action.SECONDARY_REJECT, "secondary"),  # kept (only 1 lock in row 0 / col 3)
+            Move(1, 0, Action.SECONDARY_REJECT, "secondary"),  # pruned (row 1 now has 2 locks)
+        ]
+        self.assertEqual(
+            _prune_redundant_batch_moves(moves_caret, gs_caret),
+            [
+                Move(0, 1, Action.SECONDARY_LOCK, "secondary"),
+                Move(1, 2, Action.SECONDARY_LOCK, "secondary"),
+                Move(0, 3, Action.SECONDARY_REJECT, "secondary"),
+            ],
+        )
+
+        # 2. [2L']: lock prunes row/col AND primary FLAG prunes matching secondary (r, c)
+        gs_lp = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2L_PRIME]),
+            board=empty5,
+            secondary_board=_make_sec_board(5, 5),
+        )
+        moves_lp = [
+            Move(2, 2, Action.FLAG, "primary"),
+            Move(0, 4, Action.SECONDARY_LOCK, "secondary"),
+            Move(0, 1, Action.SECONDARY_REJECT, "secondary"),  # pruned by row 0 lock
+            Move(2, 2, Action.SECONDARY_REJECT, "secondary"),  # pruned by primary FLAG
+            Move(3, 1, Action.SECONDARY_REJECT, "secondary"),  # kept
+        ]
+        self.assertEqual(
+            _prune_redundant_batch_moves(moves_lp, gs_lp),
+            [
+                Move(2, 2, Action.FLAG, "primary"),
+                Move(0, 4, Action.SECONDARY_LOCK, "secondary"),
+                Move(3, 1, Action.SECONDARY_REJECT, "secondary"),
+            ],
+        )
+
+        # 3. 3-grid [2E][2L]: secondary lock prunes secondary only; tertiary lock + primary FLAG prune tertiary only
+        gs_2el = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E, RuleId.R2L]),
+            board=empty5,
+            secondary_board=_make_sec_board(5, 5),
+            tertiary_board=_make_sec_board(5, 5),
+        )
+        moves_2el = [
+            Move(1, 2, Action.FLAG, "primary"),
+            Move(3, 0, Action.SECONDARY_LOCK, "secondary"),
+            Move(0, 3, Action.SECONDARY_LOCK, "tertiary"),
+            Move(3, 4, Action.SECONDARY_REJECT, "secondary"),  # pruned (sec row 3)
+            Move(1, 2, Action.SECONDARY_REJECT, "secondary"),  # KEPT (cipher board unaffected by primary flag)
+            Move(0, 3, Action.SECONDARY_REJECT, "secondary"),  # KEPT (tert lock doesn't affect sec)
+            Move(1, 2, Action.SECONDARY_REJECT, "tertiary"),   # pruned (primary flag -> tert liar board)
+            Move(2, 3, Action.SECONDARY_REJECT, "tertiary"),   # pruned (tert col 3)
+            Move(4, 1, Action.SECONDARY_REJECT, "tertiary"),   # KEPT
+        ]
+        self.assertEqual(
+            _prune_redundant_batch_moves(moves_2el, gs_2el),
+            [
+                Move(1, 2, Action.FLAG, "primary"),
+                Move(3, 0, Action.SECONDARY_LOCK, "secondary"),
+                Move(0, 3, Action.SECONDARY_LOCK, "tertiary"),
+                Move(1, 2, Action.SECONDARY_REJECT, "secondary"),
+                Move(0, 3, Action.SECONDARY_REJECT, "secondary"),
+                Move(4, 1, Action.SECONDARY_REJECT, "tertiary"),
+            ],
+        )
+
+    def test_controller_3grid_2el_full_playthrough_and_failure_report(self) -> None:
+        # Use the exact 2el-board.png ground truth (selecting the unique mine layout after revealing col 4)
+        mines = {
+            (0, 0),
+            (0, 1),
+            (0, 4),
+            (1, 0),
+            (1, 2),
+            (2, 3),
+            (3, 1),
+            (3, 3),
+            (4, 2),
+            (4, 3),
+        }
+        liars = {(0, 3), (1, 1), (2, 0), (3, 2), (4, 4)}
+        cipher = {3: "A", 2: "B", 4: "C", 1: "D", 0: "E"}
+        liar_vals = {(0, 3): 3, (1, 1): 3, (2, 0): 3, (3, 2): 4, (4, 4): 3}
+        hidden = {(2, 1), (3, 0)}
+
+        tert_geom = GridGeometry(5, 5, [100 + c * 80 for c in range(6)], [100 + r * 80 for r in range(6)])
+        pri_geom = GridGeometry(5, 5, [600 + c * 80 for c in range(6)], [100 + r * 80 for r in range(6)])
+        sec_geom = GridGeometry(5, 5, [1100 + c * 80 for c in range(6)], [100 + r * 80 for r in range(6)])
+
+        class _ThreeGridBackend:
+            def __init__(self) -> None:
+                self.rev = {
+                    (0, 2),
+                    (0, 3),
+                    (1, 1),
+                    (1, 3),
+                    (2, 0),
+                    (2, 1),
+                    (2, 2),
+                    (3, 0),
+                    (3, 2),
+                    (4, 0),
+                    (4, 1),
+                }
+                self.flg: set[tuple[int, int]] = set()
+                self.sec_lck: set[tuple[int, int]] = set()
+                self.sec_rej: set[tuple[int, int]] = {(0, 1), (0, 3), (4, 4)}
+                self.tert_lck: set[tuple[int, int]] = set()
+                self.tert_rej: set[tuple[int, int]] = {(0, 2), (1, 3), (2, 1), (3, 0)}
+                self.redundant_clicks = 0
+                self.tert_clicks = 0
+                self.sec_clicks = 0
+
+            def should_abort(self) -> bool:
+                return False
+
+            def capture(self) -> Image.Image:
+                h = hash(
+                    (
+                        frozenset(self.rev),
+                        frozenset(self.flg),
+                        frozenset(self.sec_lck),
+                        frozenset(self.sec_rej),
+                        frozenset(self.tert_lck),
+                        frozenset(self.tert_rej),
+                    )
+                ) & 0xFFFFFF
+                return Image.new("RGB", (1600, 700), (h & 0xFF, (h >> 8) & 0xFF, (h >> 16) & 0xFF))
+
+            def read(self, _im: Image.Image) -> GameState:
+                if len(self.rev) + len(self.flg) == 25:
+                    return GameState(
+                        status=GameStatus.PERFECT_CLEAR,
+                        dialog=DialogInfo(kind=DialogKind.PERFECT_CLEAR),
+                        hud=HudInfo(
+                            rules=[RuleId.R2E, RuleId.R2L],
+                            total_mines=10,
+                            remaining_mines=0,
+                            remaining_cells=0,
+                        ),
+                    )
+                pcells: list[list[Cell]] = []
+                for r in range(5):
+                    row: list[Cell] = []
+                    for c in range(5):
+                        if (r, c) in self.flg:
+                            row.append(Cell(r, c, CellState.FLAG))
+                        elif (r, c) in self.rev:
+                            if (r, c) in hidden:
+                                row.append(Cell(r, c, CellState.HIDDEN_CLUE, raw_text="?"))
+                            else:
+                                cnt = _count8(mines, 5, 5, r, c)
+                                dv = liar_vals[(r, c)] if (r, c) in liars else cnt
+                                let = cipher[dv]
+                                marked = (r, c) in self.tert_lck
+                                decided = marked or ((r, c) in self.tert_rej)
+                                sup = "±" if marked else ("" if decided else "?")
+                                row.append(
+                                    Cell(
+                                        r,
+                                        c,
+                                        CellState.CLUE,
+                                        clue_letter=let,
+                                        liar_marked=marked,
+                                        raw_text=f"{let}{sup}",
+                                    )
+                                )
+                        else:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                    pcells.append(row)
+                return GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(
+                        rules=[RuleId.R2E, RuleId.R2L],
+                        total_mines=10,
+                        remaining_mines=10 - len(self.flg),
+                        remaining_cells=25 - len(self.rev) - len(self.flg),
+                        puzzle_id="[2E][2L][&&]5x15-10-576",
+                    ),
+                    board=Board(5, 5, pcells, geometry=pri_geom),
+                    secondary_board=_make_sec_board(5, 5, self.sec_lck, self.sec_rej, geom=sec_geom),
+                    tertiary_board=_make_sec_board(5, 5, self.tert_lck, self.tert_rej, geom=tert_geom),
+                )
+
+            def click(self, x: int, y: int, button: str) -> None:
+                r = (y - 100) // 80
+                if x < 550:
+                    c = (x - 100) // 80
+                    self.tert_clicks += 1
+                    if (r, c) in self.tert_lck or (r, c) in self.tert_rej:
+                        self.redundant_clicks += 1
+                        return
+                    if button == "right":
+                        self.tert_lck.add((r, c))
+                        for k_idx in range(5):
+                            if k_idx != c:
+                                self.tert_rej.add((r, k_idx))
+                            if k_idx != r:
+                                self.tert_rej.add((k_idx, c))
+                    else:
+                        self.tert_rej.add((r, c))
+                elif x < 1050:
+                    c = (x - 600) // 80
+                    if button == "right":
+                        self.flg.add((r, c))
+                        if (r, c) not in self.tert_lck:
+                            self.tert_rej.add((r, c))
+                    else:
+                        self.rev.add((r, c))
+                        if (r, c) in hidden:
+                            self.tert_rej.add((r, c))
+                else:
+                    c = (x - 1100) // 80
+                    self.sec_clicks += 1
+                    if (r, c) in self.sec_lck or (r, c) in self.sec_rej:
+                        self.redundant_clicks += 1
+                        return
+                    if button == "right":
+                        self.sec_lck.add((r, c))
+                        for k_idx in range(5):
+                            if k_idx != c:
+                                self.sec_rej.add((r, k_idx))
+                            if k_idx != r:
+                                self.sec_rej.add((k_idx, c))
+                    else:
+                        self.sec_rej.add((r, c))
+
+        backend = _ThreeGridBackend()
+        init_gs = backend.read(backend.capture())
+        report = format_failure_report(
+            outcome="STUCK",
+            message="diag",
+            mode="batch",
+            puzzle_steps=1,
+            current_state=init_gs,
+            initial_state=init_gs,
+            final_board_state=init_gs,
+            clicked_moves=[Move(0, 3, Action.SECONDARY_LOCK, "tertiary", "test")],
+            puzzle_moves=[(1, Move(0, 3, Action.SECONDARY_LOCK, "tertiary", "test"))],
+        )
+        self.assertIn("Initial board tertiary (5x5):", report)
+        self.assertIn("on tertiary board", report)
+
+        ctrl = SolverController(backend=backend, reader=backend)  # type: ignore[arg-type]
+        res = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.0)
+        self.assertEqual(res.outcome, "PERFECT_CLEAR")
+        self.assertEqual(backend.redundant_clicks, 0)
+        self.assertEqual(backend.sec_clicks, 5)
+        self.assertEqual(backend.tert_clicks, 5)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -477,6 +477,9 @@ def extract_hud_templates() -> dict[str, dict]:
     mv2_extra_bl_specs: list[tuple[str, str]] = [
         ("2i-board.png", "[2I]5x8-10-377(ExpertMode)"),
         ("2z-board.png", "[2Z][@c]5x5-10-823(ExpertMode)"),
+        ("2ecaret-board.png", "[2E^]5x10-10-536(ExpertMode)"),
+        ("2u-board.png", "[2U]5x10-10-495(ExpertMode)"),
+        ("2el-board.png", "[2E][2L][&&]5x15-10-576(ExpertMode)"),
     ]
     for fname, text in mv2_extra_bl_specs:
         im, _, _ = normalize_canvas(Image.open(RULES2 / fname))
@@ -497,9 +500,31 @@ def extract_hud_templates() -> dict[str, dict]:
         stripped = strip_underline(line_img)
         used_lines += 1
         for (x0, y0, x1, y1), ch in zip(boxes, text):
-            if ch in ("I", "Z"):
+            if ch in ("I", "Z", "^", "&"):
                 g = stripped.crop((x0, y0, x1, y1))
                 buckets[ch].append((normalize_glyph(g), g.size[0] / max(1, g.size[1]), count_holes(g)))
+
+    # Additional '^' samples from 2ecaret-board.png HUD [2E^] and 2ecaret-rule.png caption
+    im_ec, _, _ = normalize_canvas(Image.open(RULES2 / "2ecaret-board.png"))
+    ec_w, ec_h = im_ec.size
+    ec_tl = im_ec.crop((int(ec_w * 0.01), int(ec_h * 0.01), int(ec_w * 0.67), int(ec_h * 0.21))).convert("L")
+    ec_lines = find_lines(ec_tl)
+    if len(ec_lines) >= 2:
+        ec_l1 = strip_underline(ec_tl.crop((0, ec_lines[1][0], ec_tl.size[0], ec_lines[1][1])))
+        ec_b1 = segment_line(ec_l1, thresh=80, do_strip=False)
+        if len(ec_b1) >= 5:
+            gc = ec_l1.crop(ec_b1[3])
+            buckets["^"].append((normalize_glyph(gc), gc.size[0] / max(1, gc.size[1]), count_holes(gc)))
+    im_ecr = Image.open(RULES2 / "2ecaret-rule.png").convert("L")
+    ecr_w, ecr_h = im_ecr.size
+    ecr_cap = im_ecr.crop((0, int(ecr_h * 0.75), ecr_w, int(ecr_h * 0.98)))
+    ecr_lines = find_lines(ecr_cap, thresh=160)
+    if ecr_lines:
+        ecr_l0 = ecr_cap.crop((0, ecr_lines[0][0], ecr_cap.size[0], ecr_lines[0][1]))
+        ecr_b0 = segment_line(ecr_l0, thresh=80, do_strip=False)
+        if len(ecr_b0) >= 11:
+            gc2 = ecr_l0.crop(ecr_b0[9])
+            buckets["^"].append((normalize_glyph(gc2), gc2.size[0] / max(1, gc2.size[1]), count_holes(gc2)))
 
     print(f"HUD extraction: used {used_lines} lines, skipped {skipped_lines}, chars={len(buckets)}")
     return avg_dict_templates(buckets)

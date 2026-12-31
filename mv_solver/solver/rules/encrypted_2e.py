@@ -13,8 +13,12 @@ from mv_solver.solver.base import (
 )
 from mv_solver.solver.rules.bijection import (
     check_bijection_complete,
+    check_biregular2_complete,
     choose_bijection_branch,
+    choose_biregular2_branch,
+    propagate_2hitting_set_col,
     propagate_bijection,
+    propagate_biregular2,
 )
 
 
@@ -499,6 +503,405 @@ class Encrypted2EConstraint(RuleConstraint):
                 continue
             allowed = sum(1 for d in range(k) if sec[d * k + l_col] != SAFE)
             score = allowed * 10 + len(unks)
+            if score < best_score:
+                best_score = score
+                best_unks = unks
+        return best_unks
+
+
+class EncryptedCaret2ECaretConstraint(RuleConstraint):
+    """Rule [2E^] Encrypted^: each letter maps to 2 numbers, and each number maps to 2 letters."""
+
+    rule_id = RuleId.R2E_CARET
+    is_clue_rule = True
+
+    def __init__(
+        self,
+        game_state: GameState,
+        *,
+        use_deviation: bool = False,
+        use_deviation_prime: bool = False,
+        use_modulo: bool = False,
+        use_cell_rules: bool = False,
+    ) -> None:
+        board = game_state.board
+        if board is None:
+            raise UnsatisfiableBoardError("No board present for Encrypted^ [2E^] constraint")
+        self.use_deviation = use_deviation
+        self.use_deviation_prime = use_deviation_prime
+        self.use_modulo = use_modulo
+        self.use_cell_rules = use_cell_rules
+        if use_modulo:
+            self.branch_priority_penalty = 3
+        sec = game_state.secondary_board
+        if sec is not None:
+            if sec.rows != sec.cols or sec.cols < 2:
+                raise UnsatisfiableBoardError(
+                    f"Encrypted^ [2E^] secondary board must be k x k (k>=2), got {sec.rows}x{sec.cols}"
+                )
+            self.k = sec.cols
+        else:
+            self.k = 3 if use_modulo else board.rows
+
+        self.clues: list[tuple[int, int, list[int]]] = []
+        self.numeric_clues: list[tuple[int, int, list[int]]] = []
+        self._linear_clues: list[tuple[int, int, int]] = []
+        present: set[int] = set()
+        rows, cols = board.rows, board.cols
+        max_num = 2 if use_modulo else 8
+        for r in range(rows):
+            for c in range(cols):
+                cell = board.cell(r, c)
+                if cell.state != CellState.CLUE:
+                    continue
+                idx = r * cols + c
+                if use_cell_rules:
+                    eff = cell.effective_cell_rules
+                    scope = _clue_scope(
+                        rows,
+                        cols,
+                        r,
+                        c,
+                        RuleId.R2D in eff,
+                        RuleId.R2D_PRIME in eff,
+                    )
+                else:
+                    scope = _clue_scope(rows, cols, r, c, use_deviation, use_deviation_prime)
+                if cell.clue_letter:
+                    if len(cell.clue_letter) != 1:
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted^ [2E^] clue at ({r}, {c}) invalid letter (raw_text={cell.raw_text!r})"
+                        )
+                    li = ord(cell.clue_letter.upper()) - ord("A")
+                    if not (0 <= li < self.k):
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted^ [2E^] letter {cell.clue_letter!r} at ({r}, {c}) out of range for k={self.k}"
+                        )
+                    self.clues.append((idx, li, scope))
+                    present.add(li)
+                    if not use_modulo:
+                        self._linear_clues.append((sum(1 << nb for nb in scope), li, -1))
+                elif cell.clue_value is not None:
+                    if not (0 <= cell.clue_value <= max_num):
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted^ [2E^] numeric clue {cell.clue_value} at ({r}, {c}) out of range"
+                        )
+                    self.numeric_clues.append((idx, cell.clue_value, scope))
+                    if not use_modulo:
+                        self._linear_clues.append(
+                            (sum(1 << nb for nb in scope), -1, cell.clue_value)
+                        )
+                else:
+                    raise UnsatisfiableBoardError(
+                        f"Encrypted^ [2E^] clue at ({r}, {c}) missing clue_letter/clue_value (raw_text={cell.raw_text!r})"
+                    )
+        self.present_letters: list[int] = sorted(present)
+        self._overlap_pairs: list[tuple[int, int]] = []
+        if not use_modulo:
+            m_lc = len(self._linear_clues)
+            for i in range(m_lc):
+                mi = self._linear_clues[i][0]
+                for j in range(i + 1, m_lc):
+                    if mi & self._linear_clues[j][0]:
+                        self._overlap_pairs.append((i, j))
+
+    def propagate(self, state: SolverState) -> bool:
+        k = self.k
+        prev_mark = state.mark()
+        if not propagate_biregular2(state, k):
+            return False
+        if state.mark() > prev_mark:
+            return True
+
+        vals = state.vals
+        sec = state.sec_vals
+        use_modulo = self.use_modulo
+
+        if not use_modulo:
+            mm = state.mine_mask
+            um = state.all_mask ^ mm ^ state.safe_mask
+            mark_before = state.mark()
+            lclues = self._linear_clues
+            u_masks: list[int] = []
+            mines_arr: list[int] = []
+            lo_rems: list[int] = []
+            hi_rems: list[int] = []
+            d_masks: list[int] = []
+
+            # Pass 1: single-clue bitmask bounds
+            for scope_m, l_col, target_fix in lclues:
+                m = (scope_m & mm).bit_count()
+                u_m = scope_m & um
+                u = u_m.bit_count()
+
+                if l_col < 0:
+                    target = target_fix
+                    if m > target or m + u < target:
+                        return False
+                    if u > 0:
+                        if m == target:
+                            bits = u_m
+                            while bits:
+                                lsb = bits & -bits
+                                if not state.assign(lsb.bit_length() - 1, SAFE):
+                                    return False
+                                bits ^= lsb
+                            u_m = 0
+                            u = 0
+                        elif m + u == target:
+                            bits = u_m
+                            while bits:
+                                lsb = bits & -bits
+                                if not state.assign(lsb.bit_length() - 1, MINE):
+                                    return False
+                                bits ^= lsb
+                            m += u
+                            u_m = 0
+                            u = 0
+                    lo_r = target - m
+                    hi_r = lo_r
+                    dmask = 1 << target
+                else:
+                    hi_c = m + u
+                    lo_d = k
+                    hi_d = -1
+                    dmask = 0
+                    for d in range(m, min(k - 1, hi_c) + 1):
+                        if sec[d * k + l_col] != SAFE:
+                            dmask |= 1 << d
+                            if d < lo_d:
+                                lo_d = d
+                            hi_d = d
+                    if dmask == 0:
+                        return False
+                    lo_r = lo_d - m
+                    hi_r = hi_d - m
+                    if u > 0:
+                        if hi_r == 0:
+                            bits = u_m
+                            while bits:
+                                lsb = bits & -bits
+                                if not state.assign(lsb.bit_length() - 1, SAFE):
+                                    return False
+                                bits ^= lsb
+                            u_m = 0
+                            u = 0
+                        elif lo_r == u:
+                            bits = u_m
+                            while bits:
+                                lsb = bits & -bits
+                                if not state.assign(lsb.bit_length() - 1, MINE):
+                                    return False
+                                bits ^= lsb
+                            m += u
+                            lo_r = 0
+                            hi_r = 0
+                            u_m = 0
+                            u = 0
+
+                u_masks.append(u_m)
+                mines_arr.append(m)
+                lo_rems.append(lo_r)
+                hi_rems.append(hi_r)
+                d_masks.append(dmask)
+
+            # Pass 2: pairwise interval difference tightening across overlapping clues
+            # (Note: in [2E^], two clues with the same letter need NOT take the same value!)
+            for i, j in self._overlap_pairs:
+                mi = u_masks[i]
+                mj = u_masks[j]
+                if (mi & mj) == 0:
+                    continue
+                diff_ij = mi & ~mj
+                diff_ji = mj & ~mi
+                c_ij = diff_ij.bit_count()
+                c_ji = diff_ji.bit_count()
+                lo_i = lo_rems[i]
+                hi_i = hi_rems[i]
+                lo_j = lo_rems[j]
+                hi_j = hi_rems[j]
+                if lo_i - hi_j > c_ij or lo_j - hi_i > c_ji:
+                    return False
+
+                li = lclues[i][1]
+                lj = lclues[j][1]
+                if li >= 0:
+                    min_di = max(0, mines_arr[i] + lo_j - c_ji)
+                    max_di = min(k - 1, mines_arr[i] + hi_j + c_ij)
+                    if min_di > max_di:
+                        return False
+                    win_i = ((1 << (max_di - min_di + 1)) - 1) << min_di
+                    d_masks[i] &= win_i
+                    if d_masks[i] == 0:
+                        return False
+                if lj >= 0:
+                    min_dj = max(0, mines_arr[j] + lo_i - c_ij)
+                    max_dj = min(k - 1, mines_arr[j] + hi_i + c_ji)
+                    if min_dj > max_dj:
+                        return False
+                    win_j = ((1 << (max_dj - min_dj + 1)) - 1) << min_dj
+                    d_masks[j] &= win_j
+                    if d_masks[j] == 0:
+                        return False
+
+                if lo_i - hi_j == c_ij:
+                    bits = diff_ij
+                    while bits:
+                        lsb = bits & -bits
+                        if not state.assign(lsb.bit_length() - 1, MINE):
+                            return False
+                        bits ^= lsb
+                    bits = diff_ji
+                    while bits:
+                        lsb = bits & -bits
+                        if not state.assign(lsb.bit_length() - 1, SAFE):
+                            return False
+                        bits ^= lsb
+                elif lo_j - hi_i == c_ji:
+                    bits = diff_ji
+                    while bits:
+                        lsb = bits & -bits
+                        if not state.assign(lsb.bit_length() - 1, MINE):
+                            return False
+                        bits ^= lsb
+                    bits = diff_ij
+                    while bits:
+                        lsb = bits & -bits
+                        if not state.assign(lsb.bit_length() - 1, SAFE):
+                            return False
+                        bits ^= lsb
+
+            # Pass 3: 2-element hitting-set secondary column propagation per letter
+            by_letter: dict[int, list[int]] = {}
+            for idx_c, (_sm, l_col, _tf) in enumerate(lclues):
+                if l_col >= 0:
+                    by_letter.setdefault(l_col, []).append(d_masks[idx_c])
+            for l_col, masks in by_letter.items():
+                if not propagate_2hitting_set_col(state, k, l_col, masks):
+                    return False
+
+            if state.mark() > mark_before:
+                return True
+            return True
+
+        # Modulo [2E^][2M] path
+        for _idx, target, scope in self.numeric_clues:
+            m = 0
+            u = 0
+            for nb in scope:
+                v = vals[nb]
+                if v == MINE:
+                    m += 1
+                elif v == UNKNOWN:
+                    u += 1
+            valid = _matching_counts(m, u, target, use_modulo)
+            if not valid:
+                return False
+            if u > 0:
+                lo, hi = valid[0], valid[-1]
+                if m == hi:
+                    for nb in scope:
+                        if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
+                            return False
+                elif m + u == lo:
+                    for nb in scope:
+                        if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
+                            return False
+
+        by_letter_mod: dict[int, list[int]] = {}
+        for _idx, l_col, scope in self.clues:
+            m = 0
+            u = 0
+            for nb in scope:
+                v = vals[nb]
+                if v == MINE:
+                    m += 1
+                elif v == UNKNOWN:
+                    u += 1
+            allowed_counts: set[int] = set()
+            dmask = 0
+            for d in range(k):
+                if sec[d * k + l_col] == SAFE:
+                    continue
+                counts_d = _matching_counts(m, u, d, use_modulo)
+                if counts_d:
+                    dmask |= 1 << d
+                    allowed_counts.update(counts_d)
+            if dmask == 0 or not allowed_counts:
+                return False
+            by_letter_mod.setdefault(l_col, []).append(dmask)
+            lo_c = min(allowed_counts)
+            hi_c = max(allowed_counts)
+            if m > hi_c or m + u < lo_c:
+                return False
+            if u == 0:
+                if m not in allowed_counts:
+                    return False
+                continue
+            if m == hi_c:
+                for nb in scope:
+                    if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
+                        return False
+            elif m + u == lo_c:
+                for nb in scope:
+                    if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
+                        return False
+
+        for l_col, masks in by_letter_mod.items():
+            if not propagate_2hitting_set_col(state, k, l_col, masks):
+                return False
+
+        return True
+
+    def check_complete(self, state: SolverState) -> bool:
+        k = self.k
+        if not check_biregular2_complete(state, k):
+            return False
+        sec = state.sec_vals
+        vals = state.vals
+        use_modulo = self.use_modulo
+        for _idx, target, scope in self.numeric_clues:
+            actual = sum(1 for nb in scope if vals[nb] == MINE)
+            if use_modulo:
+                actual %= 3
+            if actual != target:
+                return False
+        for _idx, l_col, scope in self.clues:
+            actual = sum(1 for nb in scope if vals[nb] == MINE)
+            if use_modulo:
+                actual %= 3
+            if not (0 <= actual < k) or sec[actual * k + l_col] != MINE:
+                return False
+        return True
+
+    def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
+        return choose_biregular2_branch(
+            state,
+            self.k,
+            priority_cols=self.present_letters,
+            priority_only=state.unknown_count > 0,
+        )
+
+    def priority_branch_candidates(self, state: SolverState) -> list[int]:
+        vals = state.vals
+        sec = state.sec_vals
+        k = self.k
+        best_score = 1000
+        best_unks: list[int] = []
+        for _idx, _target, scope in self.numeric_clues:
+            unks = [nb for nb in scope if vals[nb] == UNKNOWN]
+            if not unks:
+                continue
+            score = 10 + len(unks)
+            if score < best_score:
+                best_score = score
+                best_unks = unks
+        for _idx, l_col, scope in self.clues:
+            unks = [nb for nb in scope if vals[nb] == UNKNOWN]
+            if not unks:
+                continue
+            allowed = sum(1 for d in range(k) if sec[d * k + l_col] != SAFE)
+            score = max(1, allowed - 1) * 10 + len(unks)
             if score < best_score:
                 best_score = score
                 best_unks = unks

@@ -44,17 +44,20 @@ class RuleId(str, Enum):
     R2D_PRIME = "2D'"
     R2E = "2E"
     R2E_PRIME = "2E'"
+    R2E_CARET = "2E^"
     R2F = "2F"
     R2G = "2G"
     R2G_PRIME = "2G'"
     R2H = "2H"
     R2I = "2I"
     R2L = "2L"
+    R2L_PRIME = "2L'"
     R2M = "2M"
     R2P = "2P"
     R2S = "2S"
     R2S_PRIME = "2S'"
     R2T = "2T"
+    R2U = "2U"
     R2X = "2X"
     R2X_PRIME = "2X'"
     R2Z = "2Z"
@@ -222,15 +225,27 @@ class Board:
                     elif cell.clue_dir == "H" and cell.clue_value is not None:
                         base = f"↔{cell.clue_value}"
                     elif cell.clue_pair_tokens is not None:
-                        base = "".join(cell.clue_pair_tokens)
+                        pair_str = "".join(cell.clue_pair_tokens)
+                        if cell.liar_marked:
+                            base = f"{pair_str}±"
+                        elif cell.raw_text.endswith("?"):
+                            base = f"{pair_str}?"
+                        else:
+                            base = pair_str
                     elif cell.product_tokens is not None:
                         a_tok, b_tok = cell.product_tokens
                         if b_tok == "1":
-                            base = a_tok
+                            p_str = a_tok
                         elif a_tok == "1":
-                            base = f"√{b_tok}"
+                            p_str = f"√{b_tok}"
                         else:
-                            base = f"{a_tok}√{b_tok}"
+                            p_str = f"{a_tok}√{b_tok}"
+                        if cell.liar_marked:
+                            base = f"{p_str}±"
+                        elif cell.raw_text.endswith("?"):
+                            base = f"{p_str}?"
+                        else:
+                            base = p_str
                     elif cell.clue_pair is not None:
                         pair_str = f"{cell.clue_pair[0]}{cell.clue_pair[1]}"
                         if cell.liar_marked:
@@ -242,7 +257,12 @@ class Board:
                     elif cell.liar_marked and cell.clue_value is not None:
                         base = f"{cell.clue_value}±"
                     elif cell.clue_letter:
-                        base = cell.clue_letter
+                        if cell.liar_marked:
+                            base = f"{cell.clue_letter}±"
+                        elif cell.raw_text.endswith("?"):
+                            base = f"{cell.clue_letter}?"
+                        else:
+                            base = cell.clue_letter
                     elif cell.clue_value is not None:
                         base = (
                             f"{cell.clue_value}?"
@@ -302,6 +322,7 @@ class GameState:
     hud: HudInfo
     board: Board | None = None
     secondary_board: Board | None = None
+    tertiary_board: Board | None = None
     next_button: Rect | None = None
     finish_button: Rect | None = None
     image_size: tuple[int, int] = (0, 0)

@@ -15,8 +15,12 @@ from mv_solver.solver.base import (
 )
 from mv_solver.solver.rules.bijection import (
     check_bijection_complete,
+    check_biregular2_complete,
     choose_bijection_branch,
+    choose_biregular2_branch,
+    propagate_2hitting_set_col,
     propagate_bijection,
+    propagate_biregular2,
 )
 
 
@@ -811,7 +815,7 @@ class Area2AConstraint(RuleConstraint):
 
 
 class EncryptedArea2E2AConstraint(RuleConstraint):
-    """Combined [2E]+[2A] (and optional [2M]): encrypted area sums with k x k cipher board."""
+    """Combined [2E]/[2E^]+[2A] (and optional [2M]): encrypted area sums with k x k cipher board."""
 
     rule_id = RuleId.R2E
     is_clue_rule = True
@@ -822,9 +826,12 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         self,
         game_state: GameState,
         *,
+        caret: bool = False,
         use_modulo: bool = False,
         flowers_colored_mask: int = 0,
     ) -> None:
+        self.caret = caret
+        self.rule_id = RuleId.R2E_CARET if caret else RuleId.R2E
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Encrypted+Area [2E][2A] constraint")
@@ -832,7 +839,7 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         self.flowers_colored_mask = flowers_colored_mask
         sec = game_state.secondary_board
         if sec is not None:
-            if sec.rows != sec.cols:
+            if sec.rows != sec.cols or (caret and sec.cols < 2):
                 raise UnsatisfiableBoardError(
                     f"Encrypted [2E] secondary board must be square, got {sec.rows}x{sec.cols}"
                 )
@@ -879,9 +886,14 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
 
     def propagate(self, state: SolverState) -> bool:
         k = self.k
+        caret = self.caret
         prev_mark = state.mark()
-        if not propagate_bijection(state, k):
-            return False
+        if caret:
+            if not propagate_biregular2(state, k):
+                return False
+        else:
+            if not propagate_bijection(state, k):
+                return False
         if state.mark() > prev_mark:
             return True
 
@@ -958,10 +970,11 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                 else:
                     feasible_d = min_sum <= d <= max_possible
                 if not feasible_d:
-                    if sec[sidx] == MINE:
-                        return False
-                    if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
-                        return False
+                    if not caret:
+                        if sec[sidx] == MINE:
+                            return False
+                        if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                            return False
                 elif sec[sidx] != SAFE:
                     allowed_d.add(d)
 
@@ -994,6 +1007,7 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                 if vals[nb] != SAFE:
                     cell_to_clues.setdefault(nb, []).append(ci)
 
+        by_letter_masks: dict[int, list[int]] = {}
         for ci, (
             is_letter,
             idx,
@@ -1034,14 +1048,16 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                         else:
                             feasible_d = min_sum <= d <= max_possible
                         if not feasible_d:
-                            if sec[sidx] == MINE:
-                                return False
-                            if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
-                                return False
+                            if not caret:
+                                if sec[sidx] == MINE:
+                                    return False
+                                if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                                    return False
                         elif sec[sidx] != SAFE:
                             new_allowed.add(d)
                     if not new_allowed:
                         return False
+                    allowed_d = new_allowed
                     if use_modulo:
                         valid = [
                             t for t in range(min_sum, max_possible + 1) if (t % 3) in new_allowed
@@ -1055,6 +1071,9 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                         valid = [tag] if min_sum <= tag <= max_possible else []
                 if not valid:
                     return False
+
+            if caret and is_letter and allowed_d is not None:
+                by_letter_masks.setdefault(tag, []).append(sum(1 << d for d in allowed_d))
 
             if adj_pids is not None and pocket_sizes is not None and pocket_masks is not None:
                 reach_len = sum(pocket_sizes[pid] for pid in adj_pids)
@@ -1081,19 +1100,28 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
             if topo_changed:
                 return True
 
+        if caret and by_letter_masks:
+            for l_col, masks in by_letter_masks.items():
+                if not propagate_2hitting_set_col(state, k, l_col, masks):
+                    return False
+
         return True
 
     def check_complete(self, state: SolverState) -> bool:
         k = self.k
-        if not check_bijection_complete(state, k):
-            return False
+        if self.caret:
+            if not check_biregular2_complete(state, k):
+                return False
+        else:
+            if not check_bijection_complete(state, k):
+                return False
         sec = state.sec_vals
-        letter_to_digit = [-1] * k
+        letter_to_digits: list[set[int]] = [set() for _ in range(k)]
         for d in range(k):
             base = d * k
             for l_col in range(k):
                 if sec[base + l_col] == MINE:
-                    letter_to_digit[l_col] = d
+                    letter_to_digits[l_col].add(d)
         neigh4 = state.neigh4
         comp_id, comp_sizes, _ = _build_mine_components(state)
         use_modulo = self.use_modulo
@@ -1109,11 +1137,18 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
             actual = sum(comp_sizes[cid] for cid in seen)
             if use_modulo:
                 actual %= 3
-            if actual != letter_to_digit[l_col]:
+            if actual not in letter_to_digits[l_col]:
                 return False
         return True
 
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
+        if self.caret:
+            return choose_biregular2_branch(
+                state,
+                self.k,
+                priority_cols=self.present_letters,
+                priority_only=state.unknown_count > 0,
+            )
         return choose_bijection_branch(
             state,
             self.k,
@@ -1148,7 +1183,7 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
 
 
 class LiarArea2L2AConstraint(RuleConstraint):
-    """Combined [2L]+[2A] (and optional [2M]): 1 liar/row&col; liar shifts area sum by ±1."""
+    """Combined [2L]/[2L']+[2A] (and optional [2M]): 1 liar or non-liar/row&col; liar shifts area sum by ±1."""
 
     rule_id = RuleId.R2L
     is_clue_rule = True
@@ -1159,9 +1194,12 @@ class LiarArea2L2AConstraint(RuleConstraint):
         self,
         game_state: GameState,
         *,
+        liar_prime: bool = False,
         use_modulo: bool = False,
         flowers_colored_mask: int = 0,
     ) -> None:
+        self.liar_prime = liar_prime
+        self.rule_id = RuleId.R2L_PRIME if liar_prime else RuleId.R2L
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Liar+Area [2L][2A] constraint")
@@ -1243,6 +1281,8 @@ class LiarArea2L2AConstraint(RuleConstraint):
             ]
         ] = []
 
+        truth_val = MINE if self.liar_prime else SAFE
+        liar_val = SAFE if self.liar_prime else MINE
         for idx, target in self.clues:
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
@@ -1272,19 +1312,19 @@ class LiarArea2L2AConstraint(RuleConstraint):
                 ]
 
             sv = sec[idx]
-            if sv == SAFE:
+            if sv == truth_val:
                 valid = truth_valid
-            elif sv == MINE:
+            elif sv == liar_val:
                 valid = liar_valid
             else:
                 if not truth_valid and not liar_valid:
                     return False
                 if not truth_valid:
-                    if not state.assign_sec(idx, MINE):
+                    if not state.assign_sec(idx, liar_val):
                         return False
                     return True
                 if not liar_valid:
-                    if not state.assign_sec(idx, SAFE):
+                    if not state.assign_sec(idx, truth_val):
                         return False
                     return True
                 valid = sorted(set(truth_valid) | set(liar_valid))
@@ -1398,13 +1438,14 @@ class LiarArea2L2AConstraint(RuleConstraint):
                 return False
         neigh4 = state.neigh4
         comp_id, comp_sizes, _ = _build_mine_components(state)
+        truth_val = MINE if self.liar_prime else SAFE
         use_modulo = self.use_modulo
         for idx, target in self.clues:
             seen = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             actual = sum(comp_sizes[cid] for cid in seen)
             if use_modulo:
                 actual %= 3
-            if sec[idx] == SAFE:
+            if sec[idx] == truth_val:
                 if actual != target:
                     return False
             else:

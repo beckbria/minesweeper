@@ -54,6 +54,11 @@ def _format_state(state: GameState) -> str:
             f"Secondary:{state.secondary_board.rows}x{state.secondary_board.cols}"
         )
         lines.append(state.secondary_board.to_ascii())
+    if state.tertiary_board is not None:
+        lines.append(
+            f"Tertiary: {state.tertiary_board.rows}x{state.tertiary_board.cols}"
+        )
+        lines.append(state.tertiary_board.to_ascii())
     return "\n".join(lines)
 
 
@@ -97,17 +102,20 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
             moves = solver.find_forced_moves(state, find_all=True)
             print(f"\nForced moves ({len(moves)}):")
             for mv in moves:
-                tboard = (
-                    state.secondary_board
-                    if mv.board_target == "secondary"
-                    else state.board
-                )
+                if mv.board_target == "tertiary":
+                    tboard = state.tertiary_board
+                    tag = " [tert]"
+                elif mv.board_target == "secondary":
+                    tboard = state.secondary_board
+                    tag = " [sec]"
+                else:
+                    tboard = state.board
+                    tag = ""
                 cx, cy = (
                     tboard.geometry.cell_center(mv.row, mv.col)
                     if tboard is not None and tboard.geometry
                     else (-1, -1)
                 )
-                tag = " [sec]" if mv.board_target == "secondary" else ""
                 print(
                     f"  - {mv.action.value:16s}{tag} ({mv.row}, {mv.col}) px=({cx}, {cy}) [{mv.reason}]"
                 )
@@ -215,7 +223,12 @@ def _cmd_solve(args: argparse.Namespace) -> int:
         print(f"\nResult: {result.outcome} ({result.steps} steps{cleared_info}) — {result.message}")
         if result.outcome == "DRY_RUN":
             for mv in result.moves_executed:
-                print(f"  - {mv.action.value:6s} ({mv.row}, {mv.col}) [{mv.reason}]")
+                tag = (
+                    " [tert]"
+                    if mv.board_target == "tertiary"
+                    else (" [sec]" if mv.board_target == "secondary" else "")
+                )
+                print(f"  - {mv.action.value:6s}{tag} ({mv.row}, {mv.col}) [{mv.reason}]")
         return 0 if result.outcome in ("PERFECT_CLEAR", "SOLVED", "DRY_RUN", "AUTOCOMPLETE_DONE") else 1
     finally:
         close_fn = getattr(backend, "close", None)

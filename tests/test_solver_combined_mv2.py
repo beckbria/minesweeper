@@ -925,7 +925,11 @@ class TestCombinedMV2RegressionAndGuards(unittest.TestCase):
 
     def test_incompatible_combinations_raise_unsupported(self) -> None:
         bad_combos = [
-            [RuleId.R2E, RuleId.R2L],
+            [RuleId.R2E, RuleId.R2I],
+            [RuleId.R2L, RuleId.R2I],
+            [RuleId.R2E, RuleId.R2E_CARET],
+            [RuleId.R2L, RuleId.R2L_PRIME],
+            [RuleId.R2E, RuleId.R2L, RuleId.R2U],
             [RuleId.R2A, RuleId.R2P],
             [RuleId.R2L, RuleId.R2P, RuleId.R2M],
             [RuleId.R2X, RuleId.R2P],

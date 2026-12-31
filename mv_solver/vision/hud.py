@@ -69,14 +69,18 @@ def _normalize_rule_token(tok: str) -> str:
     t_up = t.upper()
     if t_up in VALID_RULE_CODES:
         return t_up
-    # Common MV2 prime substitutions (`2B'`, `2D'`, `2E'`, `2G'`, `2S'`, `2X'`)
+    # Common MV2 caret / prime substitutions (`2E^`, `2B'`, `2D'`, `2E'`, `2G'`, `2L'`, `2S'`, `2X'`)
     if len(t) == 3 and t[0] in ("2", "Z", "z"):
         mid = t[1].upper()
-        if mid == "8":
+        if t[1] in ("l", "1"):
+            mid = "L"
+        elif mid == "8":
             mid = "B"
         elif mid == "O":
             mid = "D"
-        if mid in ("B", "D", "E", "G", "S", "X") and t[2] in (
+        if mid == "E" and t[2] in ("^", "A", "a"):
+            return "2E^"
+        if mid in ("B", "D", "E", "G", "L", "S", "X") and t[2] in (
             "'",
             "`",
             "’",
@@ -140,8 +144,33 @@ def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
                 mv2_override = RuleId.R2I
             elif "zero" in name_part:
                 mv2_override = RuleId.R2Z
+            elif "unbalanced" in name_part or (
+                "column" in after
+                and ("different number" in after or "dixerent number" in after)
+            ):
+                mv2_override = RuleId.R2U
             elif "referential" in name_part or "sees n mines" in after or "marked" in after:
                 mv2_override = RuleId.R2E_PRIME
+            elif (
+                tok == "2E^"
+                or "to 2" in after
+                or "to2" in after
+                or "2 letters" in after
+                or "^" in name_part
+                or name_part.startswith(("encrypted", "encwpted"))
+                and len(name_part) >= 10
+            ):
+                mv2_override = RuleId.R2E_CARET
+            elif "to a number" in after or (
+                ("encrypted" in name_part or "encwpted" in name_part) and len(name_part) <= 9
+            ):
+                mv2_override = RuleId.R2E
+            elif tok == "2L'" or "non-liar" in after or ("liar" in name_part and len(name_part) >= 5):
+                mv2_override = RuleId.R2L_PRIME
+            elif "liar" in name_part or "one greater or one less" in after:
+                mv2_override = RuleId.R2L
+            elif "flowers" in name_part or "colored-cell" in after:
+                mv2_override = RuleId.R2F
             elif "bridge" in name_part and ("only diagonally" in after or "bridge'" in name_part):
                 mv2_override = RuleId.R2B_PRIME
             elif "deviation" in name_part and ("excluding" in after or "deviation'" in name_part):
@@ -385,23 +414,23 @@ def parse_hud(im: Image.Image) -> HudInfo:
             # HUDs (e.g. +&) that wrap below y=0.21h never drop a rule.
             # Also recover wrapped MV1 rules when the bottom-left tag clearly lists
             # more distinct rules than were visible above y=0.21h.
-            existing_bases = {r.value.rstrip("'") for r in rules}
+            existing_bases = {r.value.rstrip("'^") for r in rules}
             has_mv2_rule = any(r.value.startswith("2") for r in rules)
             for tr in tag_rules:
                 if tr in rules:
                     continue
                 if tr.value.startswith("2"):
-                    if tr.value.rstrip("'") in existing_bases:
+                    if tr.value.rstrip("'^") in existing_bases:
                         continue
                     if tr == RuleId.R2T and RuleId.R2I in rules:
                         continue
                     rules.append(tr)
-                    existing_bases.add(tr.value.rstrip("'"))
+                    existing_bases.add(tr.value.rstrip("'^"))
                 elif not has_mv2_rule and len(tag_rules) > len(rules):
-                    if tr.value.rstrip("'") in existing_bases:
+                    if tr.value.rstrip("'^") in existing_bases:
                         continue
                     rules.append(tr)
-                    existing_bases.add(tr.value.rstrip("'"))
+                    existing_bases.add(tr.value.rstrip("'^"))
         puzzle_id = tag.split(" ")[0]
         sm = _TAG_SPEC_RE.search(tag)
         if sm:

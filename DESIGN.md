@@ -8,7 +8,7 @@ Core requirements:
 1. Locate the game window (`Class="Engine"`, `Caption="Minesweeper Variants 2"`).
 2. Capture client-area screenshots cleanly across arbitrary resolutions and DPI scaling factors.
 3. Parse the upper-left HUD (active rules, total mines, remaining mines, remaining unrevealed cells) and lower-left puzzle tag (`[RULE]...NxM-T-SEED`).
-4. Detect single boards (`5x5`–`8x8`) and dual-board layouts (primary + secondary boards such as `2E` and `2L`).
+4. Detect single boards (`5x5`–`8x8`), dual-board layouts (primary + secondary boards such as `2E`, `2E^`, `2L`, `2L'`, `2U`), and 3-grid layouts (such as `[2EL&]`).
 5. Detect end-of-level modal dialogs (**failure** `"You clicked a mine!"` and **perfect clear** `"Perfect clear!"`) and solved state (yellow `>>` button with `0/0` remaining).
 6. Compute **only deterministically provable** moves (never guess).
 7. Inject mouse inputs cleanly (right-click = flag/lock, left-click = reveal/reject) and re-capture after moving.
@@ -137,7 +137,8 @@ Rules are factored into two orthogonal categories registered in `mv_solver/solve
 | `2C` | Connected | Global | (1) Every 4-connected mine region is a solid axis-aligned rectangle; (2) all mine regions together form a single 8-connected (diagonally connected) component. | See `2c-rule.png`. |
 | `2D` | Deviation | Clue | Each clue equals the number of mines in the `3x3` area centered on the cell directly **above** it (`(r-1, c)`). | Top-row clues still center on `(-1, c)` clipped to the board. |
 | `2D'` | Deviation' | Clue | Each clue equals the number of mines in the surrounding `3x3` area **excluding the bottom row**. | Counts up to 5 neighbors (`(r-1, c±1)`, `(r-1, c)`, `(r, c±1)`). See `2dprime-rule.png`. |
-| `2E` | Encrypted | Clue | Clue digits `0..K` are substituted bijectively with letters `A..` (each letter ↔ unique number). | **Secondary board** (`(K+1)x(K+1)`): Left-click rejects `L=d`, right-click locks `L=d`. |
+| `2E` | Encrypted | Clue | Clue digits `0..K-1` are substituted bijectively with letters `A..` (each letter ↔ unique number). | **Secondary board** (`K x K`): Left-click rejects `L=d`, right-click locks `L=d`. |
+| `2E^` | Encrypted^ | Clue | Each letter corresponds to **2 possible numbers**, and each number corresponds to **2 letters** (two clues with the same letter independently pick from that letter's 2 numbers). | **Secondary board** (`K x K`, 2-regular): exact 2 `O`s per row and per column. See `2ecaret-rule.png`. |
 | `2E'` | Self-Referential | Clue | If a letter clue `X` sees `N` mines in the neighboring 8 cells, then the board cell marked `X=N` (row `N`, column `X`) is a mine. | Single board; unrevealed cells show dim `X=N` labels. Counts `N ≥ rows` are invalid for letter clues. See `2eprime-rule*.png`. |
 | `2F` | Flowers | Global + `[@c]` | Checkerboard coloring (`[@c]`): every **colored-cell** mine has **exactly 1** mine among its 4 orthogonally adjacent cells. | Checkerboard cells have dark-gray background (`rgb ~ 76,76,76`). |
 | `2G` | Group | Global | Every 4-connected (orthogonally connected) mine region has **exact size 4**. Diagonal adjacency between separate groups is permitted. | **Implemented in Phase 1.** Implies `total_mines % 4 == 0`. |
@@ -145,11 +146,14 @@ Rules are factored into two orthogonal categories registered in `mv_solver/solve
 | `2H` | Horizontal | Global | Every mine must have at least one horizontally adjacent mine (`(r, c-1)` or `(r, c+1)`). | See `2h-rule.png`. |
 | `2I` | Incompleteness | Clue | Each clue equals the number of mines in **7 of the surrounding 8 cells**; the same 7 relative positions are shared by all clues. | **Secondary `3x3` board** with `7` in center `(1,1)`: 7 outer cells `O` (`SECONDARY_LOCKED`), 1 excluded cell `X` (`SECONDARY_REJECTED`). See `2i-rule.png`. |
 | `2L` | Liar | Clue | A liar clue is either `actual + 1` or `actual - 1` (never equal). Each row and each column contains **exact 1** liar. | **Secondary board** marks liar cell positions (`O`/`X`); liar clues show `±`. |
+| `2L'` | Liar' | Clue | A liar clue is either `actual + 1` or `actual - 1`. Each row and each column contains **exact 1 non-liar** only. | **Secondary board** marks **non-liar** positions as `O` and liars/mines/`?` as `X`; liar clues show `±`. See `2lprime-rule.png`. |
+| `2E`+`2L` (`[2EL&]`) | Encrypted + Liar | Clue (3-Grid) | Combined Encrypted (`[2E]`/`[2E^]`) and Liar (`[2L]`/`[2L']`): truth clues equal `cipher(L)`, liar clues equal `cipher(L) ± 1`. | **3-grid layout**: left = liar matrix (`tertiary_board`), center = primary board (`A?`/`B±`), right = cipher matrix (`secondary_board`). See `2el-board.png`. |
 | `2M` | Modulo | Clue | Each clue equals `(mines in 8 surrounding cells) mod 3`. | Values in `{0, 1, 2}`. |
 | `2P` | Product | Clue | Each clue equals the product of Euclidean distances from the clue cell to its **nearest two** mines. | Displayed with radicals like `√2`, `√5`, `√10`, `2√2`, `2√5`. |
 | `2S` | Segment | Global | Each row contains **exactly one** non-empty consecutive horizontal segment of mines. | Every row has `≥ 1` mine in a single contiguous run. |
 | `2S'` | Segment' | Global | No two **consecutive** mine segments in the same row have the same length. | Empty rows are permitted. See `2sprime-rule.png`. |
 | `2T` | Triplet | Global | Neither mines nor non-mines may form 3 consecutive cells in any row or column. | Standard `XXX`/`OOO` forbidden constraint. |
+| `2U` | Unbalanced | Global | Each column on the primary board contains a **different number of mines**. | **Secondary/tertiary board** (`cols x cols` or `(rows+1) x cols`): `A..` = columns `0..cols-1`, `0..` = column mine count. See `2u-rule.png`. |
 | `2X` | Cross | Clue + `[@c]` | Each clue displays two unordered digits `(a, b)` = mine counts in the colored cells and non-colored cells among the 8 surrounding cells. | Requires checkerboard `[@c]` + two-digit cell parser. |
 | `2X'` | Cross' | Clue + `[@c]` | Each single-digit clue equals the number of mines in the colored cells **or** the non-colored cells among the 8 surrounding cells. | Requires checkerboard `[@c]`. See `2xprime-rule.png`. |
 | `2Z` | Zero-sum | Global + `[@c]` | Each row has the same number of mines in colored and uncolored cells. | Requires checkerboard `[@c]`; implies even total mines. See `2z-rule.png`. |

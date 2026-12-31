@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections import deque
 from typing import Callable
 
-from mv_solver.models import Action, CellState, GameState, Move, RuleId
+from mv_solver.models import Action, Board, CellState, GameState, Move, RuleId
 from mv_solver.solver.base import (
     MINE,
     SAFE,
+    TERT_TRAIL_OFFSET,
     UNKNOWN,
     RuleConstraint,
     SolverAbortedError,
@@ -25,6 +26,60 @@ class SolverEngine:
     def __init__(self, default_node_limit: int = 200_000) -> None:
         self.default_node_limit = default_node_limit
 
+    @staticmethod
+    def _tracking_layout(game_state: GameState) -> tuple[RuleId | None, RuleId | None]:
+        rset = set(game_state.hud.rules)
+        e_rule = (
+            RuleId.R2E_CARET
+            if RuleId.R2E_CARET in rset
+            else (RuleId.R2E if RuleId.R2E in rset else None)
+        )
+        l_rule = (
+            RuleId.R2L_PRIME
+            if RuleId.R2L_PRIME in rset
+            else (RuleId.R2L if RuleId.R2L in rset else None)
+        )
+        has_2i = RuleId.R2I in rset
+        has_2u = RuleId.R2U in rset
+        if (e_rule is not None or has_2i) and l_rule is not None:
+            return (e_rule or RuleId.R2I, l_rule)
+        clue_sec = e_rule or l_rule or (RuleId.R2I if has_2i else None)
+        if clue_sec is not None:
+            return (clue_sec, RuleId.R2U if has_2u else None)
+        if has_2u:
+            return (RuleId.R2U, None)
+        return (None, None)
+
+    @staticmethod
+    def _default_track_dims(
+        rule: RuleId | None,
+        track_board: Board | None,
+        game_state: GameState,
+        total_mines: int | None,
+    ) -> tuple[int, int]:
+        if rule is None:
+            return (0, 0)
+        if track_board is not None:
+            return (track_board.rows, track_board.cols)
+        board = game_state.board
+        assert board is not None
+        rules = game_state.hud.rules
+        if rule == RuleId.R2I:
+            return (3, 3)
+        if rule in (RuleId.R2E, RuleId.R2E_CARET):
+            if RuleId.R2M in rules:
+                return (3, 3)
+            if RuleId.R2X in rules:
+                return (5, 5)
+            return (board.rows, board.rows)
+        if rule == RuleId.R2U:
+            if board.rows == board.cols and (
+                total_mines is None or total_mines == board.cols * (board.cols - 1) // 2
+            ):
+                return (board.cols, board.cols)
+            return (board.rows + 1, board.cols)
+        return (board.rows, board.cols)
+
     def _init_state(self, game_state: GameState) -> tuple[SolverState, list[RuleConstraint]]:
         board = game_state.board
         if board is None:
@@ -35,24 +90,13 @@ class SolverEngine:
             total_mines = game_state.hud.remaining_mines + board.count_state(CellState.FLAG)
 
         constraints = build_constraints(game_state)
-        rules = game_state.hud.rules
-        needs_sec = (
-            RuleId.R2E in rules or RuleId.R2L in rules or RuleId.R2I in rules
-        )
+        sec_rule, tert_rule = self._tracking_layout(game_state)
         sec_board = game_state.secondary_board
-        if needs_sec:
-            if sec_board is not None:
-                sec_rows, sec_cols = sec_board.rows, sec_board.cols
-            elif RuleId.R2I in rules:
-                sec_rows, sec_cols = 3, 3
-            elif RuleId.R2E in rules and RuleId.R2M in rules:
-                sec_rows, sec_cols = 3, 3
-            elif RuleId.R2E in rules and RuleId.R2X in rules:
-                sec_rows, sec_cols = 5, 5
-            else:
-                sec_rows, sec_cols = board.rows, board.cols
-        else:
-            sec_rows, sec_cols = 0, 0
+        tert_board = game_state.tertiary_board
+        sec_rows, sec_cols = self._default_track_dims(sec_rule, sec_board, game_state, total_mines)
+        tert_rows, tert_cols = self._default_track_dims(
+            tert_rule, tert_board, game_state, total_mines
+        )
 
         state = SolverState(
             board.rows,
@@ -60,7 +104,18 @@ class SolverEngine:
             total_mines=total_mines,
             sec_rows=sec_rows,
             sec_cols=sec_cols,
+            tert_rows=tert_rows,
+            tert_cols=tert_cols,
         )
+
+        liar_assign: Callable[[int, int], bool] | None = None
+        liar_is_prime = False
+        if tert_rule in (RuleId.R2L, RuleId.R2L_PRIME) and state.tert_n == state.n:
+            liar_assign = state.assign_tert
+            liar_is_prime = tert_rule == RuleId.R2L_PRIME
+        elif sec_rule in (RuleId.R2L, RuleId.R2L_PRIME) and state.sec_n == state.n:
+            liar_assign = state.assign_sec
+            liar_is_prime = sec_rule == RuleId.R2L_PRIME
 
         for r in range(board.rows):
             for c in range(board.cols):
@@ -72,17 +127,24 @@ class SolverEngine:
                 elif cell.state in (CellState.CLUE, CellState.HIDDEN_CLUE):
                     if not state.assign(idx, SAFE):
                         raise UnsatisfiableBoardError(f"Conflict assigning clue at ({r}, {c})")
-                    if RuleId.R2L in rules and cell.liar_marked and needs_sec:
-                        if not state.assign_sec(idx, MINE):
-                            raise UnsatisfiableBoardError(
-                                f"Conflict assigning liar marker at ({r}, {c})"
-                            )
+                    if liar_assign is not None:
+                        if cell.state == CellState.HIDDEN_CLUE:
+                            if not liar_assign(idx, SAFE):
+                                raise UnsatisfiableBoardError(
+                                    f"Conflict rejecting hidden clue on liar board at ({r}, {c})"
+                                )
+                        elif cell.liar_marked:
+                            lval = SAFE if liar_is_prime else MINE
+                            if not liar_assign(idx, lval):
+                                raise UnsatisfiableBoardError(
+                                    f"Conflict assigning liar marker at ({r}, {c})"
+                                )
                 elif cell.state == CellState.UNKNOWN:
                     raise UnsatisfiableBoardError(
                         f"Unrecognized cell at ({r}, {c}) (raw_text={cell.raw_text!r})"
                     )
 
-        if needs_sec and sec_board is not None:
+        if sec_rule is not None and sec_board is not None:
             for r in range(sec_board.rows):
                 for c in range(sec_board.cols):
                     sidx = r * sec_board.cols + c
@@ -100,6 +162,26 @@ class SolverEngine:
                     elif scell.state == CellState.UNKNOWN:
                         raise UnsatisfiableBoardError(
                             f"Unrecognized secondary cell at ({r}, {c}) (raw_text={scell.raw_text!r})"
+                        )
+
+        if tert_rule is not None and tert_board is not None:
+            for r in range(tert_board.rows):
+                for c in range(tert_board.cols):
+                    tidx = r * tert_board.cols + c
+                    tcell = tert_board.cell(r, c)
+                    if tcell.state == CellState.SECONDARY_LOCKED:
+                        if not state.assign_tert(tidx, MINE):
+                            raise UnsatisfiableBoardError(
+                                f"Conflict assigning tertiary lock at ({r}, {c})"
+                            )
+                    elif tcell.state == CellState.SECONDARY_REJECTED:
+                        if not state.assign_tert(tidx, SAFE):
+                            raise UnsatisfiableBoardError(
+                                f"Conflict assigning tertiary reject at ({r}, {c})"
+                            )
+                    elif tcell.state == CellState.UNKNOWN:
+                        raise UnsatisfiableBoardError(
+                            f"Unrecognized tertiary cell at ({r}, {c}) (raw_text={tcell.raw_text!r})"
                         )
 
         if not self._propagate_all(state, constraints):
@@ -163,11 +245,12 @@ class SolverEngine:
         constraints: list[RuleConstraint],
         cell_rank: list[int] | None = None,
     ) -> tuple[str, int]:
-        # 1. Rule-provided secondary variable hints (global MRV across all constraints)
+        # 1. Rule-provided secondary/tertiary variable hints (global MRV across all constraints)
+        best_aux_len = 1_000_000
+        best_aux_kind = ""
+        best_aux_idx = -1
         if state.sec_unknown_count > 0:
             sec_vals = state.sec_vals
-            best_sec_len = 1_000_000
-            best_sec_sidx = -1
             for cons in constraints:
                 cands = cons.priority_sec_branch_candidates(state)
                 if not cands:
@@ -179,11 +262,29 @@ class SolverEngine:
                         if first_u < 0:
                             first_u = sidx
                         u_cnt += 1
-                if u_cnt > 0 and u_cnt < best_sec_len:
-                    best_sec_len = u_cnt
-                    best_sec_sidx = first_u
-            if best_sec_sidx >= 0:
-                return ("sec", best_sec_sidx)
+                if u_cnt > 0 and u_cnt < best_aux_len:
+                    best_aux_len = u_cnt
+                    best_aux_kind = "sec"
+                    best_aux_idx = first_u
+        if state.tert_unknown_count > 0:
+            tert_vals = state.tert_vals
+            for cons in constraints:
+                cands = cons.priority_tert_branch_candidates(state)
+                if not cands:
+                    continue
+                first_u = -1
+                u_cnt = 0
+                for tidx in cands:
+                    if tert_vals[tidx] == UNKNOWN:
+                        if first_u < 0:
+                            first_u = tidx
+                        u_cnt += 1
+                if u_cnt > 0 and u_cnt < best_aux_len:
+                    best_aux_len = u_cnt
+                    best_aux_kind = "tert"
+                    best_aux_idx = first_u
+        if best_aux_idx >= 0:
+            return (best_aux_kind, best_aux_idx)
 
         # 2. Rule-provided primary variable hints
         if state.unknown_count > 0:
@@ -263,10 +364,13 @@ class SolverEngine:
             if best_idx >= 0:
                 return ("pri", best_idx)
 
-        # 4. Fallback secondary
+        # 4. Fallback secondary / tertiary
         for sidx in range(state.sec_n):
             if state.sec_vals[sidx] == UNKNOWN:
                 return ("sec", sidx)
+        for tidx in range(state.tert_n):
+            if state.tert_vals[tidx] == UNKNOWN:
+                return ("tert", tidx)
 
         return ("", -1)
 
@@ -337,14 +441,15 @@ class SolverEngine:
         constraints: list[RuleConstraint],
         assumptions: list[tuple[int, int]] | None = None,
         sec_assumptions: list[tuple[int, int]] | None = None,
+        tert_assumptions: list[tuple[int, int]] | None = None,
         node_limit: int | None = None,
         prefer_val: int = MINE,
         cell_rank: list[int] | None = None,
         should_abort: Callable[[], bool] | None = None,
-    ) -> tuple[tuple[list[int], list[int]] | None, bool]:
-        """Search for one valid complete assignment `(primary_vals, sec_vals)`.
+    ) -> tuple[tuple[list[int], list[int], list[int]] | None, bool]:
+        """Search for one valid complete assignment `(primary_vals, sec_vals, tert_vals)`.
 
-        Returns `(witness_pair, timed_out)`. When `timed_out` is True, callers
+        Returns `(witness_triple, timed_out)`. When `timed_out` is True, callers
         MUST NOT treat `None` as a proof of unsatisfiability.
         """
         limit = node_limit if node_limit is not None else self.default_node_limit
@@ -369,13 +474,20 @@ class SolverEngine:
                 if not state.assign_sec(sidx, val):
                     state.undo_to(base_mark)
                     return None, False
-        if (assumptions or sec_assumptions) and not propagate_split(state, cheap, expensive):
+        if tert_assumptions:
+            for tidx, val in tert_assumptions:
+                if not state.assign_tert(tidx, val):
+                    state.undo_to(base_mark)
+                    return None, False
+        if (assumptions or sec_assumptions or tert_assumptions) and not propagate_split(
+            state, cheap, expensive
+        ):
             state.undo_to(base_mark)
             return None, False
 
         second_val = SAFE if prefer_val == MINE else MINE
 
-        def dfs() -> tuple[list[int], list[int]] | None:
+        def dfs() -> tuple[list[int], list[int], list[int]] | None:
             nodes[0] += 1
             if should_abort is not None and (nodes[0] & 511) == 0 and should_abort():
                 aborted[0] = True
@@ -383,16 +495,25 @@ class SolverEngine:
             if nodes[0] > limit:
                 timed_out[0] = True
                 return None
-            if state.unknown_count == 0 and state.sec_unknown_count == 0:
+            if (
+                state.unknown_count == 0
+                and state.sec_unknown_count == 0
+                and state.tert_unknown_count == 0
+            ):
                 if self._check_all(state, constraints):
-                    return (state.snapshot(), state.snapshot_sec())
+                    return (state.snapshot(), state.snapshot_sec(), state.snapshot_tert())
                 return None
 
             kind, var = self._choose_branch_var(state, constraints, cell_rank=cell_rank)
             if var < 0:
                 return None
 
-            assign_fn = state.assign_sec if kind == "sec" else state.assign
+            if kind == "sec":
+                assign_fn = state.assign_sec
+            elif kind == "tert":
+                assign_fn = state.assign_tert
+            else:
+                assign_fn = state.assign
             for val in (prefer_val, second_val):
                 m = state.mark()
                 if assign_fn(var, val) and propagate_split(state, cheap, expensive):
@@ -451,11 +572,15 @@ class SolverEngine:
         sec_board = game_state.secondary_board
         has_sec = sec_board is not None and state.sec_n > 0
         sec_cols = sec_board.cols if sec_board is not None else 0
+        tert_board = game_state.tertiary_board
+        has_tert = tert_board is not None and state.tert_n > 0
+        tert_cols = tert_board.cols if tert_board is not None else 0
 
         # Collect forced moves already implied by initial fixpoint propagation
         forced_moves: list[Move] = []
         forced_pri: set[int] = set()
         forced_sec: set[int] = set()
+        forced_tert: set[int] = set()
 
         for r in range(board.rows):
             for c in range(cols):
@@ -497,6 +622,30 @@ class SolverEngine:
                         )
                         forced_sec.add(sidx)
 
+        if has_tert and tert_board is not None:
+            for r in range(tert_board.rows):
+                for c in range(tert_cols):
+                    tidx = r * tert_cols + c
+                    if (
+                        tert_board.cell(r, c).state == CellState.SECONDARY_UNDECIDED
+                        and state.tert_vals[tidx] != UNKNOWN
+                    ):
+                        action = (
+                            Action.SECONDARY_LOCK
+                            if state.tert_vals[tidx] == MINE
+                            else Action.SECONDARY_REJECT
+                        )
+                        forced_moves.append(
+                            Move(
+                                row=r,
+                                col=c,
+                                action=action,
+                                board_target="tertiary",
+                                reason="Unit/bijection propagation",
+                            )
+                        )
+                        forced_tert.add(tidx)
+
         if forced_moves and not find_all:
             return self._sort_moves(forced_moves)
 
@@ -517,8 +666,19 @@ class SolverEngine:
             if (has_sec and sec_board is not None)
             else []
         )
+        unknown_tert = (
+            [
+                r * tert_cols + c
+                for r in range(tert_board.rows)
+                for c in range(tert_cols)
+                if tert_board.cell(r, c).state == CellState.SECONDARY_UNDECIDED
+                and state.tert_vals[r * tert_cols + c] == UNKNOWN
+            ]
+            if (has_tert and tert_board is not None)
+            else []
+        )
 
-        if not unknown_pri and not unknown_sec:
+        if not unknown_pri and not unknown_sec and not unknown_tert:
             return self._sort_moves(forced_moves)
 
         # Rules like [Q] propagate strongly on SAFE and passively on MINE.
@@ -528,7 +688,7 @@ class SolverEngine:
         # Compute exact D4 symmetry subgroup preserving active rules and current board state
         sym_perms = (
             compute_board_symmetries(game_state)
-            if state.sec_n == 0
+            if (state.sec_n == 0 and state.tert_n == 0)
             else [list(range(state.n))]
         )
         has_sym = len(sym_perms) > 1
@@ -547,14 +707,16 @@ class SolverEngine:
         if witness0 is None:
             raise UnsatisfiableBoardError("No valid solution exists for current board")
 
-        w0_pri, w0_sec = witness0
+        w0_pri, w0_sec, w0_tert = witness0
         cand_pri_mine = {u for u in unknown_pri if w0_pri[u] == MINE}
         cand_pri_safe = {u for u in unknown_pri if w0_pri[u] == SAFE}
         cand_sec_lock = {u for u in unknown_sec if w0_sec[u] == MINE}
         cand_sec_rej = {u for u in unknown_sec if w0_sec[u] == SAFE}
+        cand_tert_lock = {u for u in unknown_tert if w0_tert[u] == MINE}
+        cand_tert_rej = {u for u in unknown_tert if w0_tert[u] == SAFE}
 
-        def intersect_witness(ap: list[int], asec: list[int]) -> None:
-            nonlocal cand_pri_mine, cand_pri_safe, cand_sec_lock, cand_sec_rej
+        def intersect_witness(ap: list[int], asec: list[int], atert: list[int]) -> None:
+            nonlocal cand_pri_mine, cand_pri_safe, cand_sec_lock, cand_sec_rej, cand_tert_lock, cand_tert_rej
             if has_sym:
                 cand_pri_mine = {
                     x for x in cand_pri_mine if all(ap[perm[x]] == MINE for perm in sym_perms)
@@ -569,10 +731,14 @@ class SolverEngine:
                 cand_sec_lock = {x for x in cand_sec_lock if asec[x] == MINE}
             if cand_sec_rej:
                 cand_sec_rej = {x for x in cand_sec_rej if asec[x] == SAFE}
+            if cand_tert_lock:
+                cand_tert_lock = {x for x in cand_tert_lock if atert[x] == MINE}
+            if cand_tert_rej:
+                cand_tert_rej = {x for x in cand_tert_rej if atert[x] == SAFE}
 
         # Free witness multiplication across board symmetries
         if has_sym:
-            intersect_witness(w0_pri, w0_sec)
+            intersect_witness(w0_pri, w0_sec, w0_tert)
 
         # Diverse witness seeding to quickly eliminate unconstrained cells on sparse boards
         eff_limit = node_limit if node_limit is not None else self.default_node_limit
@@ -591,18 +757,19 @@ class SolverEngine:
                     should_abort=should_abort,
                 )
                 if not sto and sw is not None:
-                    intersect_witness(sw[0], sw[1])
+                    intersect_witness(sw[0], sw[1], sw[2])
 
         cheap, expensive = self._split_constraints(constraints)
 
         def assert_proven_and_harvest(kind: str, var_idx: int, forced_val: int) -> None:
             """Assert a mathematically proven assignment onto `state` and harvest implied moves."""
             mark_before = state.mark()
-            ok = (
-                state.assign(var_idx, forced_val)
-                if kind == "pri"
-                else state.assign_sec(var_idx, forced_val)
-            )
+            if kind == "pri":
+                ok = state.assign(var_idx, forced_val)
+            elif kind == "sec":
+                ok = state.assign_sec(var_idx, forced_val)
+            else:
+                ok = state.assign_tert(var_idx, forced_val)
             if ok:
                 ok = self._propagate_split(state, cheap, expensive)
             if not ok:
@@ -626,28 +793,53 @@ class SolverEngine:
                                 )
                             )
                             forced_pri.add(entry)
-                elif has_sec and sec_board is not None:
-                    se = ~entry
-                    cand_sec_lock.discard(se)
-                    cand_sec_rej.discard(se)
-                    if se not in forced_sec:
-                        r, c = divmod(se, sec_cols)
-                        if sec_board.cell(r, c).state == CellState.SECONDARY_UNDECIDED:
-                            act = (
-                                Action.SECONDARY_LOCK
-                                if state.sec_vals[se] == MINE
-                                else Action.SECONDARY_REJECT
-                            )
-                            forced_moves.append(
-                                Move(
-                                    row=r,
-                                    col=c,
-                                    action=act,
-                                    board_target="secondary",
-                                    reason="Proven by refutation",
+                else:
+                    raw = ~entry
+                    if raw < TERT_TRAIL_OFFSET:
+                        if has_sec and sec_board is not None:
+                            se = raw
+                            cand_sec_lock.discard(se)
+                            cand_sec_rej.discard(se)
+                            if se not in forced_sec:
+                                r, c = divmod(se, sec_cols)
+                                if sec_board.cell(r, c).state == CellState.SECONDARY_UNDECIDED:
+                                    act = (
+                                        Action.SECONDARY_LOCK
+                                        if state.sec_vals[se] == MINE
+                                        else Action.SECONDARY_REJECT
+                                    )
+                                    forced_moves.append(
+                                        Move(
+                                            row=r,
+                                            col=c,
+                                            action=act,
+                                            board_target="secondary",
+                                            reason="Proven by refutation",
+                                        )
+                                    )
+                                    forced_sec.add(se)
+                    elif has_tert and tert_board is not None:
+                        te = raw - TERT_TRAIL_OFFSET
+                        cand_tert_lock.discard(te)
+                        cand_tert_rej.discard(te)
+                        if te not in forced_tert:
+                            r, c = divmod(te, tert_cols)
+                            if tert_board.cell(r, c).state == CellState.SECONDARY_UNDECIDED:
+                                act = (
+                                    Action.SECONDARY_LOCK
+                                    if state.tert_vals[te] == MINE
+                                    else Action.SECONDARY_REJECT
                                 )
-                            )
-                            forced_sec.add(se)
+                                forced_moves.append(
+                                    Move(
+                                        row=r,
+                                        col=c,
+                                        action=act,
+                                        board_target="tertiary",
+                                        reason="Proven by refutation",
+                                    )
+                                )
+                                forced_tert.add(te)
 
         initial_assigned = [
             r * cols + c
@@ -692,7 +884,7 @@ class SolverEngine:
                     cand_pri_safe.discard(u)
                 continue
             if alt_w is not None:
-                intersect_witness(alt_w[0], alt_w[1])
+                intersect_witness(alt_w[0], alt_w[1], alt_w[2])
             else:
                 orbit = (
                     sorted({perm[u] for perm in sym_perms})
@@ -745,7 +937,7 @@ class SolverEngine:
                 cand_sec_rej.discard(sidx)
                 continue
             if alt_w is not None:
-                intersect_witness(alt_w[0], alt_w[1])
+                intersect_witness(alt_w[0], alt_w[1], alt_w[2])
             else:
                 if sidx not in forced_sec:
                     r, c = divmod(sidx, sec_cols)
@@ -765,6 +957,50 @@ class SolverEngine:
                     return self._sort_moves(forced_moves)
                 assert_proven_and_harvest("sec", sidx, forced_val)
 
+        for tidx in unknown_tert:
+            _check_abort()
+            if state.tert_vals[tidx] != UNKNOWN:
+                continue
+            if tidx in cand_tert_lock:
+                alt_val, forced_val, action = SAFE, MINE, Action.SECONDARY_LOCK
+            elif tidx in cand_tert_rej:
+                alt_val, forced_val, action = MINE, SAFE, Action.SECONDARY_REJECT
+            else:
+                continue
+
+            alt_w, alt_to = self.solve_feasibility_full(
+                state,
+                constraints,
+                tert_assumptions=[(tidx, alt_val)],
+                node_limit=node_limit,
+                prefer_val=init_prefer_val,
+                should_abort=should_abort,
+            )
+            if alt_to:
+                cand_tert_lock.discard(tidx)
+                cand_tert_rej.discard(tidx)
+                continue
+            if alt_w is not None:
+                intersect_witness(alt_w[0], alt_w[1], alt_w[2])
+            else:
+                if tidx not in forced_tert:
+                    r, c = divmod(tidx, tert_cols)
+                    forced_moves.append(
+                        Move(
+                            row=r,
+                            col=c,
+                            action=action,
+                            board_target="tertiary",
+                            reason="Proven by refutation",
+                        )
+                    )
+                    forced_tert.add(tidx)
+                cand_tert_lock.discard(tidx)
+                cand_tert_rej.discard(tidx)
+                if not find_all:
+                    return self._sort_moves(forced_moves)
+                assert_proven_and_harvest("tert", tidx, forced_val)
+
         return self._sort_moves(forced_moves)
 
     @staticmethod
@@ -775,4 +1011,13 @@ class SolverEngine:
             Action.SECONDARY_LOCK: 2,
             Action.SECONDARY_REJECT: 3,
         }
-        return sorted(moves, key=lambda m: (order.get(m.action, 9), m.row, m.col))
+        target_order = {"primary": 0, "secondary": 1, "tertiary": 2}
+        return sorted(
+            moves,
+            key=lambda m: (
+                order.get(m.action, 9),
+                target_order.get(m.board_target, 9),
+                m.row,
+                m.col,
+            ),
+        )

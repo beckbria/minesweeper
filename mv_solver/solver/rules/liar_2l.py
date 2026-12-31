@@ -1,4 +1,4 @@
-"""Rule [2L] Liar: each row and column has exact 1 liar (±1 off from actual count; composable with [2D], [2M])."""
+"""Rule [2L]/[2L'] Liar: each row and column has exact 1 liar ([2L]) or 1 non-liar ([2L']); composable with [2D], [2M]."""
 
 from __future__ import annotations
 
@@ -29,10 +29,13 @@ class Liar2LConstraint(RuleConstraint):
         self,
         game_state: GameState,
         *,
+        liar_prime: bool = False,
         use_deviation: bool = False,
         use_deviation_prime: bool = False,
         use_modulo: bool = False,
     ) -> None:
+        self.liar_prime = liar_prime
+        self.rule_id = RuleId.R2L_PRIME if liar_prime else RuleId.R2L
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Liar [2L] constraint")
@@ -107,7 +110,9 @@ class Liar2LConstraint(RuleConstraint):
         if state.mark() > prev_mark:
             return True
 
-        # 3. Clue propagation coupled with liar flag
+        # 3. Clue propagation coupled with liar/non-liar flag
+        truth_val = MINE if self.liar_prime else SAFE
+        liar_val = SAFE if self.liar_prime else MINE
         use_modulo = self.use_modulo
         for idx, target, nbs in self.clues:
             deg = len(nbs)
@@ -129,12 +134,12 @@ class Liar2LConstraint(RuleConstraint):
             liar_counts = sorted(liar_counts_set)
 
             sv = sec[idx]
-            if sv == SAFE:  # Truth-teller
+            if sv == truth_val:  # Truth-teller
                 if not truth_counts:
                     return False
                 if not self._prop_bounds(state, nbs, truth_counts[0], truth_counts[-1], m, u):
                     return False
-            elif sv == MINE:  # Liar
+            elif sv == liar_val:  # Liar
                 if not liar_counts:
                     return False
                 if not self._prop_bounds(state, nbs, liar_counts[0], liar_counts[-1], m, u):
@@ -143,11 +148,11 @@ class Liar2LConstraint(RuleConstraint):
                 if not truth_counts and not liar_counts:
                     return False
                 if not truth_counts:
-                    if not state.assign_sec(idx, MINE):
+                    if not state.assign_sec(idx, liar_val):
                         return False
                     return True
                 if not liar_counts:
-                    if not state.assign_sec(idx, SAFE):
+                    if not state.assign_sec(idx, truth_val):
                         return False
                     return True
                 lo = min(truth_counts[0], liar_counts[0])
@@ -166,12 +171,13 @@ class Liar2LConstraint(RuleConstraint):
         for i in range(state.n):
             if vals[i] == MINE and sec[i] == MINE:
                 return False
+        truth_val = MINE if self.liar_prime else SAFE
         use_modulo = self.use_modulo
         for idx, target, nbs in self.clues:
             actual = sum(1 for nb in nbs if vals[nb] == MINE)
             if use_modulo:
                 actual %= 3
-            if sec[idx] == SAFE:
+            if sec[idx] == truth_val:
                 if actual != target:
                     return False
             else:

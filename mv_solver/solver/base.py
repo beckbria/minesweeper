@@ -9,6 +9,7 @@ from mv_solver.models import GameState, RuleId
 UNKNOWN = -1
 SAFE = 0
 MINE = 1
+TERT_TRAIL_OFFSET = 1 << 20
 
 
 class SolverError(Exception):
@@ -37,6 +38,8 @@ class SolverState:
         total_mines: int | None = None,
         sec_rows: int = 0,
         sec_cols: int = 0,
+        tert_rows: int = 0,
+        tert_cols: int = 0,
     ) -> None:
         self.rows = rows
         self.cols = cols
@@ -71,8 +74,22 @@ class SolverState:
         self.sec_change_seq: int = 0
         self._sec_bij_clean_seq: int = -1
         self._sec_bij_clean_k: int = 0
+        self._sec_bij_clean_deg: int = 0
 
-        # Trail encodes primary indices as `idx >= 0`, secondary indices as `~sidx < 0`
+        # Optional tertiary board binary matrix (-1=UNKNOWN, 0=REJECTED, 1=LOCKED)
+        self.tert_rows = tert_rows
+        self.tert_cols = tert_cols
+        self.tert_n = tert_rows * tert_cols
+        self.tert_vals: list[int] = [UNKNOWN] * self.tert_n
+        self.tert_locked_count = 0
+        self.tert_rejected_count = 0
+        self.tert_change_seq: int = 0
+        self._tert_bij_clean_seq: int = -1
+        self._tert_bij_clean_k: int = 0
+        self._tert_bij_clean_deg: int = 0
+
+        # Trail encodes primary indices as `idx >= 0`, secondary as `~sidx`,
+        # and tertiary as `~(TERT_TRAIL_OFFSET + tidx)`
         self.trail: list[int] = []
         self.changed = False
 
@@ -102,6 +119,10 @@ class SolverState:
     def sec_unknown_count(self) -> int:
         return self.sec_n - self.sec_locked_count - self.sec_rejected_count
 
+    @property
+    def tert_unknown_count(self) -> int:
+        return self.tert_n - self.tert_locked_count - self.tert_rejected_count
+
     def mark(self) -> int:
         return len(self.trail)
 
@@ -109,6 +130,7 @@ class SolverState:
         trail = self.trail
         vals = self.vals
         sec_vals = self.sec_vals
+        tert_vals = self.tert_vals
         while len(trail) > mark:
             entry = trail.pop()
             if entry >= 0:
@@ -121,14 +143,24 @@ class SolverState:
                     self.safe_count -= 1
                     self.safe_mask ^= 1 << entry
             else:
-                sidx = ~entry
-                sv = sec_vals[sidx]
-                sec_vals[sidx] = UNKNOWN
-                if sv == MINE:
-                    self.sec_locked_count -= 1
-                elif sv == SAFE:
-                    self.sec_rejected_count -= 1
-                self.sec_change_seq += 1
+                raw = ~entry
+                if raw < TERT_TRAIL_OFFSET:
+                    sv = sec_vals[raw]
+                    sec_vals[raw] = UNKNOWN
+                    if sv == MINE:
+                        self.sec_locked_count -= 1
+                    elif sv == SAFE:
+                        self.sec_rejected_count -= 1
+                    self.sec_change_seq += 1
+                else:
+                    tidx = raw - TERT_TRAIL_OFFSET
+                    tv = tert_vals[tidx]
+                    tert_vals[tidx] = UNKNOWN
+                    if tv == MINE:
+                        self.tert_locked_count -= 1
+                    elif tv == SAFE:
+                        self.tert_rejected_count -= 1
+                    self.tert_change_seq += 1
 
     def assign(self, idx: int, val: int) -> bool:
         """Assign cell `idx` to SAFE (0) or MINE (1). Returns False on conflict."""
@@ -218,11 +250,31 @@ class SolverState:
             self.sec_rejected_count += 1
         return True
 
+    def assign_tert(self, tidx: int, val: int) -> bool:
+        """Assign tertiary cell `tidx` to REJECTED (0) or LOCKED (1). Returns False on conflict."""
+        cur = self.tert_vals[tidx]
+        if cur == val:
+            return True
+        if cur != UNKNOWN:
+            return False
+        self.tert_vals[tidx] = val
+        self.trail.append(~(TERT_TRAIL_OFFSET + tidx))
+        self.changed = True
+        self.tert_change_seq += 1
+        if val == MINE:
+            self.tert_locked_count += 1
+        else:
+            self.tert_rejected_count += 1
+        return True
+
     def snapshot(self) -> list[int]:
         return list(self.vals)
 
     def snapshot_sec(self) -> list[int]:
         return list(self.sec_vals)
+
+    def snapshot_tert(self) -> list[int]:
+        return list(self.tert_vals)
 
 
 class RuleConstraint(ABC):
@@ -248,6 +300,10 @@ class RuleConstraint(ABC):
 
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
         """Optional heuristic ordering of UNKNOWN secondary cell indices to branch on next."""
+        return []
+
+    def priority_tert_branch_candidates(self, state: SolverState) -> list[int]:
+        """Optional heuristic ordering of UNKNOWN tertiary cell indices to branch on next."""
         return []
 
 

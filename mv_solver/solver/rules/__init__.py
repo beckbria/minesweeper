@@ -28,7 +28,11 @@ from mv_solver.solver.rules.deviation_2d import (
     Deviation2DConstraint,
     DeviationPrime2DConstraint,
 )
-from mv_solver.solver.rules.encrypted_2e import Encrypted2EConstraint
+from mv_solver.solver.rules.encrypted_2e import (
+    Encrypted2EConstraint,
+    EncryptedCaret2ECaretConstraint,
+)
+from mv_solver.solver.rules.encrypted_liar_2el import EncryptedLiar2E2LConstraint
 from mv_solver.solver.rules.flowers_2f import Flowers2FConstraint
 from mv_solver.solver.rules.group_2g import (
     GROUP_PRIME_SIZE,
@@ -76,6 +80,7 @@ from mv_solver.solver.rules.product_2p import (
 from mv_solver.solver.rules.segment_2s import Segment2SConstraint, SegmentPrime2SConstraint
 from mv_solver.solver.rules.selfref_2eprime import SelfReferential2EPrimeConstraint
 from mv_solver.solver.rules.triplet_2t import Triplet2TConstraint
+from mv_solver.solver.rules.unbalanced_2u import Unbalanced2UConstraint
 from mv_solver.solver.rules.vanilla import GlobalMineCountConstraint, VanillaClueConstraint
 from mv_solver.solver.rules.zerosum_2z import ZeroSum2ZConstraint
 
@@ -118,17 +123,20 @@ IMPLEMENTED_RULES: frozenset[RuleId] = frozenset(
         RuleId.R2D_PRIME,
         RuleId.R2E,
         RuleId.R2E_PRIME,
+        RuleId.R2E_CARET,
         RuleId.R2F,
         RuleId.R2G,
         RuleId.R2G_PRIME,
         RuleId.R2H,
         RuleId.R2I,
         RuleId.R2L,
+        RuleId.R2L_PRIME,
         RuleId.R2M,
         RuleId.R2P,
         RuleId.R2S,
         RuleId.R2S_PRIME,
         RuleId.R2T,
+        RuleId.R2U,
         RuleId.R2X,
         RuleId.R2X_PRIME,
         RuleId.R2Z,
@@ -157,8 +165,10 @@ ALTERNATE_CLUE_RULES: frozenset[RuleId] = frozenset(
         RuleId.R2D_PRIME,
         RuleId.R2E,
         RuleId.R2E_PRIME,
+        RuleId.R2E_CARET,
         RuleId.R2I,
         RuleId.R2L,
+        RuleId.R2L_PRIME,
         RuleId.R2M,
         RuleId.R2P,
         RuleId.R2X,
@@ -402,8 +412,10 @@ MV2_CLUE_RULES: frozenset[RuleId] = frozenset(
         RuleId.R2D_PRIME,
         RuleId.R2E,
         RuleId.R2E_PRIME,
+        RuleId.R2E_CARET,
         RuleId.R2I,
         RuleId.R2L,
+        RuleId.R2L_PRIME,
         RuleId.R2M,
         RuleId.R2P,
         RuleId.R2X,
@@ -452,6 +464,7 @@ def _filter_board_clues(
         hud=game_state.hud,
         board=sub_board,
         secondary_board=game_state.secondary_board,
+        tertiary_board=game_state.tertiary_board,
         next_button=game_state.next_button,
         finish_button=game_state.finish_button,
         image_size=game_state.image_size,
@@ -478,12 +491,16 @@ def _build_single_mv2_clue_constraint(
         return DeviationPrime2DConstraint(rows, cols, build_clue_list(game_state))
     if clue_rule == RuleId.R2E:
         return Encrypted2EConstraint(game_state)
+    if clue_rule == RuleId.R2E_CARET:
+        return EncryptedCaret2ECaretConstraint(game_state)
     if clue_rule == RuleId.R2E_PRIME:
         return SelfReferential2EPrimeConstraint(game_state)
     if clue_rule == RuleId.R2I:
         return Incompleteness2IConstraint(game_state)
     if clue_rule == RuleId.R2L:
         return Liar2LConstraint(game_state)
+    if clue_rule == RuleId.R2L_PRIME:
+        return Liar2LConstraint(game_state, liar_prime=True)
     if clue_rule == RuleId.R2M:
         return Modulo2MConstraint(build_clue_list(game_state))
     if clue_rule == RuleId.R2P:
@@ -504,22 +521,33 @@ def _build_mv2_hash_constraints(
     if board is None:
         return []
     extra_set = frozenset(extra_board_clue_rules)
-    # Only secondary-board MV2 clue rules ([2E], [2L], [2I]) stack at board level with [2#].
-    allowed_board_extras = frozenset({RuleId.R2E, RuleId.R2L, RuleId.R2I})
+    # Only secondary-board MV2 clue rules ([2E], [2E^], [2L], [2L'], [2I]) stack at board level with [2#].
+    allowed_board_extras = frozenset(
+        {RuleId.R2E, RuleId.R2E_CARET, RuleId.R2L, RuleId.R2L_PRIME, RuleId.R2I}
+    )
     if not extra_set.issubset(allowed_board_extras) or len(extra_set) > 1:
         names = ", ".join(f"[{r.value}]" for r in [RuleId.R2HASH, *extra_board_clue_rules])
         raise UnsupportedRuleError(
             f"Combining multiple clue-interpretation rules ({names}) is not supported."
         )
 
+    e_extra = (
+        RuleId.R2E
+        if RuleId.R2E in extra_set
+        else (RuleId.R2E_CARET if RuleId.R2E_CARET in extra_set else None)
+    )
     by_rset: dict[frozenset[RuleId], set[tuple[int, int]]] = defaultdict(set)
     linear_2e_coords: set[tuple[int, int]] = set()
-    linear_2e_rsets = frozenset(
-        {
-            frozenset({RuleId.R2E}),
-            frozenset({RuleId.R2E, RuleId.R2D}),
-            frozenset({RuleId.R2E, RuleId.R2D_PRIME}),
-        }
+    linear_2e_rsets = (
+        frozenset(
+            {
+                frozenset({e_extra}),
+                frozenset({e_extra, RuleId.R2D}),
+                frozenset({e_extra, RuleId.R2D_PRIME}),
+            }
+        )
+        if e_extra is not None
+        else frozenset()
     )
     for r in range(board.rows):
         for c in range(board.cols):
@@ -535,20 +563,20 @@ def _build_mv2_hash_constraints(
             # Drop redundant Vanilla [V] when paired with another rule
             if len(rset) > 1 and RuleId.V in rset:
                 rset = rset - {RuleId.V}
-            # In [2E][2#], strip [2E] from unencrypted/decoded non-linear clues
-            if RuleId.R2E in extra_set:
+            # In [2E][2#] / [2E^][2#], strip [2E]/[2E^] from unencrypted/decoded non-linear clues
+            if e_extra is not None:
                 if RuleId.R2P in rset and cell.product_sq is not None:
-                    rset = rset - {RuleId.R2E}
+                    rset = rset - {e_extra}
                 elif RuleId.R2M in rset and cell.clue_value is not None and not cell.clue_letter:
-                    rset = rset - {RuleId.R2E}
+                    rset = rset - {e_extra}
                 elif (
                     RuleId.R2X in rset
                     and cell.clue_pair is not None
                     and (cell.clue_pair_tokens is None or all(t.isdigit() for t in cell.clue_pair_tokens))
                 ):
-                    rset = rset - {RuleId.R2E}
+                    rset = rset - {e_extra}
                 elif RuleId.R2A in rset and cell.clue_value is not None and not cell.clue_letter:
-                    rset = rset - {RuleId.R2E}
+                    rset = rset - {e_extra}
                 elif rset in linear_2e_rsets:
                     linear_2e_coords.add((r, c))
                     continue
@@ -559,7 +587,7 @@ def _build_mv2_hash_constraints(
             pri = 0
         elif RuleId.R2X in rset:
             pri = 1
-        elif rset.issubset({RuleId.V, RuleId.R2D, RuleId.R2D_PRIME, RuleId.R2E}):
+        elif rset.issubset({RuleId.V, RuleId.R2D, RuleId.R2D_PRIME, RuleId.R2E, RuleId.R2E_CARET}):
             pri = 2
         elif RuleId.R2X_PRIME in rset:
             pri = 3
@@ -571,6 +599,11 @@ def _build_mv2_hash_constraints(
             pri = 6
         return (pri, tuple(sorted(r.value for r in rset)))
 
+    linear_cls = (
+        EncryptedCaret2ECaretConstraint
+        if e_extra == RuleId.R2E_CARET
+        else Encrypted2EConstraint
+    )
     out: list[RuleConstraint] = []
     used_board_extra = False
     linear_2e_added = False
@@ -579,7 +612,7 @@ def _build_mv2_hash_constraints(
     for rset, coords in sorted(by_rset.items(), key=lambda kv: _rset_priority(kv[0])):
         if not linear_2e_added and linear_2e_coords and _rset_priority(rset)[0] > 2:
             sub_gs = _filter_board_clues(game_state, linear_2e_coords)
-            out.append(Encrypted2EConstraint(sub_gs, use_cell_rules=True))
+            out.append(linear_cls(sub_gs, use_cell_rules=True))
             linear_2e_added = True
         sub_gs = _filter_board_clues(game_state, coords)
         if extra_set and extra_set.issubset(rset):
@@ -594,7 +627,7 @@ def _build_mv2_hash_constraints(
             )
     if not linear_2e_added and linear_2e_coords:
         sub_gs = _filter_board_clues(game_state, linear_2e_coords)
-        out.append(Encrypted2EConstraint(sub_gs, use_cell_rules=True))
+        out.append(linear_cls(sub_gs, use_cell_rules=True))
 
     if extra_board_clue_rules and not used_board_extra:
         # Ensure secondary-board bijection/mask is enforced even with 0 active clues of that type
@@ -619,8 +652,12 @@ def _build_mv2_combined_clue_constraint(
         )
 
     has_2e = RuleId.R2E in clue_set
+    has_2e_caret = RuleId.R2E_CARET in clue_set
+    has_any_2e = has_2e or has_2e_caret
     has_2e_prime = RuleId.R2E_PRIME in clue_set
     has_2l = RuleId.R2L in clue_set
+    has_2l_prime = RuleId.R2L_PRIME in clue_set
+    has_any_2l = has_2l or has_2l_prime
     has_2i = RuleId.R2I in clue_set
     has_2p = RuleId.R2P in clue_set
     has_2a = RuleId.R2A in clue_set
@@ -630,22 +667,40 @@ def _build_mv2_combined_clue_constraint(
     has_2d_prime = RuleId.R2D_PRIME in clue_set
     has_2m = RuleId.R2M in clue_set
 
-    # Dual secondary-board conflict ([2E] cipher table vs [2L] liar matrix vs [2I] 3x3 mask)
-    if sum([has_2e, has_2l, has_2i]) > 1:
+    # Conflicting variants within the same clue family or incompatible [2I]
+    if (
+        (has_2e and has_2e_caret)
+        or (has_any_2e and has_2e_prime)
+        or (has_2l and has_2l_prime)
+        or (has_2d and has_2d_prime)
+        or (has_2x and has_2x_prime)
+        or (has_2i and (has_any_2e or has_any_2l))
+    ):
         raise UnsupportedRuleError(
             f"Combining multiple clue-interpretation rules ({names}) is not supported."
         )
-    # Conflicting variants within the same clue family
-    if (has_2d and has_2d_prime) or (has_2x and has_2x_prime) or (has_2e and has_2e_prime):
-        raise UnsupportedRuleError(
-            f"Combining multiple clue-interpretation rules ({names}) is not supported."
+
+    # 3-grid Encrypted + Liar ([2E]/[2E^] + [2L]/[2L'], optionally with [2D]/[2D']/[2M])
+    if has_any_2e and has_any_2l:
+        if has_2p or has_2a or has_2x or has_2x_prime or has_2e_prime or has_2i:
+            raise UnsupportedRuleError(
+                f"Combining multiple clue-interpretation rules ({names}) is not supported."
+            )
+        return EncryptedLiar2E2LConstraint(
+            game_state,
+            caret=has_2e_caret,
+            liar_prime=has_2l_prime,
+            use_deviation=has_2d,
+            use_deviation_prime=has_2d_prime,
+            use_modulo=has_2m,
         )
-    # Product [2P] composes with Liar [2L] or Encrypted [2E]
+
+    # Product [2P] composes with Liar [2L]/[2L'] or Encrypted [2E]/[2E^]
     if has_2p:
-        if clue_set == {RuleId.R2P, RuleId.R2L}:
-            return LiarProduct2L2PConstraint(game_state)
-        if clue_set == {RuleId.R2P, RuleId.R2E}:
-            return EncryptedProduct2E2PConstraint(game_state)
+        if has_any_2l and len(clue_set) == 2:
+            return LiarProduct2L2PConstraint(game_state, liar_prime=has_2l_prime)
+        if has_any_2e and len(clue_set) == 2:
+            return EncryptedProduct2E2PConstraint(game_state, caret=has_2e_caret)
         raise UnsupportedRuleError(
             f"Combining multiple clue-interpretation rules ({names}) is not supported."
         )
@@ -668,20 +723,26 @@ def _build_mv2_combined_clue_constraint(
 
     if has_2a:
         fmask = _colored_bitmask(game_state) if RuleId.R2F in game_state.hud.rules else 0
-        if has_2e:
+        if has_any_2e:
             return EncryptedArea2E2AConstraint(
-                game_state, use_modulo=has_2m, flowers_colored_mask=fmask
+                game_state,
+                caret=has_2e_caret,
+                use_modulo=has_2m,
+                flowers_colored_mask=fmask,
             )
-        if has_2l:
+        if has_any_2l:
             return LiarArea2L2AConstraint(
-                game_state, use_modulo=has_2m, flowers_colored_mask=fmask
+                game_state,
+                liar_prime=has_2l_prime,
+                use_modulo=has_2m,
+                flowers_colored_mask=fmask,
             )
         return Area2AConstraint(
             build_clue_list(game_state), use_modulo=has_2m, flowers_colored_mask=fmask
         )
 
     if has_2x_prime:
-        if has_2e or has_2e_prime or has_2l:
+        if has_any_2e or has_2e_prime or has_any_2l:
             raise UnsupportedRuleError(
                 f"Combining multiple clue-interpretation rules ({names}) is not supported."
             )
@@ -697,16 +758,18 @@ def _build_mv2_combined_clue_constraint(
             raise UnsupportedRuleError(
                 f"Combining multiple clue-interpretation rules ({names}) is not supported."
             )
-        if has_2e:
+        if has_any_2e:
             return EncryptedCross2E2XConstraint(
                 game_state,
+                caret=has_2e_caret,
                 use_deviation=has_2d,
                 use_deviation_prime=has_2d_prime,
                 use_modulo=has_2m,
             )
-        if has_2l:
+        if has_any_2l:
             return LiarCross2L2XConstraint(
                 game_state,
+                liar_prime=has_2l_prime,
                 use_deviation=has_2d,
                 use_deviation_prime=has_2d_prime,
                 use_modulo=has_2m,
@@ -718,13 +781,20 @@ def _build_mv2_combined_clue_constraint(
             use_modulo=has_2m,
         )
 
-    # Single-count neighborhood family: [2D]/[2D'], [2M], [2E]/[2E'], [2L] combinations
+    # Single-count neighborhood family: [2D]/[2D'], [2M], [2E]/[2E^]/[2E'], [2L]/[2L'] combinations
     if has_2e_prime:
-        if has_2l:
+        if has_any_2l:
             raise UnsupportedRuleError(
                 f"Combining multiple clue-interpretation rules ({names}) is not supported."
             )
         return SelfReferential2EPrimeConstraint(
+            game_state,
+            use_deviation=has_2d,
+            use_deviation_prime=has_2d_prime,
+            use_modulo=has_2m,
+        )
+    if has_2e_caret:
+        return EncryptedCaret2ECaretConstraint(
             game_state,
             use_deviation=has_2d,
             use_deviation_prime=has_2d_prime,
@@ -737,9 +807,10 @@ def _build_mv2_combined_clue_constraint(
             use_deviation_prime=has_2d_prime,
             use_modulo=has_2m,
         )
-    if has_2l:
+    if has_any_2l:
         return Liar2LConstraint(
             game_state,
+            liar_prime=has_2l_prime,
             use_deviation=has_2d,
             use_deviation_prime=has_2d_prime,
             use_modulo=has_2m,
@@ -863,12 +934,16 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             )
         elif clue_rule == RuleId.R2E:
             constraints.append(Encrypted2EConstraint(game_state))
+        elif clue_rule == RuleId.R2E_CARET:
+            constraints.append(EncryptedCaret2ECaretConstraint(game_state))
         elif clue_rule == RuleId.R2E_PRIME:
             constraints.append(SelfReferential2EPrimeConstraint(game_state))
         elif clue_rule == RuleId.R2I:
             constraints.append(Incompleteness2IConstraint(game_state))
         elif clue_rule == RuleId.R2L:
             constraints.append(Liar2LConstraint(game_state))
+        elif clue_rule == RuleId.R2L_PRIME:
+            constraints.append(Liar2LConstraint(game_state, liar_prime=True))
         elif clue_rule == RuleId.R2M:
             constraints.append(Modulo2MConstraint(build_clue_list(game_state)))
         elif clue_rule == RuleId.R2P:
@@ -951,5 +1026,19 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             constraints.append(Flowers2FConstraint(colored_indices))
         if RuleId.R2Z in active_rules:
             constraints.append(ZeroSum2ZConstraint(rows, cols, _colored_mask(game_state)))
+        if RuleId.R2U in active_rules:
+            clue_sec_count = sum(
+                1
+                for grp in (
+                    (RuleId.R2E, RuleId.R2E_CARET, RuleId.R2I),
+                    (RuleId.R2L, RuleId.R2L_PRIME),
+                )
+                if any(r in active_rules for r in grp)
+            )
+            if clue_sec_count > 1:
+                raise UnsupportedRuleError(
+                    "Combining [2U] with two other tracking-board rules (4 grids) is not supported."
+                )
+            constraints.append(Unbalanced2UConstraint(game_state, use_tertiary=clue_sec_count == 1))
 
     return constraints

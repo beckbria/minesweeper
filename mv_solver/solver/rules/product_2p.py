@@ -16,8 +16,12 @@ from mv_solver.solver.base import (
 )
 from mv_solver.solver.rules.bijection import (
     check_bijection_complete,
+    check_biregular2_complete,
     choose_bijection_branch,
+    choose_biregular2_branch,
+    propagate_2hitting_set_col,
     propagate_bijection,
+    propagate_biregular2,
 )
 
 
@@ -270,7 +274,9 @@ class LiarProduct2L2PConstraint(RuleConstraint):
     rule_id = RuleId.R2L
     is_clue_rule = True
 
-    def __init__(self, game_state: GameState) -> None:
+    def __init__(self, game_state: GameState, *, liar_prime: bool = False) -> None:
+        self.liar_prime = liar_prime
+        self.rule_id = RuleId.R2L_PRIME if liar_prime else RuleId.R2L
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Liar+Product [2L][2P] constraint")
@@ -383,17 +389,19 @@ class LiarProduct2L2PConstraint(RuleConstraint):
         if state.mark() > prev_mark:
             return True
 
-        # 3. Coupled [2P] ring propagation and [2L] liar-status deduction
+        # 3. Coupled [2P] ring propagation and [2L]/[2L'] liar-status deduction
+        truth_val = MINE if self.liar_prime else SAFE
+        liar_val = SAFE if self.liar_prime else MINE
         for idx, rings, truth_pairs, liar_pairs, _ts, _ls in self.clues:
             r_m, r_u, pref_m = _ring_counts(vals, rings)
             sv = sec[idx]
-            if sv == SAFE:
+            if sv == truth_val:
                 feasible = _feasible_ring_pairs(truth_pairs, r_m, r_u, pref_m)
                 if not feasible:
                     return False
                 if not _propagate_ring_bounds(state, rings, r_m, r_u, feasible):
                     return False
-            elif sv == MINE:
+            elif sv == liar_val:
                 feasible = _feasible_ring_pairs(liar_pairs, r_m, r_u, pref_m)
                 if not feasible:
                     return False
@@ -405,11 +413,11 @@ class LiarProduct2L2PConstraint(RuleConstraint):
                 if not ft and not fl:
                     return False
                 if not ft:
-                    if not state.assign_sec(idx, MINE):
+                    if not state.assign_sec(idx, liar_val):
                         return False
                     return True
                 if not fl:
-                    if not state.assign_sec(idx, SAFE):
+                    if not state.assign_sec(idx, truth_val):
                         return False
                     return True
                 if not _propagate_ring_bounds(state, rings, r_m, r_u, ft + fl):
@@ -425,11 +433,12 @@ class LiarProduct2L2PConstraint(RuleConstraint):
         for i in range(state.n):
             if vals[i] == MINE and sec[i] == MINE:
                 return False
+        truth_val = MINE if self.liar_prime else SAFE
         for idx, _rings, _tp, _lp, truth_sqs, liar_sqs in self.clues:
             prod = _nearest_two_product_sq(state, idx)
             if prod is None:
                 return False
-            if sec[idx] == SAFE:
+            if sec[idx] == truth_val:
                 if prod not in truth_sqs:
                     return False
             else:
@@ -453,14 +462,16 @@ class LiarProduct2L2PConstraint(RuleConstraint):
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         vals = state.vals
         sec = state.sec_vals
+        truth_val = MINE if self.liar_prime else SAFE
+        liar_val = SAFE if self.liar_prime else MINE
         best_score = 1000
         best_unks: list[int] = []
         for idx, rings, truth_pairs, liar_pairs, _ts, _ls in self.clues:
             sv = sec[idx]
             r_m, r_u, pref_m = _ring_counts(vals, rings)
-            if sv == SAFE:
+            if sv == truth_val:
                 feas = _feasible_ring_pairs(truth_pairs, r_m, r_u, pref_m)
-            elif sv == MINE:
+            elif sv == liar_val:
                 feas = _feasible_ring_pairs(liar_pairs, r_m, r_u, pref_m)
             else:
                 feas = _feasible_ring_pairs(
@@ -520,13 +531,15 @@ class EncryptedProduct2E2PConstraint(RuleConstraint):
     rule_id = RuleId.R2E
     is_clue_rule = True
 
-    def __init__(self, game_state: GameState) -> None:
+    def __init__(self, game_state: GameState, *, caret: bool = False) -> None:
+        self.caret = caret
+        self.rule_id = RuleId.R2E_CARET if caret else RuleId.R2E
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Encrypted+Product [2E][2P] constraint")
         sec = game_state.secondary_board
         if sec is not None:
-            if sec.rows != sec.cols:
+            if sec.rows != sec.cols or (caret and sec.cols < 2):
                 raise UnsatisfiableBoardError(
                     f"Encrypted [2E] secondary board must be square, got {sec.rows}x{sec.cols}"
                 )
@@ -620,10 +633,11 @@ class EncryptedProduct2E2PConstraint(RuleConstraint):
                 diff_letters = la >= 0 and lb >= 0 and la != lb
                 for da in a_cands:
                     for db in b_cands:
-                        if same_letter and da != db:
-                            continue
-                        if diff_letters and da == db:
-                            continue
+                        if not caret:
+                            if same_letter and da != db:
+                                continue
+                            if diff_letters and da == db:
+                                continue
                         psq = da * da * db
                         pairs = _pairs_for_product_sq(dists, rings, psq)
                         if pairs:
@@ -642,19 +656,27 @@ class EncryptedProduct2E2PConstraint(RuleConstraint):
 
     def propagate(self, state: SolverState) -> bool:
         k = self.k
+        caret = self.caret
         prev_mark = state.mark()
-        if not propagate_bijection(state, k):
-            return False
+        if caret:
+            if not propagate_biregular2(state, k):
+                return False
+        else:
+            if not propagate_bijection(state, k):
+                return False
         if state.mark() > prev_mark:
             return True
 
         vals = state.vals
         sec = state.sec_vals
+        by_letter_masks: dict[int, list[int]] = {}
+        by_same_letter_pair_masks: dict[int, list[list[int]]] = {}
 
         for _idx, la, _da_fix, lb, _db_fix, rings, options, _valid_ab in self.clues:
             r_m, r_u, pref_m = _ring_counts(vals, rings)
             sup_a: set[int] = set()
             sup_b: set[int] = set()
+            same_pms: list[int] = []
             all_feasible: set[tuple[int, int]] = set()
 
             for da, db, _psq, pairs in options:
@@ -666,57 +688,113 @@ class EncryptedProduct2E2PConstraint(RuleConstraint):
                 if feas:
                     sup_a.add(da)
                     sup_b.add(db)
+                    if caret and la >= 0 and la == lb:
+                        same_pms.append((1 << da) | (1 << db))
                     all_feasible.update(feas)
 
             if not all_feasible:
                 return False
 
-            if la >= 0:
-                for d in range(k):
-                    if d not in sup_a:
-                        sidx = d * k + la
-                        if sec[sidx] == MINE:
-                            return False
-                        if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
-                            return False
-            if lb >= 0:
-                for d in range(k):
-                    if d not in sup_b:
-                        sidx = d * k + lb
-                        if sec[sidx] == MINE:
-                            return False
-                        if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
-                            return False
+            if not caret:
+                if la >= 0:
+                    for d in range(k):
+                        if d not in sup_a:
+                            sidx = d * k + la
+                            if sec[sidx] == MINE:
+                                return False
+                            if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                                return False
+                if lb >= 0:
+                    for d in range(k):
+                        if d not in sup_b:
+                            sidx = d * k + lb
+                            if sec[sidx] == MINE:
+                                return False
+                            if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                                return False
+            else:
+                if la >= 0 and la == lb:
+                    by_same_letter_pair_masks.setdefault(la, []).append(same_pms)
+                else:
+                    if la >= 0:
+                        by_letter_masks.setdefault(la, []).append(sum(1 << d for d in sup_a))
+                    if lb >= 0:
+                        by_letter_masks.setdefault(lb, []).append(sum(1 << d for d in sup_b))
 
             if not _propagate_ring_bounds(state, rings, r_m, r_u, list(all_feasible)):
                 return False
+
+        if caret:
+            for l_col, masks in by_letter_masks.items():
+                if not propagate_2hitting_set_col(state, k, l_col, masks):
+                    return False
+            for l_col, clue_pms in by_same_letter_pair_masks.items():
+                avail = [d for d in range(k) if sec[d * k + l_col] != SAFE]
+                locked = sum(1 << d for d in avail if sec[d * k + l_col] == MINE)
+                if locked.bit_count() > 2 or len(avail) < 2:
+                    return False
+                u_mask = 0
+                i_mask = (1 << k) - 1
+                cnt_ok = 0
+                for i in range(len(avail)):
+                    for j in range(i + 1, len(avail)):
+                        pm = (1 << avail[i]) | (1 << avail[j])
+                        if (pm & locked) != locked:
+                            continue
+                        if all(any((req & pm) == req for req in pms) for pms in clue_pms):
+                            u_mask |= pm
+                            i_mask &= pm
+                            cnt_ok += 1
+                if cnt_ok == 0:
+                    return False
+                for d in avail:
+                    bit = 1 << d
+                    sidx = d * k + l_col
+                    if not (u_mask & bit):
+                        if sec[sidx] == MINE:
+                            return False
+                        if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                            return False
+                    elif (i_mask & bit) and sec[sidx] == UNKNOWN:
+                        if not state.assign_sec(sidx, MINE):
+                            return False
 
         return True
 
     def check_complete(self, state: SolverState) -> bool:
         k = self.k
-        if not check_bijection_complete(state, k):
-            return False
+        if self.caret:
+            if not check_biregular2_complete(state, k):
+                return False
+        else:
+            if not check_bijection_complete(state, k):
+                return False
         sec = state.sec_vals
-        letter_to_digit = [-1] * k
+        letter_to_digits: list[list[int]] = [[] for _ in range(k)]
         for d in range(k):
             base = d * k
             for l_col in range(k):
                 if sec[base + l_col] == MINE:
-                    letter_to_digit[l_col] = d
+                    letter_to_digits[l_col].append(d)
 
         for idx, la, da_fix, lb, db_fix, _rings, _options, valid_ab in self.clues:
-            da = letter_to_digit[la] if la >= 0 else da_fix
-            db = letter_to_digit[lb] if lb >= 0 else db_fix
-            expected = valid_ab.get((da, db))
-            if expected is None:
-                return False
+            dom_a = letter_to_digits[la] if la >= 0 else [da_fix]
+            dom_b = letter_to_digits[lb] if lb >= 0 else [db_fix]
             prod = _nearest_two_product_sq(state, idx)
-            if prod != expected:
+            if prod is None:
+                return False
+            if not any(valid_ab.get((da, db)) == prod for da in dom_a for db in dom_b):
                 return False
         return True
 
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
+        if self.caret:
+            return choose_biregular2_branch(
+                state,
+                self.k,
+                priority_cols=self.present_letters,
+                priority_only=state.unknown_count > 0,
+            )
         return choose_bijection_branch(
             state,
             self.k,

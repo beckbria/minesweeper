@@ -31,7 +31,7 @@ from mv_solver.models import (
 from mv_solver.solver.base import SolverAbortedError, SolverError, UnsatisfiableBoardError
 from mv_solver.solver.engine import SolverEngine
 from mv_solver.vision.board_detector import normalize_canvas
-from mv_solver.vision.cell_classifier import classify_secondary_cell
+from mv_solver.vision.cell_classifier import classify_secondary_cell, tracking_board_rules
 from mv_solver.vision.dialog import has_modal_dialog, is_finish_button_yellow
 from mv_solver.vision.menu import detect_exit_button, detect_menu, entries_match
 from mv_solver.vision.reader import ScreenReader
@@ -182,15 +182,27 @@ def _cell_symbol(cell: Cell) -> str:
         elif cell.clue_dir == "H" and cell.clue_value is not None:
             base = f"↔{cell.clue_value}"
         elif cell.clue_pair_tokens is not None:
-            base = "".join(cell.clue_pair_tokens)
+            pair_str = "".join(cell.clue_pair_tokens)
+            if cell.liar_marked:
+                base = f"{pair_str}±"
+            elif cell.raw_text.endswith("?"):
+                base = f"{pair_str}?"
+            else:
+                base = pair_str
         elif cell.product_tokens is not None:
             a_tok, b_tok = cell.product_tokens
             if b_tok == "1":
-                base = a_tok
+                pstr = a_tok
             elif a_tok == "1":
-                base = f"√{b_tok}"
+                pstr = f"√{b_tok}"
             else:
-                base = f"{a_tok}√{b_tok}"
+                pstr = f"{a_tok}√{b_tok}"
+            if cell.liar_marked:
+                base = f"{pstr}±"
+            elif cell.raw_text.endswith("?"):
+                base = f"{pstr}?"
+            else:
+                base = pstr
         elif cell.clue_pair is not None:
             pair_str = f"{cell.clue_pair[0]}{cell.clue_pair[1]}"
             if cell.liar_marked:
@@ -202,7 +214,12 @@ def _cell_symbol(cell: Cell) -> str:
         elif cell.liar_marked and cell.clue_value is not None:
             base = f"{cell.clue_value}±"
         elif cell.clue_letter:
-            base = cell.clue_letter
+            if cell.liar_marked:
+                base = f"{cell.clue_letter}±"
+            elif cell.raw_text.endswith("?"):
+                base = f"{cell.clue_letter}?"
+            else:
+                base = cell.clue_letter
         elif cell.clue_value is not None:
             base = (
                 f"{cell.clue_value}?"
@@ -261,6 +278,8 @@ def _is_hud_consistent(state: GameState) -> bool:
         return False
     if state.secondary_board is not None and state.secondary_board.count_state(CellState.UNKNOWN) > 0:
         return False
+    if state.tertiary_board is not None and state.tertiary_board.count_state(CellState.UNKNOWN) > 0:
+        return False
     if hud.remaining_cells is not None:
         unrev = board.count_state(CellState.UNREVEALED)
         if unrev != hud.remaining_cells:
@@ -279,39 +298,84 @@ def _button_for_action(action: Action) -> str:
 
 
 def _prune_redundant_batch_moves(moves: list[Move], state: GameState) -> list[Move]:
-    """Drop secondary moves that the game auto-marks from earlier moves in the same batch.
+    """Drop secondary/tertiary moves that the game auto-marks from earlier moves in the same batch.
 
-    In [2L] (Liar) and [2E] (Encrypted), locking a secondary cell (r, c) automatically
-    marks all other cells in row r and column c as rejected ('X'). In [2L], flagging a
-    primary mine at (r, c) also automatically marks secondary (r, c) as rejected ('X').
-    If any skipped cell is not auto-marked (e.g. in a simplified mock backend), the next
-    solver iteration will still see it as undecided and execute it then.
+    - In 1-lock tracking boards (`[2E]`, `[2L]`, `[2L']`, `[2U]`), locking a cell `(r, c)`
+      auto-marks all other cells in row `r` and column `c` as rejected (`'X'`).
+    - In 2-lock `[2E^]`, locking the 2nd cell in row `r` or column `c` auto-marks the rest
+      of that row/column as rejected (`'X'`).
+    - In `[2L]` / `[2L']`, flagging a primary mine at `(r, c)` also auto-marks `(r, c)` on
+      the liar tracking board (`"tertiary"` on 3-grid `[2EL&]`, else `"secondary"`) as `'X'`.
     """
     rules = state.hud.rules
-    has_2l = RuleId.R2L in rules
-    has_2e = RuleId.R2E in rules
-    if not (has_2l or has_2e):
-        return moves
+    has_tert = state.tertiary_board is not None or any(
+        m.board_target == "tertiary" for m in moves
+    )
+    flagged_pri = {
+        (mv.row, mv.col)
+        for mv in moves
+        if mv.board_target == "primary" and mv.action == Action.FLAG
+    }
 
-    locked_rows: set[int] = set()
-    locked_cols: set[int] = set()
-    flagged_pri: set[tuple[int, int]] = set()
-    for mv in moves:
-        if mv.board_target == "secondary" and mv.action == Action.SECONDARY_LOCK:
-            locked_rows.add(mv.row)
-            locked_cols.add(mv.col)
-        elif has_2l and mv.board_target == "primary" and mv.action == Action.FLAG:
-            flagged_pri.add((mv.row, mv.col))
+    full_rows_by_target: dict[str, set[int]] = {}
+    full_cols_by_target: dict[str, set[int]] = {}
+    liar_targets: set[str] = set()
 
-    if not locked_rows and not locked_cols and not flagged_pri:
+    targets = ("secondary", "tertiary") if has_tert else ("secondary",)
+    for target in targets:
+        trules = set(tracking_board_rules(rules, target, has_tertiary=has_tert))
+        if not trules:
+            continue
+        if RuleId.R2L in trules or RuleId.R2L_PRIME in trules:
+            liar_targets.add(target)
+
+        tboard = state.tertiary_board if target == "tertiary" else state.secondary_board
+        if RuleId.R2E_CARET in trules:
+            row_locks: dict[int, int] = {}
+            col_locks: dict[int, int] = {}
+            if tboard is not None:
+                for r in range(tboard.rows):
+                    for c in range(tboard.cols):
+                        if tboard.cell(r, c).state == CellState.SECONDARY_LOCKED:
+                            row_locks[r] = row_locks.get(r, 0) + 1
+                            col_locks[c] = col_locks.get(c, 0) + 1
+            batch_rows: set[int] = set()
+            batch_cols: set[int] = set()
+            for mv in moves:
+                if mv.board_target == target and mv.action == Action.SECONDARY_LOCK:
+                    row_locks[mv.row] = row_locks.get(mv.row, 0) + 1
+                    col_locks[mv.col] = col_locks.get(mv.col, 0) + 1
+                    batch_rows.add(mv.row)
+                    batch_cols.add(mv.col)
+            full_rows_by_target[target] = {r for r in batch_rows if row_locks.get(r, 0) >= 2}
+            full_cols_by_target[target] = {c for c in batch_cols if col_locks.get(c, 0) >= 2}
+        elif trules & {RuleId.R2E, RuleId.R2L, RuleId.R2L_PRIME, RuleId.R2U}:
+            f_rows: set[int] = set()
+            f_cols: set[int] = set()
+            for mv in moves:
+                if mv.board_target == target and mv.action == Action.SECONDARY_LOCK:
+                    f_rows.add(mv.row)
+                    f_cols.add(mv.col)
+            full_rows_by_target[target] = f_rows
+            full_cols_by_target[target] = f_cols
+
+    if (
+        not any(full_rows_by_target.values())
+        and not any(full_cols_by_target.values())
+        and not (liar_targets and flagged_pri)
+    ):
         return moves
 
     pruned: list[Move] = []
     for mv in moves:
-        if mv.board_target == "secondary" and mv.action == Action.SECONDARY_REJECT:
-            if mv.row in locked_rows or mv.col in locked_cols:
+        if mv.board_target in ("secondary", "tertiary") and mv.action == Action.SECONDARY_REJECT:
+            tgt = mv.board_target
+            if (
+                mv.row in full_rows_by_target.get(tgt, ())
+                or mv.col in full_cols_by_target.get(tgt, ())
+            ):
                 continue
-            if has_2l and (mv.row, mv.col) in flagged_pri:
+            if tgt in liar_targets and (mv.row, mv.col) in flagged_pri:
                 continue
         pruned.append(mv)
     return pruned
@@ -340,11 +404,15 @@ def _is_secondary_cell_marked(
     row: int,
     col: int,
     rules: list[RuleId],
+    *,
+    board_target: str = "secondary",
+    has_tertiary: bool = False,
 ) -> tuple[bool, bool]:
-    """Check whether secondary cell (row, col) is already marked in `live_im`.
+    """Check whether secondary/tertiary cell (row, col) is already marked in `live_im`.
 
     Returns `(already_marked, stop_batch)`.
     """
+    board_rules = tracking_board_rules(rules, board_target, has_tertiary=has_tertiary)
     if isinstance(reader, ScreenReader):
         rect = geom.cell_rect(row, col)
         if (
@@ -354,7 +422,7 @@ def _is_secondary_cell_marked(
             or rect.y + rect.h > live_im.height
         ):
             return False, False
-        cell = classify_secondary_cell(live_im, geom, row, col, rules=rules)
+        cell = classify_secondary_cell(live_im, geom, row, col, rules=board_rules)
         marked = cell.state in (
             CellState.SECONDARY_LOCKED,
             CellState.SECONDARY_REJECTED,
@@ -367,7 +435,11 @@ def _is_secondary_cell_marked(
         live_state = read_fn(live_im)
         if live_state.status != GameStatus.PLAYING:
             return True, True
-        sb = live_state.secondary_board
+        sb = (
+            live_state.tertiary_board
+            if board_target == "tertiary"
+            else live_state.secondary_board
+        )
         if sb is not None and 0 <= row < sb.rows and 0 <= col < sb.cols:
             cell = sb.cell(row, col)
             marked = cell.state in (
@@ -430,6 +502,10 @@ def _format_board_section(label: str, state: GameState | None) -> list[str]:
         sb = state.secondary_board
         lines.append(f"{label} secondary ({sb.rows}x{sb.cols}):")
         lines.append(sb.to_ascii())
+    if state.tertiary_board is not None:
+        tb = state.tertiary_board
+        lines.append(f"{label} tertiary ({tb.rows}x{tb.cols}):")
+        lines.append(tb.to_ascii())
     return lines
 
 
@@ -699,6 +775,7 @@ class SolverController:
         while True:
             prev_board: Board | None = None
             prev_sec_board: Board | None = None
+            prev_tert_board: Board | None = None
             initial_state: GameState | None = None
             prev_board_state: GameState | None = None
             puzzle_moves: list[tuple[int, Move]] = []
@@ -1332,6 +1409,7 @@ class SolverController:
                             initial_state = state
                         prev_board = state.board
                         prev_sec_board = state.secondary_board
+                        prev_tert_board = state.tertiary_board
                         prev_board_state = state
 
                     total_steps += 1
@@ -1420,11 +1498,21 @@ class SolverController:
                                 state.secondary_board.cols,
                                 state.secondary_board.to_ascii(),
                             )
+                        if state.tertiary_board is not None:
+                            logger.info(
+                                "Initial tertiary board (%dx%d):\n%s",
+                                state.tertiary_board.rows,
+                                state.tertiary_board.cols,
+                                state.tertiary_board.to_ascii(),
+                            )
                     else:
                         changes = _diff_boards(prev_board, state.board)
                         sec_changes: list[str] = []
                         if prev_sec_board is not None and state.secondary_board is not None:
                             sec_changes = _diff_boards(prev_sec_board, state.secondary_board)
+                        tert_changes: list[str] = []
+                        if prev_tert_board is not None and state.tertiary_board is not None:
+                            tert_changes = _diff_boards(prev_tert_board, state.tertiary_board)
                         if changes:
                             logger.info(
                                 "Board update (rem mines=%s, cells=%s): %s",
@@ -1437,7 +1525,12 @@ class SolverController:
                                 "Secondary board update: %s",
                                 ", ".join(sec_changes),
                             )
-                        if not changes and not sec_changes:
+                        if tert_changes:
+                            logger.info(
+                                "Tertiary board update: %s",
+                                ", ".join(tert_changes),
+                            )
+                        if not changes and not sec_changes and not tert_changes:
                             logger.warning(
                                 "No board cell changes detected after previous step (rem mines=%s, cells=%s)",
                                 state.hud.remaining_mines,
@@ -1447,6 +1540,7 @@ class SolverController:
                     initial_state = state
                 prev_board = state.board
                 prev_sec_board = state.secondary_board
+                prev_tert_board = state.tertiary_board
                 prev_board_state = state
 
                 try:
@@ -1580,11 +1674,12 @@ class SolverController:
                             last_state=state,
                             message=self._abort_message(),
                         )
-                    target_board = (
-                        state.secondary_board
-                        if mv.board_target == "secondary"
-                        else state.board
-                    )
+                    if mv.board_target == "tertiary":
+                        target_board = state.tertiary_board
+                    elif mv.board_target == "secondary":
+                        target_board = state.secondary_board
+                    else:
+                        target_board = state.board
                     if target_board is None or target_board.geometry is None:
                         msg = f"Missing geometry for target board {mv.board_target!r}."
                         report = self._emit_failure_report(
@@ -1607,7 +1702,7 @@ class SolverController:
                             message=msg,
                             failure_report=report,
                         )
-                    if mv.board_target == "secondary" and clicks_in_batch > 0:
+                    if mv.board_target in ("secondary", "tertiary") and clicks_in_batch > 0:
                         if not live_im_settled and (click_delay > 0 or frame_wait_timeout <= 0):
                             live_im = self.backend.capture()
                             norm_live = normalize_canvas(live_im)[0]
@@ -1642,6 +1737,8 @@ class SolverController:
                             mv.row,
                             mv.col,
                             state.hud.rules,
+                            board_target=mv.board_target,
+                            has_tertiary=state.tertiary_board is not None,
                         )
                         if stop_batch:
                             logger.info(
@@ -1654,11 +1751,12 @@ class SolverController:
                             break
                         if already_marked:
                             logger.info(
-                                "Step %d: skipping %s (%d, %d) — already marked on secondary board.",
+                                "Step %d: skipping %s (%d, %d) — already marked on %s board.",
                                 total_steps,
                                 mv.action.value,
                                 mv.row,
                                 mv.col,
+                                mv.board_target,
                             )
                             continue
 

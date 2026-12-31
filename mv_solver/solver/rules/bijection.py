@@ -1,4 +1,4 @@
-"""Shared exact bipartite-matching (AllDifferent) propagator for k x k secondary boards."""
+"""Shared exact bipartite-matching (1-regular and 2-regular) propagators for k x k tracking boards."""
 
 from __future__ import annotations
 
@@ -45,17 +45,27 @@ def _max_matching(
     return matched, match_col
 
 
-def propagate_bijection(state: SolverState, k: int) -> bool:
-    """Enforce exact 1 LOCKED (1) per row and per column on the k x k secondary matrix.
-
-    Uses local unit propagation plus Régin's AllDifferent arc-consistency filter
-    (single Kuhn maximum matching + single Tarjan SCC pass) to fixpoint, cached
-    by `state.sec_change_seq`. Returns False on contradiction.
-    """
-    if state._sec_bij_clean_seq == state.sec_change_seq and state._sec_bij_clean_k == k:
-        return True
-
-    sec = state.sec_vals
+def _propagate_bijection_target(state: SolverState, k: int, target: str) -> bool:
+    """Enforce exact 1 LOCKED (1) per row and per column on secondary or tertiary k x k matrix."""
+    is_tert = target == "tert"
+    if is_tert:
+        if (
+            state._tert_bij_clean_seq == state.tert_change_seq
+            and state._tert_bij_clean_k == k
+            and state._tert_bij_clean_deg == 1
+        ):
+            return True
+        sec = state.tert_vals
+        assign_fn = state.assign_tert
+    else:
+        if (
+            state._sec_bij_clean_seq == state.sec_change_seq
+            and state._sec_bij_clean_k == k
+            and state._sec_bij_clean_deg == 1
+        ):
+            return True
+        sec = state.sec_vals
+        assign_fn = state.assign_sec
 
     while True:
         # 1. Local unit propagation on rows and columns to fixpoint
@@ -80,13 +90,13 @@ def propagate_bijection(state: SolverState, k: int) -> bool:
                     if u_cnt > 0:
                         for c in range(k):
                             if sec[base + c] == UNKNOWN:
-                                if not state.assign_sec(base + c, SAFE):
+                                if not assign_fn(base + c, SAFE):
                                     return False
                                 changed_unit = True
                 elif u_cnt == 0:
                     return False
                 elif u_cnt == 1:
-                    if not state.assign_sec(base + u_last, MINE):
+                    if not assign_fn(base + u_last, MINE):
                         return False
                     changed_unit = True
 
@@ -107,19 +117,26 @@ def propagate_bijection(state: SolverState, k: int) -> bool:
                     if u_cnt > 0:
                         for r in range(k):
                             if sec[r * k + c] == UNKNOWN:
-                                if not state.assign_sec(r * k + c, SAFE):
+                                if not assign_fn(r * k + c, SAFE):
                                     return False
                                 changed_unit = True
                 elif u_cnt == 0:
                     return False
                 elif u_cnt == 1:
-                    if not state.assign_sec(u_last * k + c, MINE):
+                    if not assign_fn(u_last * k + c, MINE):
                         return False
                     changed_unit = True
 
-        if state.sec_unknown_count == 0:
-            state._sec_bij_clean_seq = state.sec_change_seq
-            state._sec_bij_clean_k = k
+        unk_rem = state.tert_unknown_count if is_tert else state.sec_unknown_count
+        if unk_rem == 0:
+            if is_tert:
+                state._tert_bij_clean_seq = state.tert_change_seq
+                state._tert_bij_clean_k = k
+                state._tert_bij_clean_deg = 1
+            else:
+                state._sec_bij_clean_seq = state.sec_change_seq
+                state._sec_bij_clean_k = k
+                state._sec_bij_clean_deg = 1
             return True
 
         # 2. Régin's exact AllDifferent arc consistency (1 max matching + 1 Tarjan SCC)
@@ -201,19 +218,296 @@ def propagate_bijection(state: SolverState, k: int) -> bool:
             for c in range(k):
                 if c != mr and sec[base + c] == UNKNOWN:
                     if scc[match_col[c]] != sr:
-                        if not state.assign_sec(base + c, SAFE):
+                        if not assign_fn(base + c, SAFE):
                             return False
                         pruned = True
 
         if not pruned:
-            state._sec_bij_clean_seq = state.sec_change_seq
-            state._sec_bij_clean_k = k
+            if is_tert:
+                state._tert_bij_clean_seq = state.tert_change_seq
+                state._tert_bij_clean_k = k
+                state._tert_bij_clean_deg = 1
+            else:
+                state._sec_bij_clean_seq = state.sec_change_seq
+                state._sec_bij_clean_k = k
+                state._sec_bij_clean_deg = 1
             return True
 
 
-def check_bijection_complete(state: SolverState, k: int) -> bool:
-    """Verify the k x k secondary matrix is a complete permutation matrix."""
+def propagate_bijection(state: SolverState, k: int) -> bool:
+    """Enforce exact 1 LOCKED (1) per row and per column on the k x k secondary matrix."""
+    return _propagate_bijection_target(state, k, "sec")
+
+
+def propagate_tert_bijection(state: SolverState, k: int) -> bool:
+    """Enforce exact 1 LOCKED (1) per row and per column on the k x k tertiary matrix."""
+    return _propagate_bijection_target(state, k, "tert")
+
+
+def propagate_biregular2(state: SolverState, k: int, target: str = "sec") -> bool:
+    """Enforce exact 2 LOCKED (1) per row and per column on a k x k tracking matrix (for `[2E^]`).
+
+    Uses local row/col unit propagation plus exact `{0, 1}` residual b-matching flow
+    and Tarjan SCC domain consistency (pruning both impossible `1`s and mandatory `1`s).
+    """
+    if k < 2:
+        return False
+    is_tert = target == "tert"
+    if is_tert:
+        if (
+            state._tert_bij_clean_seq == state.tert_change_seq
+            and state._tert_bij_clean_k == k
+            and state._tert_bij_clean_deg == 2
+        ):
+            return True
+        sec = state.tert_vals
+        assign_fn = state.assign_tert
+    else:
+        if (
+            state._sec_bij_clean_seq == state.sec_change_seq
+            and state._sec_bij_clean_k == k
+            and state._sec_bij_clean_deg == 2
+        ):
+            return True
+        sec = state.sec_vals
+        assign_fn = state.assign_sec
+
+    while True:
+        # 1. Local unit propagation on rows and columns to fixpoint
+        changed_unit = True
+        while changed_unit:
+            changed_unit = False
+            for r in range(k):
+                base = r * k
+                ones = 0
+                u_cnt = 0
+                for c in range(k):
+                    v = sec[base + c]
+                    if v == MINE:
+                        ones += 1
+                    elif v == UNKNOWN:
+                        u_cnt += 1
+                if ones > 2 or ones + u_cnt < 2:
+                    return False
+                if u_cnt > 0:
+                    if ones == 2:
+                        for c in range(k):
+                            if sec[base + c] == UNKNOWN:
+                                if not assign_fn(base + c, SAFE):
+                                    return False
+                                changed_unit = True
+                    elif ones + u_cnt == 2:
+                        for c in range(k):
+                            if sec[base + c] == UNKNOWN:
+                                if not assign_fn(base + c, MINE):
+                                    return False
+                                changed_unit = True
+
+            for c in range(k):
+                ones = 0
+                u_cnt = 0
+                for r in range(k):
+                    v = sec[r * k + c]
+                    if v == MINE:
+                        ones += 1
+                    elif v == UNKNOWN:
+                        u_cnt += 1
+                if ones > 2 or ones + u_cnt < 2:
+                    return False
+                if u_cnt > 0:
+                    if ones == 2:
+                        for r in range(k):
+                            if sec[r * k + c] == UNKNOWN:
+                                if not assign_fn(r * k + c, SAFE):
+                                    return False
+                                changed_unit = True
+                    elif ones + u_cnt == 2:
+                        for r in range(k):
+                            if sec[r * k + c] == UNKNOWN:
+                                if not assign_fn(r * k + c, MINE):
+                                    return False
+                                changed_unit = True
+
+        unk_rem = state.tert_unknown_count if is_tert else state.sec_unknown_count
+        if unk_rem == 0:
+            if is_tert:
+                state._tert_bij_clean_seq = state.tert_change_seq
+                state._tert_bij_clean_k = k
+                state._tert_bij_clean_deg = 2
+            else:
+                state._sec_bij_clean_seq = state.sec_change_seq
+                state._sec_bij_clean_k = k
+                state._sec_bij_clean_deg = 2
+            return True
+
+        # 2. Find saturating {0, 1} flow over UNKNOWN edges for remaining row/col demands
+        rem_r = [2] * k
+        rem_c = [2] * k
+        for r in range(k):
+            base = r * k
+            for c in range(k):
+                if sec[base + c] == MINE:
+                    rem_r[r] -= 1
+                    rem_c[c] -= 1
+        if any(x < 0 for x in rem_r) or any(x < 0 for x in rem_c):
+            return False
+
+        flow = [[0] * k for _ in range(k)]
+        col_used = [0] * k
+
+        def aug_row(u: int, seen_r: list[bool], seen_c: list[bool]) -> bool:
+            seen_r[u] = True
+            base = u * k
+            fu = flow[u]
+            for c in range(k):
+                if seen_c[c] or sec[base + c] != UNKNOWN or fu[c] != 0:
+                    continue
+                seen_c[c] = True
+                if col_used[c] < rem_c[c]:
+                    fu[c] = 1
+                    col_used[c] += 1
+                    return True
+                for v in range(k):
+                    if not seen_r[v] and sec[v * k + c] == UNKNOWN and flow[v][c] == 1:
+                        if aug_row(v, seen_r, seen_c):
+                            flow[v][c] = 0
+                            fu[c] = 1
+                            return True
+            return False
+
+        for r in range(k):
+            for _ in range(rem_r[r]):
+                if not aug_row(r, [False] * k, [False] * k):
+                    return False
+
+        # 3. Tarjan SCC on 2k-vertex residual graph (0..k-1 = rows, k..2k-1 = cols)
+        v_cnt = 2 * k
+        adj: list[list[int]] = [[] for _ in range(v_cnt)]
+        for r in range(k):
+            base = r * k
+            fr = flow[r]
+            for c in range(k):
+                if sec[base + c] == UNKNOWN:
+                    if fr[c] == 0:
+                        adj[r].append(k + c)
+                    else:
+                        adj[k + c].append(r)
+
+        idx_arr = [-1] * v_cnt
+        low = [0] * v_cnt
+        on_stack = [False] * v_cnt
+        stack: list[int] = []
+        scc = [-1] * v_cnt
+        timer = 0
+        scc_cnt = 0
+
+        def strongconnect(v: int) -> None:
+            nonlocal timer, scc_cnt
+            idx_arr[v] = low[v] = timer
+            timer += 1
+            stack.append(v)
+            on_stack[v] = True
+            for w in adj[v]:
+                if idx_arr[w] == -1:
+                    strongconnect(w)
+                    if low[w] < low[v]:
+                        low[v] = low[w]
+                elif on_stack[w]:
+                    if idx_arr[w] < low[v]:
+                        low[v] = idx_arr[w]
+            if low[v] == idx_arr[v]:
+                while True:
+                    w = stack.pop()
+                    on_stack[w] = False
+                    scc[w] = scc_cnt
+                    if w == v:
+                        break
+                scc_cnt += 1
+
+        for v in range(v_cnt):
+            if idx_arr[v] == -1:
+                strongconnect(v)
+
+        pruned = False
+        for r in range(k):
+            base = r * k
+            sr = scc[r]
+            fr = flow[r]
+            for c in range(k):
+                if sec[base + c] == UNKNOWN and sr != scc[k + c]:
+                    forced_val = MINE if fr[c] == 1 else SAFE
+                    if not assign_fn(base + c, forced_val):
+                        return False
+                    pruned = True
+
+        if not pruned:
+            if is_tert:
+                state._tert_bij_clean_seq = state.tert_change_seq
+                state._tert_bij_clean_k = k
+                state._tert_bij_clean_deg = 2
+            else:
+                state._sec_bij_clean_seq = state.sec_change_seq
+                state._sec_bij_clean_k = k
+                state._sec_bij_clean_deg = 2
+            return True
+
+
+def propagate_2hitting_set_col(
+    state: SolverState,
+    k: int,
+    l_col: int,
+    clue_masks: list[int],
+) -> bool:
+    """Prune/lock column `l_col` on `[2E^]` so its 2 digits hit every mask in `clue_masks`."""
+    if not clue_masks:
+        return True
     sec = state.sec_vals
+    avail: list[int] = []
+    locked_mask = 0
+    for d in range(k):
+        sv = sec[d * k + l_col]
+        if sv != SAFE:
+            avail.append(d)
+            if sv == MINE:
+                locked_mask |= 1 << d
+    if locked_mask.bit_count() > 2 or len(avail) < 2:
+        return False
+
+    union_mask = 0
+    inter_mask = (1 << k) - 1
+    valid_cnt = 0
+    m_avail = len(avail)
+    for i in range(m_avail):
+        b1 = 1 << avail[i]
+        for j in range(i + 1, m_avail):
+            pmask = b1 | (1 << avail[j])
+            if (pmask & locked_mask) != locked_mask:
+                continue
+            if all(pmask & cm for cm in clue_masks):
+                union_mask |= pmask
+                inter_mask &= pmask
+                valid_cnt += 1
+
+    if valid_cnt == 0:
+        return False
+
+    for d in avail:
+        bit = 1 << d
+        sidx = d * k + l_col
+        if not (union_mask & bit):
+            if sec[sidx] == MINE:
+                return False
+            if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                return False
+        elif (inter_mask & bit) and sec[sidx] == UNKNOWN:
+            if not state.assign_sec(sidx, MINE):
+                return False
+    return True
+
+
+def _check_regular_complete(sec: list[int], k: int, deg: int) -> bool:
+    if k < deg:
+        return False
     row_sum = [0] * k
     col_sum = [0] * k
     for r in range(k):
@@ -225,18 +519,32 @@ def check_bijection_complete(state: SolverState, k: int) -> bool:
             if v == MINE:
                 row_sum[r] += 1
                 col_sum[c] += 1
-    return all(x == 1 for x in row_sum) and all(x == 1 for x in col_sum)
+    return all(x == deg for x in row_sum) and all(x == deg for x in col_sum)
 
 
-def choose_bijection_branch(
-    state: SolverState,
+def check_bijection_complete(state: SolverState, k: int) -> bool:
+    """Verify the k x k secondary matrix is a complete permutation matrix."""
+    return _check_regular_complete(state.sec_vals, k, 1)
+
+
+def check_tert_bijection_complete(state: SolverState, k: int) -> bool:
+    """Verify the k x k tertiary matrix is a complete permutation matrix."""
+    return _check_regular_complete(state.tert_vals, k, 1)
+
+
+def check_biregular2_complete(state: SolverState, k: int, target: str = "sec") -> bool:
+    """Verify the k x k matrix has exact 2 LOCKED (1) entries in every row and column."""
+    arr = state.tert_vals if target == "tert" else state.sec_vals
+    return _check_regular_complete(arr, k, 2)
+
+
+def _choose_regular_branch(
+    sec: list[int],
     k: int,
     priority_cols: list[int] | None = None,
     priority_rows: list[int] | None = None,
     priority_only: bool = False,
 ) -> list[int]:
-    """Return UNKNOWN secondary indices from the tightest unassigned row or column."""
-    sec = state.sec_vals
     best_key = (2, 1000)
     best_unks: list[int] = []
 
@@ -265,3 +573,56 @@ def choose_bijection_branch(
                 best_unks = unks
 
     return best_unks
+
+
+def choose_bijection_branch(
+    state: SolverState,
+    k: int,
+    priority_cols: list[int] | None = None,
+    priority_rows: list[int] | None = None,
+    priority_only: bool = False,
+) -> list[int]:
+    """Return UNKNOWN secondary indices from the tightest unassigned row or column."""
+    return _choose_regular_branch(
+        state.sec_vals,
+        k,
+        priority_cols=priority_cols,
+        priority_rows=priority_rows,
+        priority_only=priority_only,
+    )
+
+
+def choose_tert_bijection_branch(
+    state: SolverState,
+    k: int,
+    priority_cols: list[int] | None = None,
+    priority_rows: list[int] | None = None,
+    priority_only: bool = False,
+) -> list[int]:
+    """Return UNKNOWN tertiary indices from the tightest unassigned row or column."""
+    return _choose_regular_branch(
+        state.tert_vals,
+        k,
+        priority_cols=priority_cols,
+        priority_rows=priority_rows,
+        priority_only=priority_only,
+    )
+
+
+def choose_biregular2_branch(
+    state: SolverState,
+    k: int,
+    priority_cols: list[int] | None = None,
+    priority_rows: list[int] | None = None,
+    priority_only: bool = False,
+    target: str = "sec",
+) -> list[int]:
+    """Return UNKNOWN indices from the tightest unresolved row or column in a 2-regular matrix."""
+    arr = state.tert_vals if target == "tert" else state.sec_vals
+    return _choose_regular_branch(
+        arr,
+        k,
+        priority_cols=priority_cols,
+        priority_rows=priority_rows,
+        priority_only=priority_only,
+    )

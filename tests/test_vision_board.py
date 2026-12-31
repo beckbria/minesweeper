@@ -140,6 +140,20 @@ EXPECTED_BOARDS: dict[str, list[str]] = {
         ".....",
         "..1..",
     ],
+    "2u-board.png": [
+        ".....",
+        "...41",
+        ".3..1",
+        "....1",
+        ".....",
+    ],
+    "2lprime-board.png": [
+        ".....",
+        "?..6.",
+        ".....",
+        "...1.",
+        "20.?.",
+    ],
 }
 
 
@@ -859,6 +873,135 @@ class TestVisionBoard(unittest.TestCase):
         self.assertEqual(board.cell(1, 2).product_tokens, ("B", "2"))
         self.assertEqual(board.cell(1, 3).product_sq, 2)
         self.assertEqual(board.cell(1, 3).product_tokens, ("1", "2"))
+
+    def test_new_variations_2ecaret_2lprime_2u_2el_multiresolution(self) -> None:
+        reader = ScreenReader()
+        sizes = [None, (1280, 720), (1920, 1080), (3840, 2160)]
+
+        exp_2ecaret_pri = ["D.D..", "B....", "C...A", "D..A.", "C.B.."]
+        exp_2ecaret_sec = [".X...", ".X..X", "...X.", "....X", "....X"]
+
+        exp_2lprime_raw = [
+            [".", ".", ".", ".", "."],
+            ["?", ".", ".", "6?", "."],
+            [".", ".", ".", ".", "."],
+            [".", ".", ".", "1?", "."],
+            ["2?", "0?", ".", "?", "."],
+        ]
+        exp_2lprime_sec = [".....", "X....", ".....", ".....", "...X."]
+
+        exp_2u_sec = [".....", ".....", ".....", "....X", "....X"]
+
+        exp_2el_raw = [
+            [".", ".", "B", "A?", "."],
+            [".", "A?", ".", "A", "."],
+            ["A?", "?", "C?", ".", "."],
+            ["?", ".", "C?", ".", "."],
+            ["D?", "B?", ".", ".", "."],
+        ]
+        exp_2el_sec = [".X.X.", ".....", ".....", ".....", "....X"]
+        exp_2el_tert = ["..X..", "...X.", ".X...", "X....", "....."]
+
+        def sec_compact(b) -> list[str]:
+            out = []
+            for r in range(b.rows):
+                row = []
+                for c in range(b.cols):
+                    st = b.cell(r, c).state
+                    if st == CellState.SECONDARY_LOCKED:
+                        row.append("O")
+                    elif st == CellState.SECONDARY_REJECTED:
+                        row.append("X")
+                    elif st == CellState.SECONDARY_UNDECIDED:
+                        row.append(".")
+                    else:
+                        row.append("!")
+                out.append("".join(row))
+            return out
+
+        for sz in sizes:
+            with self.subTest(file="2ecaret-board.png", size=sz):
+                im = Image.open(RULES2 / "2ecaret-board.png").convert("RGB")
+                if sz is not None:
+                    im = im.resize(sz, Image.Resampling.LANCZOS)
+                st = reader.read(im)
+                self.assertIsNotNone(st.board)
+                self.assertIsNotNone(st.secondary_board)
+                self.assertIsNone(st.tertiary_board)
+                assert st.board is not None and st.secondary_board is not None
+                self.assertEqual(st.board.count_state(CellState.UNKNOWN), 0)
+                self.assertEqual(st.secondary_board.count_state(CellState.UNKNOWN), 0)
+                pri_let = [
+                    "".join(
+                        st.board.cell(r, c).clue_letter or "."
+                        for c in range(5)
+                    )
+                    for r in range(5)
+                ]
+                self.assertEqual(pri_let, exp_2ecaret_pri)
+                self.assertEqual(sec_compact(st.secondary_board), exp_2ecaret_sec)
+
+            with self.subTest(file="2lprime-board.png", size=sz):
+                im = Image.open(RULES2 / "2lprime-board.png").convert("RGB")
+                if sz is not None:
+                    im = im.resize(sz, Image.Resampling.LANCZOS)
+                st = reader.read(im)
+                assert st.board is not None and st.secondary_board is not None
+                self.assertIsNone(st.tertiary_board)
+                self.assertEqual(st.board.count_state(CellState.UNKNOWN), 0)
+                self.assertEqual(st.secondary_board.count_state(CellState.UNKNOWN), 0)
+                raw_grid = [
+                    [
+                        "."
+                        if st.board.cell(r, c).state == CellState.UNREVEALED
+                        else st.board.cell(r, c).raw_text
+                        for c in range(5)
+                    ]
+                    for r in range(5)
+                ]
+                self.assertEqual(raw_grid, exp_2lprime_raw)
+                self.assertEqual(sec_compact(st.secondary_board), exp_2lprime_sec)
+
+            with self.subTest(file="2u-board.png", size=sz):
+                im = Image.open(RULES2 / "2u-board.png").convert("RGB")
+                if sz is not None:
+                    im = im.resize(sz, Image.Resampling.LANCZOS)
+                st = reader.read(im)
+                assert st.board is not None and st.secondary_board is not None
+                self.assertIsNone(st.tertiary_board)
+                self.assertEqual(st.board.count_state(CellState.UNKNOWN), 0)
+                self.assertEqual(st.secondary_board.count_state(CellState.UNKNOWN), 0)
+                self.assertEqual(_board_to_compact(st.board), EXPECTED_BOARDS["2u-board.png"])
+                self.assertEqual(sec_compact(st.secondary_board), exp_2u_sec)
+
+            with self.subTest(file="2el-board.png", size=sz):
+                im = Image.open(RULES2 / "2el-board.png").convert("RGB")
+                if sz is not None:
+                    im = im.resize(sz, Image.Resampling.LANCZOS)
+                st = reader.read(im)
+                self.assertIsNotNone(st.board)
+                self.assertIsNotNone(st.secondary_board)
+                self.assertIsNotNone(st.tertiary_board)
+                assert (
+                    st.board is not None
+                    and st.secondary_board is not None
+                    and st.tertiary_board is not None
+                )
+                self.assertEqual(st.board.count_state(CellState.UNKNOWN), 0)
+                self.assertEqual(st.secondary_board.count_state(CellState.UNKNOWN), 0)
+                self.assertEqual(st.tertiary_board.count_state(CellState.UNKNOWN), 0)
+                raw_grid = [
+                    [
+                        "."
+                        if st.board.cell(r, c).state == CellState.UNREVEALED
+                        else st.board.cell(r, c).raw_text
+                        for c in range(5)
+                    ]
+                    for r in range(5)
+                ]
+                self.assertEqual(raw_grid, exp_2el_raw)
+                self.assertEqual(sec_compact(st.secondary_board), exp_2el_sec)
+                self.assertEqual(sec_compact(st.tertiary_board), exp_2el_tert)
 
 
 if __name__ == "__main__":

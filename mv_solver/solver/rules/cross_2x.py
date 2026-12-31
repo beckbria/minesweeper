@@ -13,8 +13,12 @@ from mv_solver.solver.base import (
 )
 from mv_solver.solver.rules.bijection import (
     check_bijection_complete,
+    check_biregular2_complete,
     choose_bijection_branch,
+    choose_biregular2_branch,
+    propagate_2hitting_set_col,
     propagate_bijection,
+    propagate_biregular2,
 )
 from mv_solver.solver.rules.encrypted_2e import _clue_scope, _matching_counts
 
@@ -238,7 +242,7 @@ class Cross2XConstraint(RuleConstraint):
 
 
 class EncryptedCross2E2XConstraint(RuleConstraint):
-    """Combined [2E]+[2X] (and optional [2D], [2M]): unordered encrypted pairs with bijection board."""
+    """Combined [2E]/[2E^]+[2X] (and optional [2D], [2M]): unordered encrypted pairs with cipher board."""
 
     rule_id = RuleId.R2E
     is_clue_rule = True
@@ -247,10 +251,13 @@ class EncryptedCross2E2XConstraint(RuleConstraint):
         self,
         game_state: GameState,
         *,
+        caret: bool = False,
         use_deviation: bool = False,
         use_deviation_prime: bool = False,
         use_modulo: bool = False,
     ) -> None:
+        self.caret = caret
+        self.rule_id = RuleId.R2E_CARET if caret else RuleId.R2E
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Encrypted+Cross [2E][2X] constraint")
@@ -259,7 +266,7 @@ class EncryptedCross2E2XConstraint(RuleConstraint):
         self.use_modulo = use_modulo
         sec = game_state.secondary_board
         if sec is not None:
-            if sec.rows != sec.cols:
+            if sec.rows != sec.cols or (caret and sec.cols < 2):
                 raise UnsatisfiableBoardError(
                     f"Encrypted [2E] secondary board must be square, got {sec.rows}x{sec.cols}"
                 )
@@ -312,15 +319,22 @@ class EncryptedCross2E2XConstraint(RuleConstraint):
 
     def propagate(self, state: SolverState) -> bool:
         k = self.k
+        caret = self.caret
         prev_mark = state.mark()
-        if not propagate_bijection(state, k):
-            return False
+        if caret:
+            if not propagate_biregular2(state, k):
+                return False
+        else:
+            if not propagate_bijection(state, k):
+                return False
         if state.mark() > prev_mark:
             return True
 
         vals = state.vals
         sec = state.sec_vals
         use_modulo = self.use_modulo
+        by_letter_masks: dict[int, list[int]] = {}
+        by_same_letter_pair_masks: dict[int, list[list[int]]] = {}
 
         for c_nbs, u_nbs, l1, d1_fix, l2, d2_fix in self.clues:
             c_m = 0
@@ -355,6 +369,7 @@ class EncryptedCross2E2XConstraint(RuleConstraint):
 
             sup1: set[int] = set()
             sup2: set[int] = set()
+            same_pair_masks: list[int] = []
             c_lo = 100
             c_hi = -1
             u_lo = 100
@@ -364,10 +379,11 @@ class EncryptedCross2E2XConstraint(RuleConstraint):
 
             for v1 in dom1:
                 for v2 in dom2:
-                    if same_letter and v1 != v2:
-                        continue
-                    if diff_letters and v1 == v2:
-                        continue
+                    if not caret:
+                        if same_letter and v1 != v2:
+                            continue
+                        if diff_letters and v1 == v2:
+                            continue
                     ok_pair = False
                     c1, u2 = c_match[v1], u_match[v2]
                     if c1 and u2:
@@ -403,60 +419,121 @@ class EncryptedCross2E2XConstraint(RuleConstraint):
                     if ok_pair:
                         sup1.add(v1)
                         sup2.add(v2)
+                        if caret and same_letter:
+                            same_pair_masks.append((1 << v1) | (1 << v2))
 
             if not sup1 or not sup2:
                 return False
 
-            if l1 >= 0:
-                for d in dom1:
-                    if d not in sup1:
-                        sidx = d * k + l1
-                        if sec[sidx] == MINE:
-                            return False
-                        if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
-                            return False
-            if l2 >= 0 and not same_letter:
-                for d in dom2:
-                    if d not in sup2:
-                        sidx = d * k + l2
-                        if sec[sidx] == MINE:
-                            return False
-                        if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
-                            return False
+            if not caret:
+                if l1 >= 0:
+                    for d in dom1:
+                        if d not in sup1:
+                            sidx = d * k + l1
+                            if sec[sidx] == MINE:
+                                return False
+                            if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                                return False
+                if l2 >= 0 and not same_letter:
+                    for d in dom2:
+                        if d not in sup2:
+                            sidx = d * k + l2
+                            if sec[sidx] == MINE:
+                                return False
+                            if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                                return False
+            else:
+                if same_letter:
+                    by_same_letter_pair_masks.setdefault(l1, []).append(same_pair_masks)
+                else:
+                    if l1 >= 0:
+                        by_letter_masks.setdefault(l1, []).append(sum(1 << d for d in sup1))
+                    if l2 >= 0:
+                        by_letter_masks.setdefault(l2, []).append(sum(1 << d for d in sup2))
 
             if not _propagate_pair_bounds(
                 state, c_nbs, u_nbs, c_m, c_u, u_m, u_u, c_lo, c_hi, u_lo, u_hi, s_lo, s_hi
             ):
                 return False
 
+        if caret:
+            for l_col, masks in by_letter_masks.items():
+                if not propagate_2hitting_set_col(state, k, l_col, masks):
+                    return False
+            for l_col, clue_pms in by_same_letter_pair_masks.items():
+                avail = [d for d in range(k) if sec[d * k + l_col] != SAFE]
+                locked = sum(1 << d for d in avail if sec[d * k + l_col] == MINE)
+                if locked.bit_count() > 2 or len(avail) < 2:
+                    return False
+                u_mask = 0
+                i_mask = (1 << k) - 1
+                cnt_ok = 0
+                for i in range(len(avail)):
+                    for j in range(i + 1, len(avail)):
+                        pm = (1 << avail[i]) | (1 << avail[j])
+                        if (pm & locked) != locked:
+                            continue
+                        if all(any((req & pm) == req for req in pms) for pms in clue_pms):
+                            u_mask |= pm
+                            i_mask &= pm
+                            cnt_ok += 1
+                if cnt_ok == 0:
+                    return False
+                for d in avail:
+                    bit = 1 << d
+                    sidx = d * k + l_col
+                    if not (u_mask & bit):
+                        if sec[sidx] == MINE:
+                            return False
+                        if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
+                            return False
+                    elif (i_mask & bit) and sec[sidx] == UNKNOWN:
+                        if not state.assign_sec(sidx, MINE):
+                            return False
+
         return True
 
     def check_complete(self, state: SolverState) -> bool:
         k = self.k
-        if not check_bijection_complete(state, k):
-            return False
+        if self.caret:
+            if not check_biregular2_complete(state, k):
+                return False
+        else:
+            if not check_bijection_complete(state, k):
+                return False
         sec = state.sec_vals
-        letter_to_digit = [-1] * k
+        letter_to_digits: list[list[int]] = [[] for _ in range(k)]
         for d in range(k):
             base = d * k
             for l_col in range(k):
                 if sec[base + l_col] == MINE:
-                    letter_to_digit[l_col] = d
+                    letter_to_digits[l_col].append(d)
         vals = state.vals
         use_modulo = self.use_modulo
         for c_nbs, u_nbs, l1, d1_fix, l2, d2_fix in self.clues:
-            a = d1_fix if l1 < 0 else letter_to_digit[l1]
-            b = d2_fix if l2 < 0 else letter_to_digit[l2]
+            dom1 = [d1_fix] if l1 < 0 else letter_to_digits[l1]
+            dom2 = [d2_fix] if l2 < 0 else letter_to_digits[l2]
             cm = sum(1 for nb in c_nbs if vals[nb] == MINE)
             um = sum(1 for nb in u_nbs if vals[nb] == MINE)
             if use_modulo:
                 cm %= 3
                 um %= 3
-            if not ((cm == a and um == b) or (cm == b and um == a)):
+            if not any(
+                (cm == a and um == b) or (cm == b and um == a)
+                for a in dom1
+                for b in dom2
+            ):
                 return False
         return True
 
     def priority_sec_branch_candidates(self, state: SolverState) -> list[int]:
+        if self.caret:
+            return choose_biregular2_branch(
+                state,
+                self.k,
+                priority_cols=self.present_letters,
+                priority_only=state.unknown_count > 0,
+            )
         return choose_bijection_branch(
             state,
             self.k,
@@ -486,7 +563,7 @@ class EncryptedCross2E2XConstraint(RuleConstraint):
 
 
 class LiarCross2L2XConstraint(RuleConstraint):
-    """Combined [2L]+[2X] (and optional [2D], [2M]): 1 liar/row&col; liar shifts ONE number by ±1."""
+    """Combined [2L]/[2L']+[2X] (and optional [2D], [2M]): 1 liar or non-liar/row&col; liar shifts ONE number by ±1."""
 
     rule_id = RuleId.R2L
     is_clue_rule = True
@@ -495,10 +572,13 @@ class LiarCross2L2XConstraint(RuleConstraint):
         self,
         game_state: GameState,
         *,
+        liar_prime: bool = False,
         use_deviation: bool = False,
         use_deviation_prime: bool = False,
         use_modulo: bool = False,
     ) -> None:
+        self.liar_prime = liar_prime
+        self.rule_id = RuleId.R2L_PRIME if liar_prime else RuleId.R2L
         board = game_state.board
         if board is None:
             raise UnsatisfiableBoardError("No board present for Liar+Cross [2L][2X] constraint")
@@ -583,6 +663,8 @@ class LiarCross2L2XConstraint(RuleConstraint):
         if state.mark() > prev_mark:
             return True
 
+        truth_val = MINE if self.liar_prime else SAFE
+        liar_val = SAFE if self.liar_prime else MINE
         use_modulo = self.use_modulo
         for idx, c_nbs, u_nbs, truth_pairs, liar_pairs in self.clues:
             c_m = 0
@@ -607,12 +689,12 @@ class LiarCross2L2XConstraint(RuleConstraint):
             l_bounds = _feasible_pair_bounds(liar_pairs, c_m, c_u, u_m, u_u, use_modulo)
             sv = sec[idx]
 
-            if sv == SAFE:
+            if sv == truth_val:
                 if t_bounds is None:
                     return False
                 if not _propagate_pair_bounds(state, c_nbs, u_nbs, c_m, c_u, u_m, u_u, *t_bounds):
                     return False
-            elif sv == MINE:
+            elif sv == liar_val:
                 if l_bounds is None:
                     return False
                 if not _propagate_pair_bounds(state, c_nbs, u_nbs, c_m, c_u, u_m, u_u, *l_bounds):
@@ -621,11 +703,11 @@ class LiarCross2L2XConstraint(RuleConstraint):
                 if t_bounds is None and l_bounds is None:
                     return False
                 if t_bounds is None:
-                    if not state.assign_sec(idx, MINE):
+                    if not state.assign_sec(idx, liar_val):
                         return False
                     return True
                 if l_bounds is None:
-                    if not state.assign_sec(idx, SAFE):
+                    if not state.assign_sec(idx, truth_val):
                         return False
                     return True
                 merged = (
@@ -650,6 +732,7 @@ class LiarCross2L2XConstraint(RuleConstraint):
         for i in range(state.n):
             if vals[i] == MINE and sec[i] == MINE:
                 return False
+        truth_val = MINE if self.liar_prime else SAFE
         use_modulo = self.use_modulo
         for idx, c_nbs, u_nbs, truth_pairs, liar_pairs in self.clues:
             cm = sum(1 for nb in c_nbs if vals[nb] == MINE)
@@ -657,7 +740,7 @@ class LiarCross2L2XConstraint(RuleConstraint):
             if use_modulo:
                 cm %= 3
                 um %= 3
-            if sec[idx] == SAFE:
+            if sec[idx] == truth_val:
                 if (cm, um) not in truth_pairs:
                     return False
             else:

@@ -73,17 +73,20 @@ _RULE_SYMMETRIES: dict[RuleId, frozenset[str]] = {
     RuleId.R2D_PRIME: _FLIP_H_ONLY,
     RuleId.R2E: _ID_ONLY,  # Secondary board
     RuleId.R2E_PRIME: _ID_ONLY,  # Fixed column-letter / row-digit coordinates
+    RuleId.R2E_CARET: _ID_ONLY,  # Secondary 2-to-2 board
     RuleId.R2F: _D4_ALL,
     RuleId.R2G: _D4_ALL,
     RuleId.R2G_PRIME: _D4_ALL,
     RuleId.R2H: _D2_HV,
     RuleId.R2I: _ID_ONLY,  # Secondary 3x3 offset board
     RuleId.R2L: _ID_ONLY,  # Secondary liar matrix
+    RuleId.R2L_PRIME: _ID_ONLY,  # Secondary non-liar matrix
     RuleId.R2M: _D4_ALL,
     RuleId.R2P: _D4_ALL,
     RuleId.R2S: _D2_HV,
     RuleId.R2S_PRIME: _D2_HV,
     RuleId.R2T: _D4_ALL,
+    RuleId.R2U: _D2_HV,
     RuleId.R2X: _D4_ALL,
     RuleId.R2X_PRIME: _D4_ALL,
     RuleId.R2Z: _D2_HV,
@@ -168,7 +171,7 @@ def compute_board_symmetries(game_state: GameState) -> list[list[int]]:
     n = rows * cols
     identity = list(range(n))
 
-    if game_state.secondary_board is not None:
+    if game_state.secondary_board is not None or game_state.tertiary_board is not None:
         return [identity]
 
     allowed: frozenset[str] = _D4_ALL

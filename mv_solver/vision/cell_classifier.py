@@ -1245,8 +1245,8 @@ def _classify_cell(
 ) -> Cell:
     rect = grid.cell_rect(r, c)
     is_2p = RuleId.R2P in rules
-    is_2l = RuleId.R2L in rules
-    is_2e = RuleId.R2E in rules
+    is_2l = RuleId.R2L in rules or RuleId.R2L_PRIME in rules
+    is_2e = RuleId.R2E in rules or RuleId.R2E_CARET in rules
     is_2e_prime = RuleId.R2E_PRIME in rules
     is_2x = RuleId.R2X in rules
     is_2a = RuleId.R2A in rules
@@ -1638,14 +1638,23 @@ def _classify_cell(
                 dimmed=dimmed,
             )
         if is_2e:
+            work_tight = fg_tight
+            sup_detected = ""
+            if is_2l:
+                sup_crop, main_no_sup = _extract_2l_superscript_and_main(fg_full)
+                if sup_crop is not None and main_no_sup is not None:
+                    cand_sup = _classify_2l_superscript(sup_crop)
+                    if cand_sup in ("±", "?"):
+                        sup_detected = cand_sup
+                        work_tight = main_no_sup
             for split_th in (70, 80, 110, 135):
-                boxes = segment_text_line(fg_tight, thresh=70, do_strip=False, split_thresh=split_th)
+                boxes = segment_text_line(work_tight, thresh=70, do_strip=False, split_thresh=split_th)
                 if len(boxes) == 2:
                     t1, s1 = recognize_board_encrypted_glyph(
-                        fg_tight.crop(boxes[0]), max_letters=max_letters
+                        work_tight.crop(boxes[0]), max_letters=max_letters
                     )
                     t2, s2 = recognize_board_encrypted_glyph(
-                        fg_tight.crop(boxes[1]), max_letters=max_letters
+                        work_tight.crop(boxes[1]), max_letters=max_letters
                     )
                     if t1 and t2 and s1 > 0.35 and s2 > 0.35:
                         pair_ints = (
@@ -1657,9 +1666,10 @@ def _classify_cell(
                             state=CellState.CLUE,
                             clue_pair=pair_ints,
                             clue_pair_tokens=(t1, t2),
-                            raw_text=f"{t1}{t2}",
+                            raw_text=f"{t1}{t2}{sup_detected}",
                             colored=colored,
                             dimmed=dimmed,
+                            liar_marked=(sup_detected == "±"),
                         )
             return Cell(
                 row=r,
@@ -1973,25 +1983,38 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
-    # Rule [2E] Encrypted: single uppercase letter clue, decoded digit(s), or '?'
+    # Rule [2E] / [2E^] Encrypted (optionally combined with [2L] / [2L'] Liar and/or [2A] Area):
+    # single uppercase letter clue, decoded digit(s), or '?' (with optional upper-right `?` / `±` superscript)
     if is_2e:
-        ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
-        if ch_q == "?" and score_q > 0.35:
-            return Cell(
-                row=r,
-                col=c,
-                state=CellState.HIDDEN_CLUE,
-                raw_text="?",
-                colored=colored,
-                dimmed=dimmed,
-            )
+        sup_detected = ""
+        work_tight = fg_tight
+        if is_2l:
+            sup_crop, main_no_sup = _extract_2l_superscript_and_main(fg_full)
+            if sup_crop is not None and main_no_sup is not None:
+                cand_sup = _classify_2l_superscript(sup_crop)
+                if cand_sup in ("±", "?"):
+                    sup_detected = cand_sup
+                    work_tight = main_no_sup
+
+        if not sup_detected:
+            ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)
+            if ch_q == "?" and score_q > 0.35:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.HIDDEN_CLUE,
+                    raw_text="?",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+
         if is_2a:
             # Handle decoded 2-digit Area clues (>= 10) if segmented into 2 digits
             for split_th in (80, 110, 135):
-                boxes = segment_text_line(fg_tight, thresh=80, do_strip=False, split_thresh=split_th)
+                boxes = segment_text_line(work_tight, thresh=80, do_strip=False, split_thresh=split_th)
                 if len(boxes) == 2:
-                    d1, s1 = recognize_board_glyph(fg_tight.crop(boxes[0]), allow_question=False)
-                    d2, s2 = recognize_board_glyph(fg_tight.crop(boxes[1]), allow_question=False)
+                    d1, s1 = recognize_board_glyph(work_tight.crop(boxes[0]), allow_question=False)
+                    d2, s2 = recognize_board_glyph(work_tight.crop(boxes[1]), allow_question=False)
                     if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
                         val = int(d1 + d2)
                         if 10 <= val <= 64:
@@ -2000,11 +2023,40 @@ def _classify_cell(
                                 col=c,
                                 state=CellState.CLUE,
                                 clue_value=val,
-                                raw_text=str(val),
+                                raw_text=f"{val}{sup_detected}",
                                 colored=colored,
                                 dimmed=dimmed,
+                                liar_marked=(sup_detected == "±"),
                             )
-        ch_e, score_e = recognize_board_encrypted_glyph(fg_tight, max_letters=max_letters)
+
+        if is_2l and not sup_detected:
+            # Fallback for horizontally separated upper-right superscript next to letter/digit
+            for split_th in (70, 95, 120):
+                boxes = segment_text_line(fg_tight, thresh=60, do_strip=False, split_thresh=split_th)
+                if len(boxes) == 2:
+                    b0, b1 = boxes[0], boxes[1]
+                    b0_h = b0[3] - b0[1]
+                    b1_h = b1[3] - b1[1]
+                    if b1[1] < b0[1] and b1_h <= b0_h * 0.68 and b1[3] <= b0[1] + b0_h * 0.50:
+                        e_ch, e_sc = recognize_board_encrypted_glyph(
+                            fg_tight.crop(b0), max_letters=max_letters
+                        )
+                        if e_ch and e_sc > 0.35:
+                            sup = _classify_2l_superscript(fg_tight.crop(b1))
+                            if sup in ("±", "?"):
+                                return Cell(
+                                    row=r,
+                                    col=c,
+                                    state=CellState.CLUE,
+                                    clue_value=int(e_ch) if e_ch.isdigit() else None,
+                                    clue_letter=None if e_ch.isdigit() else e_ch,
+                                    raw_text=f"{e_ch}{sup}",
+                                    colored=colored,
+                                    dimmed=dimmed,
+                                    liar_marked=(sup == "±"),
+                                )
+
+        ch_e, score_e = recognize_board_encrypted_glyph(work_tight, max_letters=max_letters)
         if ch_e and score_e > 0.35:
             if ch_e.isdigit():
                 return Cell(
@@ -2012,18 +2064,20 @@ def _classify_cell(
                     col=c,
                     state=CellState.CLUE,
                     clue_value=int(ch_e),
-                    raw_text=ch_e,
+                    raw_text=f"{ch_e}{sup_detected}",
                     colored=colored,
                     dimmed=dimmed,
+                    liar_marked=(sup_detected == "±"),
                 )
             return Cell(
                 row=r,
                 col=c,
                 state=CellState.CLUE,
                 clue_letter=ch_e,
-                raw_text=ch_e,
+                raw_text=f"{ch_e}{sup_detected}",
                 colored=colored,
                 dimmed=dimmed,
+                liar_marked=(sup_detected == "±"),
             )
         return Cell(
             row=r,
@@ -2658,6 +2712,98 @@ def _classify_secondary_cell_from_rgb(
     return Cell(row=r, col=c, state=st_cell, raw_text=sym)
 
 
+_DIM_LABEL_SEC_RULES: frozenset[RuleId] = frozenset(
+    {RuleId.R2E, RuleId.R2E_CARET, RuleId.R2U}
+)
+_ENC_OR_MASK_SEC_RULES: frozenset[RuleId] = frozenset(
+    {RuleId.R2E, RuleId.R2E_CARET, RuleId.R2I}
+)
+_LIAR_SEC_RULES: frozenset[RuleId] = frozenset({RuleId.R2L, RuleId.R2L_PRIME})
+
+
+def tracking_board_rules(
+    rules: list[RuleId],
+    board_target: str,
+    has_tertiary: bool,
+) -> list[RuleId]:
+    """Return the active rule subset governing `"secondary"` vs `"tertiary"` cell vision."""
+    if not has_tertiary:
+        return rules
+    has_enc_or_mask = any(r in _ENC_OR_MASK_SEC_RULES for r in rules)
+    has_liar = any(r in _LIAR_SEC_RULES for r in rules)
+    has_unbal = RuleId.R2U in rules
+    if has_enc_or_mask and has_liar:
+        if board_target == "tertiary":
+            return [r for r in rules if r in _LIAR_SEC_RULES]
+        return [r for r in rules if r in _ENC_OR_MASK_SEC_RULES]
+    if has_unbal and (has_enc_or_mask or has_liar):
+        if board_target == "tertiary":
+            return [RuleId.R2U]
+        return [r for r in rules if r != RuleId.R2U]
+    return rules
+
+
+def has_dim_secondary_labels(im: Image.Image, grid: GridGeometry) -> bool:
+    """Return True if a tracking grid displays dim `X=N` coordinate tags on undecided cells."""
+    rgb = im.convert("RGB")
+    for r in range(grid.rows):
+        for c in range(grid.cols):
+            rect = grid.cell_rect(r, c)
+            pad_x = max(2, int(rect.w * 0.10))
+            pad_y = max(2, int(rect.h * 0.10))
+            if rect.w >= 40:
+                pad_x = max(pad_x, 3)
+                pad_y = max(pad_y, 3)
+            crop = rgb.crop(
+                (rect.x + pad_x, rect.y + pad_y, rect.x + rect.w - pad_x, rect.y + rect.h - pad_y)
+            )
+            cw, ch = crop.size
+            if cw <= 2 or ch <= 2:
+                continue
+            raw_rgb = crop.tobytes()
+            total_px = cw * ch
+            if sum(
+                1
+                for i in range(0, len(raw_rgb), 3)
+                if raw_rgb[i] > 160 and raw_rgb[i + 1] > 160 and raw_rgb[i + 2] < 70
+            ) > total_px * 0.005:
+                continue
+            raw_l = crop.convert("L").tobytes()
+            ring = sorted(
+                [raw_l[x] for x in range(cw)]
+                + [raw_l[(ch - 1) * cw + x] for x in range(cw)]
+                + [raw_l[y * cw] for y in range(ch)]
+                + [raw_l[y * cw + cw - 1] for y in range(ch)]
+            )
+            bg_lum = ring[len(ring) // 2]
+            fg_thresh = bg_lum + 30
+            fg_cnt = 0
+            peak = 0
+            min_x, min_y, max_x, max_y = cw, ch, -1, -1
+            for y in range(ch):
+                roff = y * cw
+                for x in range(cw):
+                    v = raw_l[roff + x]
+                    if v > fg_thresh:
+                        fg_cnt += 1
+                        if v > peak:
+                            peak = v
+                        if x < min_x:
+                            min_x = x
+                        if x > max_x:
+                            max_x = x
+                        if y < min_y:
+                            min_y = y
+                        if y > max_y:
+                            max_y = y
+            if fg_cnt >= total_px * 0.006 and max_x >= min_x and peak <= 165:
+                rel_w = (max_x - min_x + 1) / cw
+                rel_h = (max_y - min_y + 1) / ch
+                if rel_h <= 0.45 and rel_w >= 0.35:
+                    return True
+    return False
+
+
 def classify_secondary_cell(
     im: Image.Image,
     grid: GridGeometry,
@@ -2672,7 +2818,7 @@ def classify_secondary_cell(
         grid,
         r,
         c,
-        is_2e=RuleId.R2E in active_rules,
+        is_2e=any(r in _DIM_LABEL_SEC_RULES for r in active_rules),
         is_2i=RuleId.R2I in active_rules,
     )
 
@@ -2682,10 +2828,10 @@ def classify_secondary_board(
     grid: GridGeometry,
     rules: list[RuleId] | None = None,
 ) -> Board:
-    """Classify every cell of a secondary tracking board ([2E] cipher or [2L] liar grid)."""
+    """Classify every cell of a secondary tracking board ([2E]/[2E^]/[2U] or [2L]/[2L'])."""
     rgb = im.convert("RGB")
     active_rules = rules or []
-    is_2e = RuleId.R2E in active_rules
+    is_2e = any(r in _DIM_LABEL_SEC_RULES for r in active_rules)
     is_2i = RuleId.R2I in active_rules
     cells: list[list[Cell]] = []
     for r in range(grid.rows):

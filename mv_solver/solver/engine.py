@@ -42,15 +42,26 @@ class SolverEngine:
         )
         has_2i = RuleId.R2I in rset
         has_2u = RuleId.R2U in rset
+        has_2u_prime = RuleId.R2U_PRIME in rset
         if (e_rule is not None or has_2i) and l_rule is not None:
             return (e_rule or RuleId.R2I, l_rule)
         clue_sec = e_rule or l_rule or (RuleId.R2I if has_2i else None)
         if clue_sec is not None:
             if has_2u and unbalanced_uses_shared_secondary(game_state, rset):
+                return (clue_sec, RuleId.R2U_PRIME if has_2u_prime else None)
+            if has_2u and has_2u_prime:
                 return (clue_sec, None)
-            return (clue_sec, RuleId.R2U if has_2u else None)
+            if has_2u:
+                return (clue_sec, RuleId.R2U)
+            if has_2u_prime:
+                return (clue_sec, RuleId.R2U_PRIME)
+            return (clue_sec, None)
+        if has_2u and has_2u_prime:
+            return (RuleId.R2U, RuleId.R2U_PRIME)
         if has_2u:
             return (RuleId.R2U, None)
+        if has_2u_prime:
+            return (RuleId.R2U_PRIME, None)
         return (None, None)
 
     @staticmethod
@@ -81,6 +92,12 @@ class SolverEngine:
             ):
                 return (board.cols, board.cols)
             return (board.rows + 1, board.cols)
+        if rule == RuleId.R2U_PRIME:
+            if board.rows == board.cols and (
+                total_mines is None or total_mines == board.rows * (board.rows - 1) // 2
+            ):
+                return (board.rows, board.rows)
+            return (board.rows, board.cols + 1)
         return (board.rows, board.cols)
 
     def _init_state(self, game_state: GameState) -> tuple[SolverState, list[RuleConstraint]]:

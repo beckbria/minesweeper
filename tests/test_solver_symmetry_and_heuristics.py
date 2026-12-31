@@ -98,7 +98,7 @@ class TestSymmetryComputation(unittest.TestCase):
             self.assertEqual(len(compute_board_symmetries(gs)), 2, f"Expected flip_h (2) for {rules}")
 
         # Fixed-label coordinate/tracking-board rules -> identity only (1)
-        for rules in ([RuleId.R2E_PRIME], [RuleId.R2E], [RuleId.R2E_CARET], [RuleId.R2U]):
+        for rules in ([RuleId.R2E_PRIME], [RuleId.R2E], [RuleId.R2E_CARET], [RuleId.R2U], [RuleId.R2U_PRIME]):
             gs = _make_board(6, 6, rules, total_mines=10)
             self.assertEqual(len(compute_board_symmetries(gs)), 1, f"Expected id (1) for {rules}")
 

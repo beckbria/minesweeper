@@ -39,6 +39,7 @@ EXPECTED_HUDS: dict[str, tuple[list[RuleId], int, int, int, bool]] = {
     "2sprime-board.png": ([RuleId.R2S_PRIME], 10, 10, 20, False),
     "2t-board.png": ([RuleId.R2T], 12, 0, 0, False),
     "2u-board.png": ([RuleId.R2U], 10, 10, 20, False),
+    "2w-board.png": ([RuleId.R2U_PRIME, RuleId.R2U], 10, 10, 21, False),
     "2x-board.png": ([RuleId.R2X], 10, 10, 22, True),
     "2xprime-board.png": ([RuleId.R2X_PRIME], 10, 10, 16, True),
     "2z-board.png": ([RuleId.R2Z], 10, 10, 21, True),
@@ -72,6 +73,7 @@ EXPECTED_PERFECT_CLEARS: dict[str, tuple[int, int]] = {
     "2sprime-board.png": (0, 10),
     "2t-board.png": (3, 10),
     "2u-board.png": (0, 10),
+    "2w-board.png": (0, 10),
     "2x-board.png": (5, 10),
     "2xprime-board.png": (0, 10),
     "2z-board.png": (0, 10),
@@ -160,6 +162,7 @@ class TestVisionHud(unittest.TestCase):
             "2ecaret-board.png",
             "2lprime-board.png",
             "2u-board.png",
+            "2w-board.png",
             "2el-board.png",
         ]
         sizes = [(1280, 720), (1920, 1080), (3840, 2160)]

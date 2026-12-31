@@ -248,7 +248,7 @@ def _detect_secondary_grid_right(
                 v_cols.append(x)
         xs_all = _group_centers(v_cols, max_gap=max_gap)
         xs = _select_best_uniform_run(
-            xs_all, min_cells=max(3, sec_rows - 1), max_cells=sec_rows
+            xs_all, min_cells=max(3, sec_rows - 1), max_cells=min(10, sec_rows + 1)
         )
         if xs is None:
             continue
@@ -317,7 +317,7 @@ def _detect_secondary_grid_left(
                 v_cols.append(x)
         xs_all = _group_centers(v_cols, max_gap=max_gap)
         xs = _select_best_uniform_run(
-            xs_all, min_cells=max(3, sec_rows - 1), max_cells=sec_rows
+            xs_all, min_cells=max(3, sec_rows - 1), max_cells=min(10, sec_rows + 1)
         )
         if xs is None:
             continue

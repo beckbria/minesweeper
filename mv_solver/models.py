@@ -58,6 +58,7 @@ class RuleId(str, Enum):
     R2S_PRIME = "2S'"
     R2T = "2T"
     R2U = "2U"
+    R2U_PRIME = "2U'"
     R2X = "2X"
     R2X_PRIME = "2X'"
     R2Z = "2Z"

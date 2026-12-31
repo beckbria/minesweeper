@@ -85,6 +85,7 @@ from mv_solver.solver.rules.selfref_2eprime import SelfReferential2EPrimeConstra
 from mv_solver.solver.rules.triplet_2t import Triplet2TConstraint
 from mv_solver.solver.rules.unbalanced_2u import (
     Unbalanced2UConstraint,
+    UnbalancedPrime2UConstraint,
     unbalanced_uses_shared_secondary,
 )
 from mv_solver.solver.rules.vanilla import GlobalMineCountConstraint, VanillaClueConstraint
@@ -143,6 +144,7 @@ IMPLEMENTED_RULES: frozenset[RuleId] = frozenset(
         RuleId.R2S_PRIME,
         RuleId.R2T,
         RuleId.R2U,
+        RuleId.R2U_PRIME,
         RuleId.R2X,
         RuleId.R2X_PRIME,
         RuleId.R2Z,
@@ -1111,24 +1113,37 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             constraints.append(Flowers2FConstraint(colored_indices))
         if RuleId.R2Z in active_rules:
             constraints.append(ZeroSum2ZConstraint(rows, cols, _colored_mask(game_state)))
-        if RuleId.R2U in active_rules:
-            if unbalanced_uses_shared_secondary(game_state, active_rules):
-                constraints.append(Unbalanced2UConstraint(game_state, use_tertiary=False))
-            else:
-                clue_sec_count = sum(
-                    1
-                    for grp in (
-                        (RuleId.R2E, RuleId.R2E_CARET, RuleId.R2I),
-                        (RuleId.R2L, RuleId.R2L_PRIME),
-                    )
-                    if any(r in active_rules for r in grp)
+        has_2u = RuleId.R2U in active_rules
+        has_2u_prime = RuleId.R2U_PRIME in active_rules
+        if has_2u or has_2u_prime:
+            shared_2u = has_2u and unbalanced_uses_shared_secondary(game_state, active_rules)
+            clue_sec_count = sum(
+                1
+                for grp in (
+                    (RuleId.R2E, RuleId.R2E_CARET, RuleId.R2I),
+                    (RuleId.R2L, RuleId.R2L_PRIME),
                 )
-                if clue_sec_count > 1:
-                    raise UnsupportedRuleError(
-                        "Combining [2U] with two other tracking-board rules (4 grids) is not supported."
+                if any(r in active_rules for r in grp)
+            )
+            dedicated_unbal = (1 if (has_2u and not shared_2u) else 0) + (
+                1 if has_2u_prime else 0
+            )
+            if clue_sec_count + dedicated_unbal > 2:
+                raise UnsupportedRuleError(
+                    "Combining [2U]/[2U'] with too many tracking-board rules (4+ grids) is not supported."
+                )
+            if has_2u:
+                if shared_2u:
+                    constraints.append(Unbalanced2UConstraint(game_state, use_tertiary=False))
+                else:
+                    constraints.append(
+                        Unbalanced2UConstraint(game_state, use_tertiary=(clue_sec_count == 1))
                     )
+            if has_2u_prime:
                 constraints.append(
-                    Unbalanced2UConstraint(game_state, use_tertiary=clue_sec_count == 1)
+                    UnbalancedPrime2UConstraint(
+                        game_state, use_tertiary=(has_2u or clue_sec_count == 1)
+                    )
                 )
 
     return constraints

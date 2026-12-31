@@ -69,7 +69,7 @@ def _normalize_rule_token(tok: str) -> str:
     t_up = t.upper()
     if t_up in VALID_RULE_CODES:
         return t_up
-    # Common MV2 caret / prime substitutions (`2E^`, `2B'`, `2D'`, `2E'`, `2G'`, `2L'`, `2S'`, `2X'`)
+    # Common MV2 caret / prime substitutions (`2E^`, `2B'`, `2D'`, `2E'`, `2G'`, `2L'`, `2S'`, `2U'`, `2X'`)
     if len(t) == 3 and t[0] in ("2", "Z", "z"):
         mid = t[1].upper()
         if t[1] in ("l", "1"):
@@ -80,7 +80,7 @@ def _normalize_rule_token(tok: str) -> str:
             mid = "D"
         if mid == "E" and t[2] in ("^", "A", "a"):
             return "2E^"
-        if mid in ("B", "D", "E", "G", "L", "S", "X") and t[2] in (
+        if mid in ("B", "D", "E", "G", "L", "S", "U", "X") and t[2] in (
             "'",
             "`",
             "’",
@@ -144,9 +144,32 @@ def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
                 mv2_override = RuleId.R2I
             elif "zero" in name_part:
                 mv2_override = RuleId.R2Z
-            elif "unbalanced" in name_part or (
-                "column" in after
-                and ("different number" in after or "dixerent number" in after)
+            elif (
+                tok == "2U'"
+                or (
+                    "unbalanced" in name_part
+                    and ("row" in after or "unbalanced'" in name_part or len(name_part) >= 11)
+                )
+                or (
+                    "each row" in after
+                    and "number of mines" in after
+                    and "colored" not in after
+                    and "same" not in after
+                )
+            ):
+                mv2_override = RuleId.R2U_PRIME
+            elif (
+                "unbalanced" in name_part
+                or (
+                    "each column" in after
+                    and "number of mines" in after
+                    and "colored" not in after
+                    and "same" not in after
+                )
+                or (
+                    "column" in after
+                    and ("different number" in after or "dixerent number" in after)
+                )
             ):
                 mv2_override = RuleId.R2U
             elif "referential" in name_part or "sees n mines" in after or "marked" in after:
@@ -416,11 +439,14 @@ def parse_hud(im: Image.Image) -> HudInfo:
             # more distinct rules than were visible above y=0.21h.
             existing_bases = {r.value.rstrip("'^") for r in rules}
             has_mv2_rule = any(r.value.startswith("2") for r in rules)
+            tag_has_both_2u = RuleId.R2U in tag_rules and RuleId.R2U_PRIME in tag_rules
             for tr in tag_rules:
                 if tr in rules:
                     continue
                 if tr.value.startswith("2"):
-                    if tr.value.rstrip("'^") in existing_bases:
+                    if tr.value.rstrip("'^") in existing_bases and not (
+                        tag_has_both_2u and tr in (RuleId.R2U, RuleId.R2U_PRIME)
+                    ):
                         continue
                     if tr == RuleId.R2T and RuleId.R2I in rules:
                         continue

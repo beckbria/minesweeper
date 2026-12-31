@@ -2847,7 +2847,7 @@ def _classify_secondary_cell_from_rgb(
 
 
 _DIM_LABEL_SEC_RULES: frozenset[RuleId] = frozenset(
-    {RuleId.R2E, RuleId.R2E_CARET, RuleId.R2U}
+    {RuleId.R2E, RuleId.R2E_CARET, RuleId.R2U, RuleId.R2U_PRIME}
 )
 _ENC_OR_MASK_SEC_RULES: frozenset[RuleId] = frozenset(
     {RuleId.R2E, RuleId.R2E_CARET, RuleId.R2I}
@@ -2865,15 +2865,23 @@ def tracking_board_rules(
         return rules
     has_enc_or_mask = any(r in _ENC_OR_MASK_SEC_RULES for r in rules)
     has_liar = any(r in _LIAR_SEC_RULES for r in rules)
-    has_unbal = RuleId.R2U in rules
+    has_2u = RuleId.R2U in rules
+    has_2u_prime = RuleId.R2U_PRIME in rules
     if has_enc_or_mask and has_liar:
         if board_target == "tertiary":
             return [r for r in rules if r in _LIAR_SEC_RULES]
         return [r for r in rules if r in _ENC_OR_MASK_SEC_RULES]
-    if has_unbal and (has_enc_or_mask or has_liar):
+    if has_2u and has_2u_prime:
         if board_target == "tertiary":
-            return [RuleId.R2U]
-        return [r for r in rules if r != RuleId.R2U]
+            return [RuleId.R2U_PRIME]
+        if has_enc_or_mask:
+            return [r for r in rules if r in _ENC_OR_MASK_SEC_RULES or r == RuleId.R2U]
+        return [RuleId.R2U]
+    if (has_2u or has_2u_prime) and (has_enc_or_mask or has_liar):
+        unbal_rule = RuleId.R2U if has_2u else RuleId.R2U_PRIME
+        if board_target == "tertiary":
+            return [unbal_rule]
+        return [r for r in rules if r != unbal_rule]
     return rules
 
 

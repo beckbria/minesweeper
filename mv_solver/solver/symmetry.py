@@ -91,6 +91,7 @@ _RULE_SYMMETRIES: dict[RuleId, frozenset[str]] = {
     RuleId.R2S_PRIME: _D2_HV,
     RuleId.R2T: _D4_ALL,
     RuleId.R2U: _ID_ONLY,  # Fixed column labels on tracking board
+    RuleId.R2U_PRIME: _ID_ONLY,  # Fixed row labels on tracking board
     RuleId.R2X: _D4_ALL,
     RuleId.R2X_PRIME: _D4_ALL,
     RuleId.R2Z: _D2_HV,
@@ -196,7 +197,7 @@ def compute_coupled_symmetries(
     has_liar_sec = RuleId.R2L in rules or RuleId.R2L_PRIME in rules
     has_2i_sec = RuleId.R2I in rules
     has_other_sec = bool(
-        rules & {RuleId.R2E, RuleId.R2E_CARET, RuleId.R2E_PRIME, RuleId.R2U}
+        rules & {RuleId.R2E, RuleId.R2E_CARET, RuleId.R2E_PRIME, RuleId.R2U, RuleId.R2U_PRIME}
     )
 
     sec_mode: str | None = None

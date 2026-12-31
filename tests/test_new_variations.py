@@ -1921,5 +1921,488 @@ class TestThreeGrid2ULAndLogging(unittest.TestCase):
         )
 
 
+class TestUnbalancedPrimeAnd2W(unittest.TestCase):
+    """Comprehensive tests for [2U'] Unbalanced' (rows) and 2W ([2U][2U'][&&]) 3-grid variant."""
+
+    def test_2w_board_png_vision_multires_and_exact_forced_moves(self) -> None:
+        from PIL import Image
+
+        from mv_solver.cli import _format_state
+        from mv_solver.vision.reader import ScreenReader
+
+        reader = ScreenReader()
+        engine = SolverEngine()
+        im = Image.open(RULES2 / "2w-board.png")
+
+        expected_forced = {
+            ("primary", 3, 1, Action.REVEAL),
+            ("primary", 3, 2, Action.REVEAL),
+            ("primary", 4, 1, Action.REVEAL),
+            ("primary", 1, 1, Action.FLAG),
+            ("primary", 1, 3, Action.FLAG),
+            ("primary", 2, 3, Action.FLAG),
+            ("secondary", 0, 1, Action.SECONDARY_REJECT),
+            ("secondary", 0, 3, Action.SECONDARY_REJECT),
+            ("secondary", 1, 3, Action.SECONDARY_REJECT),
+            ("secondary", 2, 3, Action.SECONDARY_REJECT),
+            ("secondary", 4, 1, Action.SECONDARY_REJECT),
+            ("secondary", 4, 2, Action.SECONDARY_REJECT),
+            ("tertiary", 1, 0, Action.SECONDARY_REJECT),
+            ("tertiary", 1, 1, Action.SECONDARY_REJECT),
+            ("tertiary", 2, 0, Action.SECONDARY_REJECT),
+            ("tertiary", 2, 1, Action.SECONDARY_REJECT),
+            ("tertiary", 3, 3, Action.SECONDARY_REJECT),
+            ("tertiary", 3, 4, Action.SECONDARY_REJECT),
+            ("tertiary", 4, 3, Action.SECONDARY_REJECT),
+        }
+
+        for sz in (im.size, (1920, 1080), (1600, 900), (1280, 720)):
+            with self.subTest(size=sz):
+                test_im = im if sz == im.size else im.resize(sz, Image.Resampling.LANCZOS)
+                st = reader.read(test_im)
+                self.assertEqual(st.hud.rules, [RuleId.R2U_PRIME, RuleId.R2U])
+                self.assertEqual(st.hud.total_mines, 10)
+                self.assertIsNotNone(st.board)
+                self.assertIsNotNone(st.secondary_board)
+                self.assertIsNotNone(st.tertiary_board)
+                assert st.board is not None
+                assert st.secondary_board is not None
+                assert st.tertiary_board is not None
+                self.assertEqual((st.board.rows, st.board.cols), (5, 5))
+                self.assertEqual((st.secondary_board.rows, st.secondary_board.cols), (5, 5))
+                self.assertEqual((st.tertiary_board.rows, st.tertiary_board.cols), (5, 5))
+                # Right grid = [2U] (secondary), left grid = [2U'] (tertiary)
+                assert st.board.geometry is not None
+                assert st.secondary_board.geometry is not None
+                assert st.tertiary_board.geometry is not None
+                self.assertGreater(
+                    st.secondary_board.geometry.x_lines[0], st.board.geometry.x_lines[0]
+                )
+                self.assertLess(
+                    st.tertiary_board.geometry.x_lines[0], st.board.geometry.x_lines[0]
+                )
+                self.assertEqual(
+                    st.secondary_board.cell(4, 4).state, CellState.SECONDARY_REJECTED
+                )
+                self.assertEqual(
+                    st.tertiary_board.cell(4, 4).state, CellState.SECONDARY_REJECTED
+                )
+                moves = engine.find_forced_moves(st, find_all=True)
+                got = {(m.board_target, m.row, m.col, m.action) for m in moves}
+                self.assertEqual(got, expected_forced)
+                if sz == im.size:
+                    fmt = _format_state(st)
+                    self.assertIn("Secondary:5x5 ([2U], right)", fmt)
+                    self.assertIn("Tertiary: 5x5 ([2U'], left)", fmt)
+
+    def test_2w_684_midgame_failure_report_regression_and_batch_pruning(self) -> None:
+        """Exact mid-game stuck board from [2U][2U'][&&]5x15-10-684 failure report."""
+        from mv_solver.controller import _prune_redundant_batch_moves
+
+        pri_grid = [
+            ["2", ".", ".", ".", "."],
+            [".", ".", ".", ".", "."],
+            [".", ".", ".", ".", "."],
+            ["F", "4", "?", ".", "?"],
+            ["F", "2", "1", ".", "1"],
+        ]
+        sec_grid = [
+            ["X", "X", ".", "X", "."],
+            ["X", ".", ".", ".", "."],
+            [".", ".", ".", ".", "X"],
+            [".", ".", ".", ".", "."],
+            [".", "X", "X", ".", "X"],
+        ]
+        tert_grid = [
+            [".", ".", ".", ".", "."],
+            [".", ".", ".", ".", "."],
+            [".", ".", ".", ".", "."],
+            ["X", ".", ".", "X", "X"],
+            ["X", ".", ".", "X", "X"],
+        ]
+
+        pcells = [
+            [
+                Cell(r, c, CellState.UNREVEALED)
+                if ch == "."
+                else (
+                    Cell(r, c, CellState.FLAG)
+                    if ch == "F"
+                    else (
+                        Cell(r, c, CellState.HIDDEN_CLUE, raw_text="?")
+                        if ch == "?"
+                        else Cell(r, c, CellState.CLUE, clue_value=int(ch), raw_text=ch)
+                    )
+                )
+                for c, ch in enumerate(row)
+            ]
+            for r, row in enumerate(pri_grid)
+        ]
+        sec_rejs = {(r, c) for r in range(5) for c in range(5) if sec_grid[r][c] == "X"}
+        tert_rejs = {(r, c) for r in range(5) for c in range(5) if tert_grid[r][c] == "X"}
+
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2U_PRIME, RuleId.R2U],
+                total_mines=10,
+                remaining_mines=8,
+                remaining_cells=16,
+                puzzle_id="[2U][2U'][&&]5x15-10-684",
+            ),
+            board=Board(5, 5, pcells),
+            secondary_board=_make_sec_board(5, 5, set(), sec_rejs),
+            tertiary_board=_make_sec_board(5, 5, set(), tert_rejs),
+        )
+        moves = SolverEngine().find_forced_moves(gs, find_all=True)
+        self.assertEqual(len(moves), 30)
+
+        pri_actions = {(m.row, m.col): m.action for m in moves if m.board_target == "primary"}
+        for c in (1, 2, 3, 4):
+            self.assertEqual(pri_actions.get((0, c)), Action.REVEAL)
+        for coord in ((1, 0), (1, 1), (1, 3), (2, 0), (2, 3)):
+            self.assertEqual(pri_actions.get(coord), Action.FLAG)
+
+        sec_locks = {
+            (m.row, m.col)
+            for m in moves
+            if m.board_target == "secondary" and m.action == Action.SECONDARY_LOCK
+        }
+        tert_locks = {
+            (m.row, m.col)
+            for m in moves
+            if m.board_target == "tertiary" and m.action == Action.SECONDARY_LOCK
+        }
+        self.assertEqual(sec_locks, {(3, 3), (4, 0)})
+        self.assertEqual(tert_locks, {(0, 0)})
+
+        # Batch pruning drops secondary/tertiary rejects auto-crossed by locks in the same batch
+        pruned = _prune_redundant_batch_moves(moves, gs)
+        pruned_sec_rejs = {
+            (m.row, m.col)
+            for m in pruned
+            if m.board_target == "secondary" and m.action == Action.SECONDARY_REJECT
+        }
+        pruned_tert_rejs = {
+            (m.row, m.col)
+            for m in pruned
+            if m.board_target == "tertiary" and m.action == Action.SECONDARY_REJECT
+        }
+        self.assertEqual(pruned_sec_rejs, set())
+        self.assertEqual(pruned_tert_rejs, {(1, 1), (1, 2), (2, 1), (2, 2)})
+
+    def test_orient_three_grids_for_2w_and_2u_prime_combos(self) -> None:
+        from PIL import Image
+
+        from mv_solver.vision.reader import _orient_three_grids
+
+        blank = Image.new("RGB", (960, 420), (0, 0, 0))
+        cell = 44
+        left_sq = GridGeometry(
+            rows=5,
+            cols=5,
+            x_lines=[80 + i * cell for i in range(6)],
+            y_lines=[100 + i * cell for i in range(6)],
+        )
+        right_sq = GridGeometry(
+            rows=5,
+            cols=5,
+            x_lines=[640 + i * cell for i in range(6)],
+            y_lines=[100 + i * cell for i in range(6)],
+        )
+        # Canonical 2W: right = [2U] (secondary), left = [2U'] (tertiary)
+        sec, tert = _orient_three_grids(blank, right_sq, left_sq, [RuleId.R2U_PRIME, RuleId.R2U])
+        self.assertIs(sec, right_sq)
+        self.assertIs(tert, left_sq)
+        sec2, tert2 = _orient_three_grids(blank, left_sq, right_sq, [RuleId.R2U_PRIME, RuleId.R2U])
+        self.assertIs(sec2, right_sq)
+        self.assertIs(tert2, left_sq)
+
+        # Rectangular shape tie-breaker: taller 6x5 [2U] vs wider 5x6 [2U']
+        tall = GridGeometry(
+            rows=6,
+            cols=5,
+            x_lines=[80 + i * cell for i in range(6)],
+            y_lines=[60 + i * cell for i in range(7)],
+        )
+        wide = GridGeometry(
+            rows=5,
+            cols=6,
+            x_lines=[640 + i * cell for i in range(7)],
+            y_lines=[100 + i * cell for i in range(6)],
+        )
+        sec_r, tert_r = _orient_three_grids(blank, wide, tall, [RuleId.R2U_PRIME, RuleId.R2U])
+        self.assertIs(sec_r, tall)
+        self.assertIs(tert_r, wide)
+
+        # [2U'][2L] fallback: left = [2U'] (tertiary), right = [2L] (secondary)
+        sec_l, tert_l = _orient_three_grids(blank, left_sq, right_sq, [RuleId.R2U_PRIME, RuleId.R2L])
+        self.assertIs(sec_l, right_sq)
+        self.assertIs(tert_l, left_sq)
+
+    def test_2u_prime_4grid_unsupported_and_3grid_shared_2e_2u_2uprime(self) -> None:
+        from mv_solver.solver.base import UnsupportedRuleError
+        from mv_solver.solver.rules import build_constraints
+
+        board = Board(5, 5, [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)])
+        # 4-grid [2U][2U'][2L] must raise UnsupportedRuleError
+        gs_4grid = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2U, RuleId.R2U_PRIME, RuleId.R2L], total_mines=10),
+            board=board,
+            secondary_board=_make_sec_board(5, 5),
+            tertiary_board=_make_sec_board(5, 5),
+        )
+        with self.assertRaises(UnsupportedRuleError):
+            build_constraints(gs_4grid)
+
+        # 3-grid [2U][2U'][2E] (shared secondary for [2E]+[2U], tertiary for [2U']) builds cleanly
+        gs_3grid = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E, RuleId.R2U, RuleId.R2U_PRIME], total_mines=10),
+            board=board,
+            secondary_board=_make_sec_board(5, 5),
+            tertiary_board=_make_sec_board(5, 5),
+        )
+        cons = build_constraints(gs_3grid)
+        self.assertTrue(any(c.rule_id == RuleId.R2U for c in cons))
+        self.assertTrue(any(c.rule_id == RuleId.R2U_PRIME for c in cons))
+        self.assertEqual(
+            SolverEngine._tracking_layout(gs_3grid), (RuleId.R2E, RuleId.R2U_PRIME)
+        )
+
+    def test_fuzz_2u_prime_and_2w_soundness(self) -> None:
+        """Exhaustive ground-truth soundness and completeness fuzz for [2U'] and 2W ([2U][2U'])."""
+        import itertools
+
+        rng = random.Random(20260209)
+        engine = SolverEngine()
+
+        def _enum_solutions_2uprime_or_2w(
+            rows: int,
+            cols: int,
+            mines_fixed: set[tuple[int, int]],
+            safes_fixed: set[tuple[int, int]],
+            clues: dict[tuple[int, int], int],
+            total_mines: int,
+            *,
+            has_2u: bool,
+            has_2u_prime: bool,
+            sec_shape: tuple[int, int] | None,
+            tert_shape: tuple[int, int] | None,
+            sec_locks: set[tuple[int, int]],
+            sec_rejs: set[tuple[int, int]],
+            tert_locks: set[tuple[int, int]],
+            tert_rejs: set[tuple[int, int]],
+        ) -> list[tuple[frozenset[tuple[int, int]], tuple[int, ...], tuple[int, ...]]]:
+            unks = [
+                (r, c)
+                for r in range(rows)
+                for c in range(cols)
+                if (r, c) not in mines_fixed and (r, c) not in safes_fixed
+            ]
+            need = total_mines - len(mines_fixed)
+            if need < 0 or need > len(unks):
+                return []
+            sols: list[tuple[frozenset[tuple[int, int]], tuple[int, ...], tuple[int, ...]]] = []
+            for comb in itertools.combinations(unks, need):
+                ms = frozenset(mines_fixed | set(comb))
+                ok = True
+                for (cr, cc), val in clues.items():
+                    cnt = sum(
+                        1
+                        for dr in (-1, 0, 1)
+                        for dc in (-1, 0, 1)
+                        if (dr or dc) and (cr + dr, cc + dc) in ms
+                    )
+                    if cnt != val:
+                        ok = False
+                        break
+                if not ok:
+                    continue
+                col_cnts = tuple(sum(1 for r in range(rows) if (r, c) in ms) for c in range(cols))
+                row_cnts = tuple(sum(1 for c in range(cols) if (r, c) in ms) for r in range(rows))
+                if has_2u and len(set(col_cnts)) != cols:
+                    continue
+                if has_2u_prime and len(set(row_cnts)) != rows:
+                    continue
+                if has_2u and sec_shape is not None:
+                    sr, _sc = sec_shape
+                    if any(d >= sr for d in col_cnts):
+                        continue
+                    if any(col_cnts[c] != d for d, c in sec_locks):
+                        continue
+                    if any(col_cnts[c] == d for d, c in sec_rejs):
+                        continue
+                elif has_2u_prime and not has_2u and sec_shape is not None:
+                    _sr, sc = sec_shape
+                    if any(d >= sc for d in row_cnts):
+                        continue
+                    if any(row_cnts[r] != d for r, d in sec_locks):
+                        continue
+                    if any(row_cnts[r] == d for r, d in sec_rejs):
+                        continue
+                if has_2u and has_2u_prime and tert_shape is not None:
+                    _tr, tc = tert_shape
+                    if any(d >= tc for d in row_cnts):
+                        continue
+                    if any(row_cnts[r] != d for r, d in tert_locks):
+                        continue
+                    if any(row_cnts[r] == d for r, d in tert_rejs):
+                        continue
+                sols.append((ms, col_cnts, row_cnts))
+            return sols
+
+        configs = [
+            # (rows, cols, has_2u, has_2u_prime, trials)
+            (4, 4, False, True, 8),   # standalone square [2U']
+            (4, 5, False, True, 6),   # standalone rectangular [2U'] (4x6 tracking)
+            (4, 4, True, True, 10),   # 2W ([2U][2U']) 4x4
+        ]
+        for rows, cols, has_2u, has_2u_prime, trials in configs:
+            for trial in range(trials):
+                # Construct a guaranteed-valid mine layout satisfying active rules
+                for _ in range(500):
+                    if rows == cols:
+                        row_targets = list(range(rows))
+                        rng.shuffle(row_targets)
+                    else:
+                        row_targets = rng.sample(range(cols + 1), rows)
+                    mines: set[tuple[int, int]] = set()
+                    for r, cnt in enumerate(row_targets):
+                        for c in rng.sample(range(cols), cnt):
+                            mines.add((r, c))
+                    col_cnts = [sum(1 for r in range(rows) if (r, c) in mines) for c in range(cols)]
+                    if has_2u and len(set(col_cnts)) != cols:
+                        continue
+                    break
+                else:
+                    self.fail("Failed to sample valid [2U']/[2U] instance")
+
+                total_mines = len(mines)
+                safes_all = [(r, c) for r in range(rows) for c in range(cols) if (r, c) not in mines]
+                rev_cnt = rng.randint(max(2, len(safes_all) // 3), max(3, (2 * len(safes_all)) // 3))
+                revealed = set(rng.sample(safes_all, min(rev_cnt, len(safes_all))))
+                flags = set(rng.sample(list(mines), rng.randint(0, min(2, len(mines)))))
+
+                pcells = [[Cell(r, c, CellState.UNREVEALED) for c in range(cols)] for r in range(rows)]
+                clues: dict[tuple[int, int], int] = {}
+                for r, c in flags:
+                    pcells[r][c] = Cell(r, c, CellState.FLAG)
+                for r, c in revealed:
+                    val = sum(
+                        1
+                        for dr in (-1, 0, 1)
+                        for dc in (-1, 0, 1)
+                        if (dr or dc) and (r + dr, c + dc) in mines
+                    )
+                    clues[(r, c)] = val
+                    pcells[r][c] = Cell(r, c, CellState.CLUE, clue_value=val, raw_text=str(val))
+
+                true_cols = [sum(1 for r in range(rows) if (r, c) in mines) for c in range(cols)]
+                true_rows = [sum(1 for c in range(cols) if (r, c) in mines) for r in range(rows)]
+
+                rules: list[RuleId] = []
+                if has_2u:
+                    rules.append(RuleId.R2U)
+                if has_2u_prime:
+                    rules.append(RuleId.R2U_PRIME)
+
+                sec_locks: set[tuple[int, int]] = set()
+                sec_rejs: set[tuple[int, int]] = set()
+                tert_locks: set[tuple[int, int]] = set()
+                tert_rejs: set[tuple[int, int]] = set()
+
+                if has_2u and has_2u_prime:
+                    sec_shape = (cols, cols)
+                    tert_shape = (rows, rows)
+                    # Add a couple valid rejections on each tracking board
+                    bad_sec = [(d, c) for d in range(cols) for c in range(cols) if true_cols[c] != d]
+                    bad_tert = [(r, d) for r in range(rows) for d in range(rows) if true_rows[r] != d]
+                    sec_rejs = set(rng.sample(bad_sec, 2))
+                    tert_rejs = set(rng.sample(bad_tert, 2))
+                    sec_board = _make_sec_board(*sec_shape, sec_locks, sec_rejs)
+                    tert_board = _make_sec_board(*tert_shape, tert_locks, tert_rejs)
+                else:
+                    sec_shape = (rows, rows if rows == cols and total_mines == rows * (rows - 1) // 2 else cols + 1)
+                    tert_shape = None
+                    bad_sec = [
+                        (r, d)
+                        for r in range(sec_shape[0])
+                        for d in range(sec_shape[1])
+                        if true_rows[r] != d
+                    ]
+                    sec_rejs = set(rng.sample(bad_sec, min(2, len(bad_sec))))
+                    sec_board = _make_sec_board(*sec_shape, sec_locks, sec_rejs)
+                    tert_board = None
+
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(rules=rules, total_mines=total_mines),
+                    board=Board(rows, cols, pcells),
+                    secondary_board=sec_board,
+                    tertiary_board=tert_board,
+                )
+                sols = _enum_solutions_2uprime_or_2w(
+                    rows,
+                    cols,
+                    flags,
+                    revealed,
+                    clues,
+                    total_mines,
+                    has_2u=has_2u,
+                    has_2u_prime=has_2u_prime,
+                    sec_shape=sec_shape,
+                    tert_shape=tert_shape,
+                    sec_locks=sec_locks,
+                    sec_rejs=sec_rejs,
+                    tert_locks=tert_locks,
+                    tert_rejs=tert_rejs,
+                )
+                self.assertGreater(len(sols), 0)
+
+                expected: set[tuple[str, int, int, Action]] = set()
+                for r in range(rows):
+                    for c in range(cols):
+                        if pcells[r][c].state == CellState.UNREVEALED:
+                            if all((r, c) in ms for ms, _, _ in sols):
+                                expected.add(("primary", r, c, Action.FLAG))
+                            elif all((r, c) not in ms for ms, _, _ in sols):
+                                expected.add(("primary", r, c, Action.REVEAL))
+                for r in range(sec_shape[0]):
+                    for c in range(sec_shape[1]):
+                        if sec_board.cell(r, c).state == CellState.SECONDARY_UNDECIDED:
+                            if has_2u:
+                                if all(cc[c] == r for _, cc, _ in sols):
+                                    expected.add(("secondary", r, c, Action.SECONDARY_LOCK))
+                                elif all(cc[c] != r for _, cc, _ in sols):
+                                    expected.add(("secondary", r, c, Action.SECONDARY_REJECT))
+                            else:
+                                if all(rc[r] == c for _, _, rc in sols):
+                                    expected.add(("secondary", r, c, Action.SECONDARY_LOCK))
+                                elif all(rc[r] != c for _, _, rc in sols):
+                                    expected.add(("secondary", r, c, Action.SECONDARY_REJECT))
+                if tert_board is not None and tert_shape is not None:
+                    for r in range(tert_shape[0]):
+                        for c in range(tert_shape[1]):
+                            if tert_board.cell(r, c).state == CellState.SECONDARY_UNDECIDED:
+                                if all(rc[r] == c for _, _, rc in sols):
+                                    expected.add(("tertiary", r, c, Action.SECONDARY_LOCK))
+                                elif all(rc[r] != c for _, _, rc in sols):
+                                    expected.add(("tertiary", r, c, Action.SECONDARY_REJECT))
+
+                moves = engine.find_forced_moves(gs, find_all=True)
+                got = {(m.board_target, m.row, m.col, m.action) for m in moves}
+                self.assertEqual(
+                    got,
+                    expected,
+                    f"Mismatch for rules={[r.value for r in rules]} {rows}x{cols} trial {trial}",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

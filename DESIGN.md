@@ -8,7 +8,7 @@ Core requirements:
 1. Locate the game window (`Class="Engine"`, `Caption="Minesweeper Variants 2"`).
 2. Capture client-area screenshots cleanly across arbitrary resolutions and DPI scaling factors.
 3. Parse the upper-left HUD (active rules, total mines, remaining mines, remaining unrevealed cells) and lower-left puzzle tag (`[RULE]...NxM-T-SEED`).
-4. Detect single boards (`5x5`–`8x8`), dual-board layouts (primary + secondary boards such as `2E`, `2E^`, `2L`, `2L'`, `2U`), and 3-grid layouts (such as `[2EL&]`).
+4. Detect single boards (`5x5`–`8x8`), dual-board layouts (primary + secondary boards such as `2E`, `2E^`, `2L`, `2L'`, `2U`, `2U'`), and 3-grid layouts (such as `[2EL&]` and `2W` = `[2U][2U'][&&]`).
 5. Detect end-of-level modal dialogs (**failure** `"You clicked a mine!"` and **perfect clear** `"Perfect clear!"`) and solved state (yellow `>>` button with `0/0` remaining).
 6. Compute **only deterministically provable** moves (never guess).
 7. Inject mouse inputs cleanly (right-click = flag/lock, left-click = reveal/reject) and re-capture after moving.
@@ -153,7 +153,8 @@ Rules are factored into two orthogonal categories registered in `mv_solver/solve
 | `2S` | Segment | Global | Each row contains **exactly one** non-empty consecutive horizontal segment of mines. | Every row has `≥ 1` mine in a single contiguous run. |
 | `2S'` | Segment' | Global | No two **consecutive** mine segments in the same row have the same length. | Empty rows are permitted. See `2sprime-rule.png`. |
 | `2T` | Triplet | Global | Neither mines nor non-mines may form 3 consecutive cells in any row or column. | Standard `XXX`/`OOO` forbidden constraint. |
-| `2U` | Unbalanced | Global | Each column on the primary board contains a **different number of mines**. | **Secondary/tertiary board** (`cols x cols` or `(rows+1) x cols`): `A..` = columns `0..cols-1`, `0..` = column mine count. Shares the single `k x k` secondary tracking board with `[2E]` in `[2U][2E]` (2-grid) and `[2U][2E][2L]` (3-grid); uses the tertiary board when paired with `[2L]`/`[2L']`/`[2I]`/`[2E^]`. See `2u-rule.png`. |
+| `2U` | Unbalanced | Global | Each column on the primary board contains a **different number of mines**. | **Secondary/tertiary board** (`cols x cols` or `(rows+1) x cols`): `A..` = columns `0..cols-1`, `0..` = column mine count. Shares the single `k x k` secondary tracking board with `[2E]` in `[2U][2E]` (2-grid), `[2U][2E][2L]` (3-grid), and `[2U][2U'][2E]` (3-grid); uses the tertiary board when paired with `[2L]`/`[2L']`/`[2I]`/`[2E^]`. See `2u-rule.png`. |
+| `2U'` | Unbalanced' | Global | Each row on the primary board contains a **different number of mines**. | **Tertiary/secondary board** (`rows x rows` or `rows x (cols+1)`): rows `0..rows-1` match the row labels (`V..Z`, etc.) to the left of the primary grid, columns `0..` = row mine count. Combined with `[2U]` in the 3-grid `2W` (`[2U][2U'][&&]`) variant (left = `[2U']` tertiary, center = primary, right = `[2U]` secondary). See `2w-board.png`. |
 | `2X` | Cross | Clue + `[@c]` | Each clue displays two unordered digits `(a, b)` = mine counts in the colored cells and non-colored cells among the 8 surrounding cells. | Requires checkerboard `[@c]` + two-digit cell parser. |
 | `2X'` | Cross' | Clue + `[@c]` | Each single-digit clue equals the number of mines in the colored cells **or** the non-colored cells among the 8 surrounding cells. | Requires checkerboard `[@c]`. See `2xprime-rule.png`. |
 | `2Z` | Zero-sum | Global + `[@c]` | Each row has the same number of mines in colored and uncolored cells. | Requires checkerboard `[@c]`; implies even total mines. See `2z-rule.png`. |

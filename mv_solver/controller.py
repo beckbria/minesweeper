@@ -368,7 +368,7 @@ def _prune_redundant_batch_moves(moves: list[Move], state: GameState) -> list[Mo
                     batch_cols.add(mv.col)
             full_rows_by_target[target] = {r for r in batch_rows if row_locks.get(r, 0) >= 2}
             full_cols_by_target[target] = {c for c in batch_cols if col_locks.get(c, 0) >= 2}
-        elif trules & {RuleId.R2E, RuleId.R2L, RuleId.R2L_PRIME, RuleId.R2U}:
+        elif trules & {RuleId.R2E, RuleId.R2L, RuleId.R2L_PRIME, RuleId.R2U, RuleId.R2U_PRIME}:
             f_rows: set[int] = set()
             f_cols: set[int] = set()
             for mv in moves:
@@ -494,6 +494,7 @@ _TRACKING_RULE_IDS: frozenset[RuleId] = frozenset(
         RuleId.R2L_PRIME,
         RuleId.R2I,
         RuleId.R2U,
+        RuleId.R2U_PRIME,
     }
 )
 

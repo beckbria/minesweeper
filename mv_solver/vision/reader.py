@@ -31,7 +31,9 @@ def _orient_three_grids(
 
     has_enc = any(r in (RuleId.R2E, RuleId.R2E_CARET) for r in rules)
     has_liar = any(r in (RuleId.R2L, RuleId.R2L_PRIME) for r in rules)
-    has_unbal = RuleId.R2U in rules
+    has_2u = RuleId.R2U in rules
+    has_2u_prime = RuleId.R2U_PRIME in rules
+    has_unbal = has_2u or has_2u_prime
 
     if has_enc and has_liar:
         # secondary = [2E]/[2E^] (X=N labels), tertiary = [2L]/[2L'] (no X=N labels)
@@ -56,32 +58,55 @@ def _orient_three_grids(
             return tert_grid, sec_grid
         return sec_grid, tert_grid
 
+    if has_2u and has_2u_prime:
+        # 2W ([2U][2U'], optionally sharing secondary with [2E]):
+        # secondary = [2U] (right, column counts: rows >= cols),
+        # tertiary = [2U'] (left, row counts: cols >= rows).
+        if sec_grid.cols > sec_grid.rows and tert_grid.rows > tert_grid.cols:
+            return tert_grid, sec_grid
+        if tert_grid.cols > tert_grid.rows and sec_grid.rows > sec_grid.cols:
+            return sec_grid, tert_grid
+        if tert_grid.x_lines[0] > sec_grid.x_lines[0]:
+            return tert_grid, sec_grid
+        return sec_grid, tert_grid
+
     if has_unbal and has_liar:
-        # secondary = [2L]/[2L'] (no X=N labels), tertiary = [2U] (X=N labels)
+        # secondary = [2L]/[2L'] (no X=N labels), tertiary = [2U]/[2U'] (X=N labels)
         sec_dim = has_dim_secondary_labels(canvas, sec_grid)
         tert_dim = has_dim_secondary_labels(canvas, tert_grid)
         if sec_dim and not tert_dim:
             return tert_grid, sec_grid
         if tert_dim and not sec_dim:
             return sec_grid, tert_grid
-        # Non-square [2U] ((rows+1) x cols) vs square [2L]/[2L']
+        # Non-square [2U]/[2U'] vs square [2L]/[2L']
         if sec_grid.rows != sec_grid.cols and tert_grid.rows == tert_grid.cols:
             return tert_grid, sec_grid
         if tert_grid.rows != tert_grid.cols and sec_grid.rows == sec_grid.cols:
             return sec_grid, tert_grid
-        # MV2 canonical layout: left grid is [2L]/[2L'] (secondary), right grid is [2U] (tertiary)
-        if sec_grid.x_lines[0] > tert_grid.x_lines[0]:
-            return tert_grid, sec_grid
+        # MV2 canonical layout: [2U] is right of primary (left = [2L], right = [2U]);
+        # [2U'] is left of primary (left = [2U'], right = [2L]).
+        if has_2u_prime and not has_2u:
+            if sec_grid.x_lines[0] < tert_grid.x_lines[0]:
+                return tert_grid, sec_grid
+        else:
+            if sec_grid.x_lines[0] > tert_grid.x_lines[0]:
+                return tert_grid, sec_grid
         return sec_grid, tert_grid
 
     if has_unbal and has_enc:
-        # Non-shared 3-grid [2E][2U] (e.g. 3x3 [2E][2M] or 5x5 [2E][2X] next to wider [2U])
+        # Non-shared 3-grid [2E][2U]/[2E][2U'] (e.g. 3x3 [2E][2M] or 5x5 [2E][2X] next to [2U]/[2U'])
         if RuleId.R2M in rules:
             if (tert_grid.rows, tert_grid.cols) == (3, 3) and (sec_grid.rows, sec_grid.cols) != (3, 3):
                 return tert_grid, sec_grid
+            if (sec_grid.rows, sec_grid.cols) == (3, 3) and (tert_grid.rows, tert_grid.cols) != (3, 3):
+                return sec_grid, tert_grid
         elif RuleId.R2X in rules:
             if (tert_grid.rows, tert_grid.cols) == (5, 5) and (sec_grid.rows, sec_grid.cols) != (5, 5):
                 return tert_grid, sec_grid
+            if (sec_grid.rows, sec_grid.cols) == (5, 5) and (tert_grid.rows, tert_grid.cols) != (5, 5):
+                return sec_grid, tert_grid
+        if has_2u_prime and not has_2u and tert_grid.x_lines[0] > sec_grid.x_lines[0]:
+            return tert_grid, sec_grid
         return sec_grid, tert_grid
 
     return sec_grid, tert_grid
@@ -159,6 +184,26 @@ class ScreenReader:
             secondary_grid, tertiary_grid = _orient_three_grids(
                 canvas, secondary_grid, tertiary_grid, hud.rules
             )
+        elif (
+            primary_grid is not None
+            and secondary_grid is not None
+            and RuleId.R2U_PRIME in hud.rules
+            and RuleId.R2U not in hud.rules
+            and not any(
+                r in hud.rules
+                for r in (
+                    RuleId.R2E,
+                    RuleId.R2E_CARET,
+                    RuleId.R2E_PRIME,
+                    RuleId.R2L,
+                    RuleId.R2L_PRIME,
+                    RuleId.R2I,
+                )
+            )
+            and has_dim_secondary_labels(canvas, primary_grid)
+            and not has_dim_secondary_labels(canvas, secondary_grid)
+        ):
+            primary_grid, secondary_grid = secondary_grid, primary_grid
         primary_board = None
         secondary_board = None
         tertiary_board = None

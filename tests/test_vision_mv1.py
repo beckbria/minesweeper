@@ -738,6 +738,78 @@ class TestVisionMV1(unittest.TestCase):
                     c14 = board.cell(1, 4)
                     self.assertEqual(c14.state, CellState.HIDDEN_CLUE)
 
+    def test_hash_prime_w_prime_under_main_digit_bar(self) -> None:
+        """Regression for [#'][@c]6x6-14-7522!: `2` bottom bar extending to ~0.77h directly above `W'`."""
+        from PIL import ImageDraw
+        from mv_solver.models import GridGeometry
+        from mv_solver.vision.cell_classifier import classify_board
+        from mv_solver.vision.glyphs import get_glyph_bank
+
+        bank = get_glyph_bank()
+        sub_map = {t.char: t for t in bank.hash_subscripts}
+        dig_map = {t.char: t for t in bank.board}
+
+        def render_tmpl(tmpl, w: int, h: int) -> Image.Image:
+            raw = bytes(min(255, max(0, int(round(v * 255)))) for v in tmpl.norm_vec)
+            return Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+
+        def paste_gray(dst: Image.Image, src: Image.Image, gx: int, gy: int) -> None:
+            for py in range(src.size[1]):
+                for px in range(src.size[0]):
+                    v = src.getpixel((px, py))
+                    if v > 35:
+                        cur = dst.getpixel((gx + px, gy + py))[0]
+                        nv = max(cur, v)
+                        dst.putpixel((gx + px, gy + py), (nv, nv, nv))
+
+        for cell_sz in (100, 50):
+            with self.subTest(cell_sz=cell_sz):
+                rows, cols = 1, 2
+                im = Image.new("RGB", (cols * cell_sz + 40, rows * cell_sz + 40), (0, 0, 0))
+                draw = ImageDraw.Draw(im)
+                ox, oy = 20, 20
+                xs = [ox + c * cell_sz for c in range(cols + 1)]
+                ys = [oy + r * cell_sz for r in range(rows + 1)]
+                draw.rectangle([xs[0], ys[0], xs[1], ys[1]], fill=(76, 76, 76))
+                for x in xs:
+                    draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+                for y in ys:
+                    draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+                s = cell_sz / 100.0
+                for c, d_ch in ((0, "2"), (1, "3")):
+                    x0, y0 = xs[c], ys[0]
+                    # Main digit whose bottom bar sits at y = 0.72..0.775 * cell_sz, overlapping W' horizontally
+                    dw = max(16, int(round(44 * s)))
+                    dh = max(24, int(round(56 * s)))
+                    paste_gray(im, render_tmpl(dig_map[d_ch], dw, dh), x0 + int(round(26 * s)), y0 + int(round(21 * s)))
+                    # Subscript W' sitting directly underneath at y = 0.78..0.96 * cell_sz
+                    sub_h = max(9, int(round(19 * s)))
+                    sub_w = max(13, int(round(sub_h * sub_map["W"].aspect)))
+                    prime_w = max(2, int(round(4 * s)))
+                    gap = max(2, int(round(3 * s)))
+                    wx = x0 + cell_sz - max(3, int(round(4 * s))) - prime_w - gap - sub_w
+                    wy = y0 + cell_sz - max(3, int(round(4 * s))) - sub_h
+                    paste_gray(im, render_tmpl(sub_map["W"], sub_w, sub_h), wx, wy)
+                    px_mid = wx + sub_w + gap + prime_w // 2
+                    draw.line(
+                        [(px_mid, wy - max(1, int(round(2 * s)))), (px_mid, wy + max(3, int(round(7 * s))))],
+                        fill=(255, 255, 255),
+                        width=max(1, int(round(2 * s))),
+                    )
+
+                grid = GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=ys)
+                board = classify_board(im, grid, has_coloring=True, rules=[RuleId.HASH])
+                self.assertEqual(board.count_state(CellState.UNKNOWN), 0)
+                for c, d_ch in ((0, "2"), (1, "3")):
+                    cell = board.cell(0, c)
+                    self.assertEqual(cell.state, CellState.CLUE)
+                    self.assertEqual(cell.cell_rule, RuleId.W_PRIME)
+                    self.assertEqual(cell.clue_value, int(d_ch))
+                    self.assertEqual(cell.raw_text, f"{d_ch}_W'")
+
 
 if __name__ == "__main__":
     unittest.main()

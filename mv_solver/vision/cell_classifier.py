@@ -672,6 +672,7 @@ def _extract_hash_subscript_and_main(
     # Build subscript-band mask and surgically sever any main-digit strokes
     # descending from above `sy0` into the upper interface rows (`y < 0.795 * ih`).
     leak_rows = min(sh, max(1, int(ih * 0.795) - sy0))
+    direct_leak_rows = min(leak_rows, max(2, int(ih * 0.780) - sy0))
     sub_mask = [
         1 if raw[(sy0 + y) * iw + (sx0 + x)] > 30 else 0
         for y in range(sh)
@@ -682,8 +683,15 @@ def _extract_hash_subscript_and_main(
         for x in range(sw):
             gx = sx0 + x
             if sub_mask[x] and raw[(sy0 - 1) * iw + gx] > 30 and raw[(sy0 - 2) * iw + gx] > 30:
-                sub_mask[x] = 0
-                leak_stack.append(x)
+                # Clear vertical continuation of main-digit strokes (e.g. the bottom
+                # bar of `2` above `W'`) within the direct interface band even when
+                # a subscript glyph sits underneath in the same column.
+                for y in range(direct_leak_rows):
+                    idx_yx = y * sw + x
+                    if not sub_mask[idx_yx]:
+                        break
+                    sub_mask[idx_yx] = 0
+                    leak_stack.append(idx_yx)
         while leak_stack:
             cur = leak_stack.pop()
             cy, cx = divmod(cur, sw)

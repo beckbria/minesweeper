@@ -23,6 +23,10 @@ class UnsatisfiableBoardError(SolverError):
     """Raised when no valid mine configuration satisfies the parsed board."""
 
 
+class SolverAbortedError(SolverError):
+    """Raised when the solver is aborted mid-search by the user."""
+
+
 class SolverState:
     """Mutable assignment state with fast trail-based undo for backtracking."""
 

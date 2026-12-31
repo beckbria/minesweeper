@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from typing import Callable
 
 from mv_solver.models import Action, CellState, GameState, Move, RuleId
 from mv_solver.solver.base import (
@@ -10,6 +11,7 @@ from mv_solver.solver.base import (
     SAFE,
     UNKNOWN,
     RuleConstraint,
+    SolverAbortedError,
     SolverState,
     UnsatisfiableBoardError,
 )
@@ -294,6 +296,7 @@ class SolverEngine:
         node_limit: int | None = None,
         prefer_val: int = MINE,
         cell_rank: list[int] | None = None,
+        should_abort: Callable[[], bool] | None = None,
     ) -> tuple[tuple[list[int], list[int]] | None, bool]:
         """Search for one valid complete assignment `(primary_vals, sec_vals)`.
 
@@ -305,7 +308,12 @@ class SolverEngine:
         propagate_split = self._propagate_split
         nodes = [0]
         timed_out = [False]
+        aborted = [False]
         base_mark = state.mark()
+
+        if should_abort is not None and should_abort():
+            state.undo_to(base_mark)
+            raise SolverAbortedError("Solver search aborted.")
 
         if assumptions:
             for idx, val in assumptions:
@@ -325,6 +333,9 @@ class SolverEngine:
 
         def dfs() -> tuple[list[int], list[int]] | None:
             nodes[0] += 1
+            if should_abort is not None and (nodes[0] & 511) == 0 and should_abort():
+                aborted[0] = True
+                return None
             if nodes[0] > limit:
                 timed_out[0] = True
                 return None
@@ -344,7 +355,7 @@ class SolverEngine:
                     sol = dfs()
                     if sol is not None:
                         return sol
-                    if timed_out[0]:
+                    if timed_out[0] or aborted[0]:
                         state.undo_to(m)
                         return None
                 state.undo_to(m)
@@ -352,6 +363,8 @@ class SolverEngine:
 
         witness = dfs()
         state.undo_to(base_mark)
+        if aborted[0]:
+            raise SolverAbortedError("Solver search aborted.")
         return witness, timed_out[0]
 
     def solve_feasibility(
@@ -377,8 +390,14 @@ class SolverEngine:
         game_state: GameState,
         find_all: bool = True,
         node_limit: int | None = None,
+        should_abort: Callable[[], bool] | None = None,
     ) -> list[Move]:
         """Return deterministically forced moves for primary UNREVEALED and secondary UNDECIDED cells."""
+        def _check_abort() -> None:
+            if should_abort is not None and should_abort():
+                raise SolverAbortedError("Solver search aborted.")
+
+        _check_abort()
         board = game_state.board
         if board is None:
             return []
@@ -471,8 +490,13 @@ class SolverEngine:
         has_sym = len(sym_perms) > 1
 
         # Find initial witness solution
+        _check_abort()
         witness0, timed_out = self.solve_feasibility_full(
-            state, constraints, node_limit=node_limit, prefer_val=init_prefer_val
+            state,
+            constraints,
+            node_limit=node_limit,
+            prefer_val=init_prefer_val,
+            should_abort=should_abort,
         )
         if timed_out:
             return self._sort_moves(forced_moves)
@@ -511,6 +535,7 @@ class SolverEngine:
         if len(cand_pri_mine) + len(cand_pri_safe) >= 8:
             seed_limit = min(200, max(60, eff_limit // 50))
             for seed_rank in self._build_diverse_ranks(board.rows, cols, sym_perms):
+                _check_abort()
                 if len(cand_pri_mine) + len(cand_pri_safe) < 4:
                     break
                 sw, sto = self.solve_feasibility_full(
@@ -519,6 +544,7 @@ class SolverEngine:
                     node_limit=seed_limit,
                     prefer_val=init_prefer_val,
                     cell_rank=seed_rank,
+                    should_abort=should_abort,
                 )
                 if not sto and sw is not None:
                     intersect_witness(sw[0], sw[1])
@@ -593,6 +619,7 @@ class SolverEngine:
             return (bfs_dist[idx], -adj_known[idx], idx)
 
         for u in sorted(unknown_pri, key=frontier_key):
+            _check_abort()
             if state.vals[u] != UNKNOWN:
                 continue
             if u in cand_pri_mine:
@@ -608,6 +635,7 @@ class SolverEngine:
                 assumptions=[(u, alt_val)],
                 node_limit=node_limit,
                 prefer_val=init_prefer_val,
+                should_abort=should_abort,
             )
             if alt_to:
                 if has_sym:
@@ -650,6 +678,7 @@ class SolverEngine:
                         assert_proven_and_harvest("pri", v, forced_val)
 
         for sidx in unknown_sec:
+            _check_abort()
             if state.sec_vals[sidx] != UNKNOWN:
                 continue
             if sidx in cand_sec_lock:
@@ -665,6 +694,7 @@ class SolverEngine:
                 sec_assumptions=[(sidx, alt_val)],
                 node_limit=node_limit,
                 prefer_val=init_prefer_val,
+                should_abort=should_abort,
             )
             if alt_to:
                 cand_sec_lock.discard(sidx)

@@ -21,6 +21,7 @@ from mv_solver.solver.base import SolverError
 from mv_solver.solver.engine import SolverEngine
 from mv_solver.vision.menu import detect_menu
 from mv_solver.vision.reader import ScreenReader
+from mv_solver.win32.hotkey import DEFAULT_ABORT_HOTKEY, parse_hotkey
 from mv_solver.win32.window import Win32Error
 
 
@@ -114,7 +115,10 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
 def _cmd_capture(args: argparse.Namespace) -> int:
     try:
         backend = Win32Backend(
-            class_name=args.window_class, caption=args.caption, game=args.game
+            class_name=args.window_class,
+            caption=args.caption,
+            game=args.game,
+            abort_hotkey=None,
         )
     except Win32Error as exc:
         print(f"Error: {exc}", file=sys.stderr)
@@ -125,6 +129,17 @@ def _cmd_capture(args: argparse.Namespace) -> int:
     im.save(out)
     print(f"Saved {im.size[0]}x{im.size[1]} screenshot to {out}")
     return 0
+
+
+def _hotkey_spec(value: str) -> str | None:
+    stripped = value.strip()
+    if stripped.lower() in ("", "none", "off", "disable", "disabled"):
+        return None
+    try:
+        parse_hotkey(stripped)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+    return stripped
 
 
 def _bounded_int_1_20(value: str) -> int:
@@ -140,60 +155,68 @@ def _bounded_int_1_20(value: str) -> int:
 def _cmd_solve(args: argparse.Namespace) -> int:
     try:
         backend = Win32Backend(
-            class_name=args.window_class, caption=args.caption, game=args.game
+            class_name=args.window_class,
+            caption=args.caption,
+            game=args.game,
+            abort_hotkey=args.abort_hotkey,
         )
     except Win32Error as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
-    ctrl = SolverController(backend=backend)
-    if args.fullauto:
-        result = ctrl.run_fullauto(
-            mode=args.mode,
-            dry_run=args.dry_run,
-            click_delay=args.click_delay,
-            max_steps=args.max_steps,
-            debug_dir=Path(args.debug_dir) if args.debug_dir else None,
-        )
-        print(
-            f"\nResult: {result.outcome} "
-            f"({result.nav_sections_visited} nav section(s), "
-            f"{result.sections_attempted} attempted, {result.sections_completed} completed, "
-            f"{result.sections_failed} failed, {result.puzzles_cleared} cleared) — {result.message}"
-        )
-        return 0 if result.outcome in ("PERFECT_CLEAR", "SOLVED", "DRY_RUN", "AUTOCOMPLETE_DONE", "FULLAUTO_DONE") else 1
+    try:
+        ctrl = SolverController(backend=backend)
+        if args.fullauto:
+            result = ctrl.run_fullauto(
+                mode=args.mode,
+                dry_run=args.dry_run,
+                click_delay=args.click_delay,
+                max_steps=args.max_steps,
+                debug_dir=Path(args.debug_dir) if args.debug_dir else None,
+            )
+            print(
+                f"\nResult: {result.outcome} "
+                f"({result.nav_sections_visited} nav section(s), "
+                f"{result.sections_attempted} attempted, {result.sections_completed} completed, "
+                f"{result.sections_failed} failed, {result.puzzles_cleared} cleared) — {result.message}"
+            )
+            return 0 if result.outcome in ("PERFECT_CLEAR", "SOLVED", "DRY_RUN", "AUTOCOMPLETE_DONE", "FULLAUTO_DONE") else 1
 
-    if args.autocomplete:
-        result = ctrl.run_autocomplete(
+        if args.autocomplete:
+            result = ctrl.run_autocomplete(
+                mode=args.mode,
+                dry_run=args.dry_run,
+                click_delay=args.click_delay,
+                max_steps=args.max_steps,
+                debug_dir=Path(args.debug_dir) if args.debug_dir else None,
+            )
+            print(
+                f"\nResult: {result.outcome} "
+                f"({result.sections_attempted} attempted, {result.sections_completed} completed, "
+                f"{result.sections_failed} failed, {result.puzzles_cleared} cleared) — {result.message}"
+            )
+            return 0 if result.outcome in ("PERFECT_CLEAR", "SOLVED", "DRY_RUN", "AUTOCOMPLETE_DONE") else 1
+
+        result = ctrl.run(
             mode=args.mode,
             dry_run=args.dry_run,
             click_delay=args.click_delay,
             max_steps=args.max_steps,
             debug_dir=Path(args.debug_dir) if args.debug_dir else None,
+            solve_count=args.solve_count,
+            solve_to=args.solve_to,
         )
-        print(
-            f"\nResult: {result.outcome} "
-            f"({result.sections_attempted} attempted, {result.sections_completed} completed, "
-            f"{result.sections_failed} failed, {result.puzzles_cleared} cleared) — {result.message}"
-        )
+        if result.last_state is not None:
+            print(_format_state(result.last_state))
+        cleared_info = f", {result.puzzles_cleared} cleared" if result.puzzles_cleared else ""
+        print(f"\nResult: {result.outcome} ({result.steps} steps{cleared_info}) — {result.message}")
+        if result.outcome == "DRY_RUN":
+            for mv in result.moves_executed:
+                print(f"  - {mv.action.value:6s} ({mv.row}, {mv.col}) [{mv.reason}]")
         return 0 if result.outcome in ("PERFECT_CLEAR", "SOLVED", "DRY_RUN", "AUTOCOMPLETE_DONE") else 1
-
-    result = ctrl.run(
-        mode=args.mode,
-        dry_run=args.dry_run,
-        click_delay=args.click_delay,
-        max_steps=args.max_steps,
-        debug_dir=Path(args.debug_dir) if args.debug_dir else None,
-        solve_count=args.solve_count,
-        solve_to=args.solve_to,
-    )
-    if result.last_state is not None:
-        print(_format_state(result.last_state))
-    cleared_info = f", {result.puzzles_cleared} cleared" if result.puzzles_cleared else ""
-    print(f"\nResult: {result.outcome} ({result.steps} steps{cleared_info}) — {result.message}")
-    if result.outcome == "DRY_RUN":
-        for mv in result.moves_executed:
-            print(f"  - {mv.action.value:6s} ({mv.row}, {mv.col}) [{mv.reason}]")
-    return 0 if result.outcome in ("PERFECT_CLEAR", "SOLVED", "DRY_RUN", "AUTOCOMPLETE_DONE") else 1
+    finally:
+        close_fn = getattr(backend, "close", None)
+        if callable(close_fn):
+            close_fn()
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -261,6 +284,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Autocomplete the current menu section, then automatically navigate to and autocomplete each remaining unsolved section",
     )
     p_solve.add_argument("--window-class", default="Engine")
+    p_solve.add_argument(
+        "--abort-hotkey",
+        type=_hotkey_spec,
+        default=DEFAULT_ABORT_HOTKEY,
+        help=(
+            f"Global hotkey to abort live solving even when the game window has focus "
+            f"(default: {DEFAULT_ABORT_HOTKEY}; pass 'none' to disable)."
+        ),
+    )
     solve_sel = p_solve.add_mutually_exclusive_group()
     solve_sel.add_argument(
         "-g",

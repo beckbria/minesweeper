@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,13 +28,14 @@ from mv_solver.models import (
     Rect,
     RuleId,
 )
-from mv_solver.solver.base import SolverError, UnsatisfiableBoardError
+from mv_solver.solver.base import SolverAbortedError, SolverError, UnsatisfiableBoardError
 from mv_solver.solver.engine import SolverEngine
 from mv_solver.vision.board_detector import normalize_canvas
 from mv_solver.vision.cell_classifier import classify_secondary_cell
 from mv_solver.vision.dialog import has_modal_dialog, is_finish_button_yellow
 from mv_solver.vision.menu import detect_exit_button, detect_menu, entries_match
 from mv_solver.vision.reader import ScreenReader
+from mv_solver.win32.hotkey import DEFAULT_ABORT_HOTKEY, GlobalHotkeyListener, parse_hotkey
 
 logger = logging.getLogger(__name__)
 
@@ -57,6 +59,8 @@ class Win32Backend:
         class_name: str = "Engine",
         caption: str | None = None,
         game: int | None = None,
+        stop_event: threading.Event | None = None,
+        abort_hotkey: str | None = DEFAULT_ABORT_HOTKEY,
     ) -> None:
         from mv_solver.win32.window import (
             bring_to_foreground,
@@ -64,10 +68,34 @@ class Win32Backend:
             find_game_window,
         )
 
+        hotkey_parsed: tuple[int, int] | None = None
+        if abort_hotkey:
+            hotkey_parsed = parse_hotkey(abort_hotkey)
+
+        self.stop_event = stop_event if stop_event is not None else threading.Event()
+        self._abort_reason: str | None = None
+        self._abort_hotkey = abort_hotkey
+        self._hotkey_listener: GlobalHotkeyListener | None = None
+
         enable_dpi_awareness()
         self.window = find_game_window(class_name=class_name, caption=caption, game=game)
         bring_to_foreground(self.window.hwnd)
         time.sleep(0.1)
+
+        if abort_hotkey and hotkey_parsed is not None:
+            mods, vk = hotkey_parsed
+            self._hotkey_listener = GlobalHotkeyListener(
+                on_trigger=self._on_hotkey_abort,
+                modifiers=mods,
+                vk=vk,
+                label=abort_hotkey,
+            )
+            self._hotkey_listener.start()
+
+    def _on_hotkey_abort(self) -> None:
+        if self._abort_reason is None:
+            self._abort_reason = f"hotkey {self._abort_hotkey} pressed"
+        self.stop_event.set()
 
     def capture(self) -> Image.Image:
         from mv_solver.win32.capture import capture_client_area
@@ -82,7 +110,30 @@ class Win32Backend:
     def should_abort(self) -> bool:
         from mv_solver.win32.input_driver import is_escape_pressed
 
-        return is_escape_pressed()
+        if self.stop_event.is_set():
+            if self._abort_reason is None:
+                self._abort_reason = "stop requested"
+            return True
+        if is_escape_pressed():
+            if self._abort_reason is None:
+                self._abort_reason = "ESC pressed"
+            return True
+        return False
+
+    def abort_reason(self) -> str | None:
+        return self._abort_reason
+
+    def close(self) -> None:
+        listener = self._hotkey_listener
+        self._hotkey_listener = None
+        if listener is not None:
+            listener.stop()
+
+    def __enter__(self) -> Win32Backend:
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, tb: object) -> None:
+        self.close()
 
 
 @dataclass
@@ -474,10 +525,20 @@ class SolverController:
             exit_button_detector if exit_button_detector is not None else detect_exit_button
         )
 
+    def _abort_message(self) -> str:
+        reason_fn = getattr(self.backend, "abort_reason", None)
+        if callable(reason_fn):
+            reason = reason_fn()
+            if isinstance(reason, str) and reason:
+                return f"Aborted by user ({reason})."
+        return "Aborted by user (ESC pressed)."
+
     def _sleep_abortable(self, seconds: float) -> bool:
-        """Sleep for `seconds` in small slices; return True if aborted via ESC."""
+        """Sleep for `seconds` in small slices; return True if aborted."""
         if seconds <= 0:
             return self.backend.should_abort()
+        stop_ev = getattr(self.backend, "stop_event", None)
+        has_stop_event = isinstance(stop_ev, threading.Event)
         deadline = time.monotonic() + seconds
         while True:
             if self.backend.should_abort():
@@ -485,7 +546,11 @@ class SolverController:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            time.sleep(min(0.1, remaining))
+            delay = min(0.1, remaining)
+            if has_stop_event:
+                stop_ev.wait(delay)
+            else:
+                time.sleep(delay)
 
     def _capture_consistent_state(
         self,
@@ -648,7 +713,7 @@ class SolverController:
                         puzzles_cleared=puzzles_cleared,
                         moves_executed=executed,
                         last_state=last_state,
-                        message="Aborted by user (ESC pressed).",
+                        message=self._abort_message(),
                     )
 
                 im, state = self._capture_consistent_state(
@@ -702,7 +767,7 @@ class SolverController:
                                 puzzles_cleared=puzzles_cleared,
                                 moves_executed=executed,
                                 last_state=state,
-                                message="Aborted by user (ESC pressed).",
+                                message=self._abort_message(),
                             )
 
                         sx, sy = start_btn.center
@@ -720,7 +785,7 @@ class SolverController:
                                 puzzles_cleared=puzzles_cleared,
                                 moves_executed=executed,
                                 last_state=state,
-                                message="Aborted by user (ESC pressed).",
+                                message=self._abort_message(),
                             )
 
                         im, state = self._capture_consistent_state(
@@ -784,7 +849,7 @@ class SolverController:
                             puzzles_cleared=puzzles_cleared,
                             moves_executed=executed,
                             last_state=state,
-                            message="Aborted by user (ESC pressed).",
+                            message=self._abort_message(),
                         )
 
                     prev_dialog_im = im
@@ -807,7 +872,7 @@ class SolverController:
                             puzzles_cleared=puzzles_cleared,
                             moves_executed=executed,
                             last_state=state,
-                            message="Aborted by user (ESC pressed).",
+                            message=self._abort_message(),
                         )
 
                     im, state = self._capture_consistent_state(
@@ -835,7 +900,7 @@ class SolverController:
                                 puzzles_cleared=puzzles_cleared,
                                 moves_executed=executed,
                                 last_state=state,
-                                message="Aborted by user (ESC pressed).",
+                                message=self._abort_message(),
                             )
                         time.sleep(0.1)
                         im, state = self._capture_consistent_state(
@@ -884,7 +949,7 @@ class SolverController:
                                     puzzles_cleared=puzzles_cleared,
                                     moves_executed=executed,
                                     last_state=state,
-                                    message="Aborted by user (ESC pressed).",
+                                    message=self._abort_message(),
                                 )
                             if state.status != GameStatus.PERFECT_CLEAR:
                                 continue
@@ -977,7 +1042,7 @@ class SolverController:
                             puzzles_cleared=puzzles_cleared,
                             moves_executed=executed,
                             last_state=state,
-                            message="Aborted by user (ESC pressed).",
+                            message=self._abort_message(),
                         )
 
                     nx, ny = next_btn.center
@@ -995,7 +1060,7 @@ class SolverController:
                             puzzles_cleared=puzzles_cleared,
                             moves_executed=executed,
                             last_state=state,
-                            message="Aborted by user (ESC pressed).",
+                            message=self._abort_message(),
                         )
                     break
 
@@ -1014,7 +1079,7 @@ class SolverController:
                                         puzzles_cleared=puzzles_cleared,
                                         moves_executed=executed,
                                         last_state=state,
-                                        message="Aborted by user (ESC pressed).",
+                                        message=self._abort_message(),
                                     )
                                 if state.status != GameStatus.SOLVED:
                                     continue
@@ -1079,7 +1144,7 @@ class SolverController:
                                 puzzles_cleared=puzzles_cleared,
                                 moves_executed=executed,
                                 last_state=state,
-                                message="Aborted by user (ESC pressed).",
+                                message=self._abort_message(),
                             )
                         nx, ny = next_btn.center
                         logger.info(
@@ -1096,7 +1161,7 @@ class SolverController:
                                 puzzles_cleared=puzzles_cleared,
                                 moves_executed=executed,
                                 last_state=state,
-                                message="Aborted by user (ESC pressed).",
+                                message=self._abort_message(),
                             )
                         break
 
@@ -1184,7 +1249,7 @@ class SolverController:
                                 puzzles_cleared=puzzles_cleared,
                                 moves_executed=executed,
                                 last_state=state,
-                                message="Aborted by user (ESC pressed).",
+                                message=self._abort_message(),
                             )
                         if state.status != GameStatus.PLAYING or (
                             state.finish_button is None
@@ -1236,7 +1301,7 @@ class SolverController:
                             puzzles_cleared=puzzles_cleared,
                             moves_executed=executed,
                             last_state=state,
-                            message="Aborted by user (ESC pressed).",
+                            message=self._abort_message(),
                         )
                     if state.board is not None:
                         if prev_board is None:
@@ -1290,7 +1355,7 @@ class SolverController:
                                     puzzles_cleared=puzzles_cleared,
                                     moves_executed=executed,
                                     last_state=state,
-                                    message="Aborted by user (ESC pressed).",
+                                    message=self._abort_message(),
                                 )
                             next_im = self.backend.capture()
                             if _images_differ(im, next_im):
@@ -1382,7 +1447,21 @@ class SolverController:
                 prev_board_state = state
 
                 try:
-                    moves = self.solver.find_forced_moves(state, find_all=True)
+                    if isinstance(self.solver, SolverEngine):
+                        moves = self.solver.find_forced_moves(
+                            state, find_all=True, should_abort=self.backend.should_abort
+                        )
+                    else:
+                        moves = self.solver.find_forced_moves(state, find_all=True)
+                except SolverAbortedError:
+                    return RunResult(
+                        outcome="ABORTED",
+                        steps=total_steps,
+                        puzzles_cleared=puzzles_cleared,
+                        moves_executed=executed,
+                        last_state=state,
+                        message=self._abort_message(),
+                    )
                 except SolverError as exc:
                     if (
                         isinstance(exc, UnsatisfiableBoardError)
@@ -1406,7 +1485,7 @@ class SolverController:
                                 puzzles_cleared=puzzles_cleared,
                                 moves_executed=executed,
                                 last_state=state,
-                                message="Aborted by user (ESC pressed).",
+                                message=self._abort_message(),
                             )
                         continue
                     msg = str(exc)
@@ -1496,7 +1575,7 @@ class SolverController:
                             puzzles_cleared=puzzles_cleared,
                             moves_executed=executed,
                             last_state=state,
-                            message="Aborted by user (ESC pressed).",
+                            message=self._abort_message(),
                         )
                     target_board = (
                         state.secondary_board
@@ -1624,7 +1703,7 @@ class SolverController:
                                     puzzles_cleared=puzzles_cleared,
                                     moves_executed=executed,
                                     last_state=state,
-                                    message="Aborted by user (ESC pressed).",
+                                    message=self._abort_message(),
                                 )
                             next_im = self.backend.capture()
                             if _images_differ(prev_im, next_im):
@@ -1886,14 +1965,14 @@ class SolverController:
         if self.backend.should_abort():
             return RunResult(
                 outcome="ABORTED",
-                message="Aborted by user (ESC pressed).",
+                message=self._abort_message(),
             )
 
         im, menu, aborted = self._capture_menu_state(expected_kind=None, retries=1, retry_delay=0.15)
         if aborted:
             return RunResult(
                 outcome="ABORTED",
-                message="Aborted by user (ESC pressed).",
+                message=self._abort_message(),
             )
         if menu.kind == MenuScreenKind.UNKNOWN:
             self._save_debug(debug_dir, im, "autocomplete_unknown_screen")
@@ -1931,7 +2010,7 @@ class SolverController:
                     sections_completed=sections_completed,
                     sections_failed=sections_failed,
                     last_state=last_state,
-                    message="Aborted by user (ESC pressed).",
+                    message=self._abort_message(),
                 )
 
             im, menu, aborted = self._capture_menu_state(expected_kind=expected_kind)
@@ -1944,7 +2023,7 @@ class SolverController:
                     sections_completed=sections_completed,
                     sections_failed=sections_failed,
                     last_state=last_state,
-                    message="Aborted by user (ESC pressed).",
+                    message=self._abort_message(),
                 )
             if menu.kind != expected_kind:
                 self._save_debug(debug_dir, im, "autocomplete_lost_menu")
@@ -2007,7 +2086,7 @@ class SolverController:
                     sections_completed=sections_completed,
                     sections_failed=sections_failed,
                     last_state=last_state,
-                    message="Aborted by user (ESC pressed).",
+                    message=self._abort_message(),
                 )
 
             # Verify we actually left the menu before invoking the puzzle solver
@@ -2022,7 +2101,7 @@ class SolverController:
                         sections_completed=sections_completed,
                         sections_failed=sections_failed,
                         last_state=last_state,
-                        message="Aborted by user (ESC pressed).",
+                        message=self._abort_message(),
                     )
                 chk_im = self.backend.capture()
                 if self.menu_reader(chk_im).kind == expected_kind:
@@ -2066,7 +2145,7 @@ class SolverController:
                     sections_completed=sections_completed,
                     sections_failed=sections_failed,
                     last_state=last_state,
-                    message="Aborted by user (ESC pressed).",
+                    message=self._abort_message(),
                 )
 
             if res.outcome == "PERFECT_CLEAR":
@@ -2100,7 +2179,7 @@ class SolverController:
                     sections_completed=sections_completed,
                     sections_failed=sections_failed,
                     last_state=last_state,
-                    message="Aborted by user (ESC pressed).",
+                    message=self._abort_message(),
                 )
             if exit_status != "OK":
                 return RunResult(
@@ -2136,14 +2215,14 @@ class SolverController:
         if self.backend.should_abort():
             return RunResult(
                 outcome="ABORTED",
-                message="Aborted by user (ESC pressed).",
+                message=self._abort_message(),
             )
 
         im, menu, aborted = self._capture_menu_state(expected_kind=None, retries=1, retry_delay=0.15)
         if aborted:
             return RunResult(
                 outcome="ABORTED",
-                message="Aborted by user (ESC pressed).",
+                message=self._abort_message(),
             )
         if menu.kind == MenuScreenKind.UNKNOWN:
             self._save_debug(debug_dir, im, "fullauto_unknown_screen")
@@ -2192,7 +2271,7 @@ class SolverController:
 
         while True:
             if self.backend.should_abort():
-                return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                return _make_result("ABORTED", self._abort_message())
 
             nav_sections_visited += 1
             logger.info(
@@ -2223,16 +2302,16 @@ class SolverController:
                 last_state = res.last_state
 
             if res.outcome == "ABORTED":
-                return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                return _make_result("ABORTED", self._abort_message())
             if res.outcome != "AUTOCOMPLETE_DONE":
                 return _make_result(res.outcome, res.message, failure_report=res.failure_report)
 
             if self.backend.should_abort():
-                return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                return _make_result("ABORTED", self._abort_message())
 
             im, menu, aborted = self._capture_menu_state(expected_kind=None)
             if aborted:
-                return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                return _make_result("ABORTED", self._abort_message())
             if menu.kind == MenuScreenKind.UNKNOWN:
                 self._save_debug(debug_dir, im, "fullauto_lost_menu")
                 return _make_result(
@@ -2246,7 +2325,7 @@ class SolverController:
 
             while True:
                 if self.backend.should_abort():
-                    return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                    return _make_result("ABORTED", self._abort_message())
 
                 next_nav_candidates = [
                     s
@@ -2277,11 +2356,11 @@ class SolverController:
                 )
                 self.backend.click(nx, ny, "left")
                 if self._sleep_abortable(menu_transition_delay):
-                    return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                    return _make_result("ABORTED", self._abort_message())
 
                 im, new_menu, aborted = self._capture_menu_state(expected_kind=None)
                 if aborted:
-                    return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                    return _make_result("ABORTED", self._abort_message())
                 if new_menu.kind == MenuScreenKind.UNKNOWN:
                     self._save_debug(debug_dir, im, "fullauto_nav_unknown_screen")
                     return _make_result(
@@ -2297,10 +2376,10 @@ class SolverController:
                     and not entries_match(new_selected, nav_target)
                 ):
                     if self._sleep_abortable(0.5):
-                        return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                        return _make_result("ABORTED", self._abort_message())
                     im, new_menu, aborted = self._capture_menu_state(expected_kind=None)
                     if aborted:
-                        return _make_result("ABORTED", "Aborted by user (ESC pressed).")
+                        return _make_result("ABORTED", self._abort_message())
                     if new_menu.kind == MenuScreenKind.UNKNOWN:
                         self._save_debug(debug_dir, im, "fullauto_nav_unknown_screen")
                         return _make_result(

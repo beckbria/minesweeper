@@ -61,7 +61,7 @@ python -m mv_solver solve --mode batch --autocomplete
 python -m mv_solver solve --mode batch --fullauto
 ```
 
-Press **`ESC`** at any time during live solving to abort cleanly.
+Press **`Ctrl+Alt+Shift+Q`** (global hotkey — works even when the game window has focus; customize or disable with `--abort-hotkey`) or **`ESC`** at any time during live solving to abort cleanly.
 
 ### Capture a diagnostic screenshot on Windows
 

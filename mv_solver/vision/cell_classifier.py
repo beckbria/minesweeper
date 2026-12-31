@@ -347,41 +347,179 @@ def _is_unannotated_hash_wall_1111(fg_tight: Image.Image) -> bool:
     return True
 
 
+def _is_vertical_double_arrow(img: Image.Image) -> bool:
+    """Return True if a tight foreground crop matches a vertical double arrow (`↕`)."""
+    raw0 = img.tobytes()
+    if not raw0:
+        return False
+    peak = max(raw0)
+    if peak < 35:
+        return False
+    th = max(20, int(peak * 0.30))
+    tight = _crop_tight_fg(img, thresh=th)
+    if tight is None:
+        return False
+    w, h = tight.size
+    if w < 5 or h < 10:
+        return False
+    aspect = w / h
+    if not (0.30 <= aspect <= 0.90):
+        return False
+
+    raw = tight.tobytes()
+    rows_fg: list[list[int]] = []
+    for y in range(h):
+        roff = y * w
+        rows_fg.append([x for x in range(w) if raw[roff + x] > th])
+
+    def _span(y: int) -> int:
+        xs = rows_fg[y]
+        return (xs[-1] - xs[0] + 1) if xs else 0
+
+    # Pointed top and bottom tips
+    if _span(0) > w * 0.55 or _span(h - 1) > w * 0.55:
+        return False
+
+    # Wide flared top and bottom arrowheads
+    th_y0, th_y1 = max(1, int(h * 0.14)), min(h - 1, int(h * 0.40) + 1)
+    bh_y0, bh_y1 = max(1, int(h * 0.60)), min(h - 1, int(h * 0.86) + 1)
+    if max((_span(y) for y in range(th_y0, th_y1)), default=0) < w * 0.78:
+        return False
+    if max((_span(y) for y in range(bh_y0, bh_y1)), default=0) < w * 0.78:
+        return False
+
+    # Continuous, narrow, solid, horizontally centered middle shaft
+    m_y0 = int(h * 0.42)
+    m_y1 = max(m_y0 + 1, int(h * 0.58))
+    mid_spans: list[int] = []
+    for y in range(m_y0, m_y1):
+        xs = rows_fg[y]
+        if not xs:
+            return False
+        s = xs[-1] - xs[0] + 1
+        if xs[0] < w * 0.15 or xs[-1] > w * 0.85:
+            return False
+        if len(xs) < 0.70 * s:
+            return False
+        mid_spans.append(s)
+    if (sum(mid_spans) / len(mid_spans)) > w * 0.55:
+        return False
+
+    # Vertical and horizontal reflection symmetry
+    fg = [1 if b > th else 0 for b in raw]
+    v_inter = v_union = h_inter = h_union = 0
+    for y in range(h):
+        roff = y * w
+        vroff = (h - 1 - y) * w
+        for x in range(w):
+            a = fg[roff + x]
+            bv = fg[vroff + x]
+            bh = fg[roff + (w - 1 - x)]
+            if a and bv:
+                v_inter += 1
+            if a or bv:
+                v_union += 1
+            if a and bh:
+                h_inter += 1
+            if a or bh:
+                h_union += 1
+    if v_inter / max(1, v_union) < 0.55 or h_inter / max(1, h_union) < 0.55:
+        return False
+
+    return count_holes(tight) == 0
+
+
+def _is_double_arrow(img: Image.Image, orientation: str) -> bool:
+    """Return True if a foreground crop matches a vertical (`V`) or horizontal (`H`) double arrow."""
+    if orientation == "H":
+        img = img.transpose(Image.Transpose.TRANSPOSE)
+    return _is_vertical_double_arrow(img)
+
+
 def _parse_eyesight_prime_clue(
-    fg_tight: Image.Image, max_diff: int
+    fg_tight: Image.Image, max_diff: int, *, require_arrow: bool = False
 ) -> tuple[int, str | None] | None:
-    """Parse MV1 `[E']` Eyesight' clue: `(diff, 'H'|'V'|None)`."""
+    """Parse MV1 `[E']` Eyesight' clue: `(diff, 'H'|'V'|None)`.
+
+    When `require_arrow=True`, strictly verifies the double-arrow glyph (`↔` / `↕`)
+    and a clean single-digit companion so unannotated `[E']` clues can be recognized
+    safely inside `[#]` / `[#']` boards without false positives.
+    """
     fw, fh = fg_tight.size
+    peak = max(fg_tight.tobytes(), default=0)
+    if peak < 35:
+        return None
+    line_th = min(55, max(20, int(peak * 0.35)))
+    crop_th = min(35, line_th)
     v_lines = find_text_lines(
-        fg_tight, thresh=55, min_line_height=max(4, int(fh * 0.15))
+        fg_tight, thresh=line_th, min_line_height=max(4, int(fh * 0.15))
     )
     if len(v_lines) == 2:
-        top_im = _crop_tight_fg(fg_tight.crop((0, v_lines[0][0], fw, v_lines[0][1])))
-        bot_im = _crop_tight_fg(fg_tight.crop((0, v_lines[1][0], fw, v_lines[1][1])))
+        top_im = _crop_tight_fg(
+            fg_tight.crop((0, v_lines[0][0], fw, v_lines[0][1])), thresh=crop_th
+        )
+        bot_im = _crop_tight_fg(
+            fg_tight.crop((0, v_lines[1][0], fw, v_lines[1][1])), thresh=crop_th
+        )
         if top_im is not None and bot_im is not None:
-            if top_im.size[0] / max(1, top_im.size[1]) > 1.25:
+            arrow_ok = (
+                _is_double_arrow(top_im, "H")
+                if require_arrow
+                else (top_im.size[0] / max(1, top_im.size[1]) > 1.25)
+            )
+            bot_ok = True
+            if require_arrow and arrow_ok:
+                bot_boxes = segment_text_line(
+                    bot_im, thresh=line_th, do_strip=False, split_thresh=line_th
+                )
+                bot_ok = (
+                    bot_im.size[0] / max(1, bot_im.size[1]) <= 1.15
+                    and len(bot_boxes) == 1
+                )
+            if arrow_ok and bot_ok:
                 d_ch, d_sc = recognize_board_glyph(bot_im, allow_question=False)
                 if d_ch.isdigit() and d_sc > 0.35:
                     d = int(d_ch)
                     if 1 <= d <= max_diff:
                         return (d, "H")
-    for split_th in (65, 95, 120):
+    split_ths = sorted(
+        {min(st, max(line_th, int(peak * 0.45))) for st in (65, 95, 120)}
+        | {65, 95, 120}
+    )
+    for split_th in split_ths:
+        if split_th >= peak:
+            continue
         boxes = segment_text_line(
-            fg_tight, thresh=55, do_strip=False, split_thresh=split_th
+            fg_tight, thresh=line_th, do_strip=False, split_thresh=split_th
         )
         if len(boxes) == 2:
             b0, b1 = boxes[0], boxes[1]
             lw = b0[2] - b0[0]
             lh = b0[3] - b0[1]
-            if lw / max(1, lh) < 0.85:
-                d_ch, d_sc = recognize_board_glyph(
-                    fg_tight.crop(b1), allow_question=False
+            arrow_ok = (
+                _is_double_arrow(fg_tight.crop(b0), "V")
+                if require_arrow
+                else (lw / max(1, lh) < 0.85)
+            )
+            if not arrow_ok:
+                continue
+            b1_im = _crop_tight_fg(fg_tight.crop(b1), thresh=crop_th)
+            if b1_im is None:
+                continue
+            if require_arrow:
+                b1_lines = find_text_lines(
+                    b1_im,
+                    thresh=line_th,
+                    min_line_height=max(4, int(b1_im.size[1] * 0.15)),
                 )
-                if d_ch.isdigit() and d_sc > 0.35:
-                    d = int(d_ch)
-                    if 1 <= d <= max_diff:
-                        return (d, "V")
-    if len(v_lines) == 1:
+                if len(b1_lines) != 1 or b1_im.size[0] / max(1, b1_im.size[1]) > 1.15:
+                    continue
+            d_ch, d_sc = recognize_board_glyph(b1_im, allow_question=False)
+            if d_ch.isdigit() and d_sc > 0.35:
+                d = int(d_ch)
+                if 1 <= d <= max_diff:
+                    return (d, "V")
+    if not require_arrow and len(v_lines) == 1:
         ch_d, sc_d = recognize_board_glyph(fg_tight, allow_question=False)
         if ch_d == "0" and sc_d > 0.40:
             return (0, None)
@@ -1870,6 +2008,26 @@ def _classify_cell(
                 cell_rule=RuleId.W,
                 cell_rules=(RuleId.W,),
                 raw_text="1 1 1 1_W",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        # Special case: arrowed [E'] Eyesight' clues (`↔d` / `↕d`) omit their
+        # bottom-right `E'` annotation in `[#]` / `[#']` (and `[+#]` / `[+#']`).
+        ep_res = _parse_eyesight_prime_clue(
+            fg_tight, max_diff=max(grid.rows, grid.cols) * 2, require_arrow=True
+        )
+        if ep_res is not None:
+            val, cdir = ep_res
+            prefix = "↕" if cdir == "V" else "↔"
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.CLUE,
+                clue_value=val,
+                clue_dir=cdir,
+                cell_rule=RuleId.E_PRIME,
+                cell_rules=(RuleId.E_PRIME,),
+                raw_text=f"{prefix}{val}_E'",
                 colored=colored,
                 dimmed=dimmed,
             )

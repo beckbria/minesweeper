@@ -57,13 +57,13 @@ def _normalize_rule_token(tok: str) -> str:
     t = tok.strip()
     if t.lower() == "@c":
         return "@c"
-    if t in ("#",) or (len(t) == 2 and t[0] == "#" and t[1] in ("'", "`", "’", ".", ",", "l", "1", "I", "f", "!")):
+    if t in ("#",) or (len(t) == 2 and t[0] == "#" and t[1] in ("'", "`", "’", ".", ",", "-", "l", "1", "I", "f", "!")):
         return "#"
     if (
         len(t) in (2, 3)
         and t[0] in ("2", "Z", "z")
         and t[1] == "#"
-        and (len(t) == 2 or t[2] in ("'", "`", "’", ".", ",", "l", "1", "I", "f", "!"))
+        and (len(t) == 2 or t[2] in ("'", "`", "’", ".", ",", "-", "l", "1", "I", "f", "!"))
     ):
         return "2#"
     t_up = t.upper()

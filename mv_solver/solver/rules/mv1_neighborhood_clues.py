@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from mv_solver.models import RuleId
 from mv_solver.solver.base import MINE, SAFE, UNKNOWN, RuleConstraint, SolverState
+from mv_solver.solver.rules.mv1_connectivity import _assign_mask
 
 
 def _unit_prop_group(state: SolverState, group: list[int], target: int) -> bool:
@@ -32,23 +33,100 @@ def _unit_prop_group(state: SolverState, group: list[int], target: int) -> bool:
 
 
 class _NeighborhoodCountConstraint(RuleConstraint):
-    """Base unit-propagation constraint for exact mine counts in a fixed cell list."""
+    """Base bitmask + pairwise subset/difference constraint for exact mine counts."""
 
     is_clue_rule = True
 
     def __init__(self, clue_groups: list[tuple[list[int], int]]) -> None:
         self.clue_groups = clue_groups
+        nb_masks = [sum(1 << nb for nb in group) for group, _ in clue_groups]
+        pairs: list[tuple[int, int]] = []
+        m = len(nb_masks)
+        for i in range(m):
+            mi = nb_masks[i]
+            for j in range(i + 1, m):
+                if mi & nb_masks[j]:
+                    pairs.append((i, j))
+        self._nb_masks = nb_masks
+        self._overlap_pairs = pairs
 
     def propagate(self, state: SolverState) -> bool:
-        for group, target in self.clue_groups:
-            if not _unit_prop_group(state, group, target):
+        if not self.clue_groups:
+            return True
+        nb_masks = self._nb_masks
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
+        mark_before = state.mark()
+
+        u_masks: list[int] = []
+        rems: list[int] = []
+        for k, (_group, target) in enumerate(self.clue_groups):
+            nb_m = nb_masks[k]
+            mines = (nb_m & mm).bit_count()
+            u_m = nb_m & um
+            rem = target - mines
+            cnt = u_m.bit_count()
+            if rem < 0 or rem > cnt:
                 return False
+            if cnt > 0:
+                if rem == 0:
+                    if not _assign_mask(state, u_m, SAFE):
+                        return False
+                    u_m = 0
+                elif rem == cnt:
+                    if not _assign_mask(state, u_m, MINE):
+                        return False
+                    u_m = 0
+                    rem = 0
+            u_masks.append(u_m)
+            rems.append(rem)
+
+        if state.mark() > mark_before:
+            return True
+
+        for i, j in self._overlap_pairs:
+            mi = u_masks[i]
+            mj = u_masks[j]
+            if mi == 0 or mj == 0 or (mi & mj) == 0:
+                continue
+            ri = rems[i]
+            rj = rems[j]
+            diff_ij = mi & ~mj
+            diff_ji = mj & ~mi
+            if ri > rj:
+                c_ij = diff_ij.bit_count()
+                if ri - rj > c_ij:
+                    return False
+                if ri - rj == c_ij:
+                    if not _assign_mask(state, diff_ij, MINE):
+                        return False
+                    if not _assign_mask(state, diff_ji, SAFE):
+                        return False
+            elif rj > ri:
+                c_ji = diff_ji.bit_count()
+                if rj - ri > c_ji:
+                    return False
+                if rj - ri == c_ji:
+                    if not _assign_mask(state, diff_ji, MINE):
+                        return False
+                    if not _assign_mask(state, diff_ij, SAFE):
+                        return False
+            else:
+                if diff_ij == 0 and diff_ji != 0:
+                    if not _assign_mask(state, diff_ji, SAFE):
+                        return False
+                elif diff_ji == 0 and diff_ij != 0:
+                    if not _assign_mask(state, diff_ij, SAFE):
+                        return False
+            if state.mark() > mark_before:
+                return True
         return True
 
     def check_complete(self, state: SolverState) -> bool:
-        vals = state.vals
-        for group, target in self.clue_groups:
-            if sum(1 for nb in group if vals[nb] == MINE) != target:
+        mm = state.mine_mask
+        nb_masks = self._nb_masks
+        for k, (_group, target) in enumerate(self.clue_groups):
+            if (nb_masks[k] & mm).bit_count() != target:
                 return False
         return True
 
@@ -74,6 +152,12 @@ class _NeighborhoodCountConstraint(RuleConstraint):
                 best_score = score
                 best_unks = unks
         return best_unks
+
+
+class LinearMaskClueConstraint(_NeighborhoodCountConstraint):
+    """Merged exact-count linear neighborhood constraint across MV1 `[V]`, `[X]`, `[X']`, `[K]`."""
+
+    rule_id = RuleId.V
 
 
 class KnightKConstraint(_NeighborhoodCountConstraint):

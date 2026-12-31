@@ -17,8 +17,15 @@ from mv_solver.models import (
 )
 from mv_solver.solver.base import MINE, SAFE, UNKNOWN, SolverState
 from mv_solver.solver.engine import SolverEngine
+from mv_solver.solver.rules import build_constraints
 from mv_solver.solver.rules.bijection import choose_liar_clue_branch
 from mv_solver.solver.rules.group_2g import DualDConstraint, Group2GConstraint, GroupPrime2GConstraint
+from mv_solver.solver.rules.mv1_neighborhood_clues import (
+    CrossXConstraint,
+    KnightKConstraint,
+    LinearMaskClueConstraint,
+    MiniCrossXPrimeConstraint,
+)
 from mv_solver.solver.rules.mv1_snake import SnakeSConstraint
 
 
@@ -322,6 +329,114 @@ class TestFinding2SnakeTarjanAndGroupBitmasks(unittest.TestCase):
         self.assertEqual(st4.vals[3], SAFE)
         self.assertEqual(st4.vals[4], SAFE)
         self.assertTrue(cons2.check_complete(st4))
+
+
+class TestFinding3PairwiseLinearDiffs(unittest.TestCase):
+    def test_minicross_knight_and_cross_pairwise_0_node_deductions(self) -> None:
+        # [X'] MiniCross: (1, 1)=2 has 4-nbs {(0,1),(2,1),(1,0),(1,2)}.
+        # Mark (0,1)=SAFE, (1,0)=SAFE -> wait, let's test pure pairwise subset with 0 DFS nodes!
+        # On 3x4: (0,0) has 4-nbs {(0,1),(1,0)}, clue=1.
+        # (1,1) has 4-nbs {(0,1),(1,0),(1,2),(2,1)}, clue=3.
+        # diff = {(1,2),(2,1)} has size 2 == 3 - 1 -> both (1,2) and (2,1) MUST be MINE in 1 propagate!
+        cons_xp = MiniCrossXPrimeConstraint(3, 4, [(0, 1), (1 * 4 + 1, 3)])
+        st = SolverState(3, 4)
+        st.assign(0, SAFE)
+        st.assign(5, SAFE)
+        self.assertTrue(cons_xp.propagate(st))
+        self.assertEqual(st.vals[1 * 4 + 2], MINE)
+        self.assertEqual(st.vals[2 * 4 + 1], MINE)
+
+        # [K] Knight pairwise difference on 5x5 (neither clue is unit-saturated):
+        # (0,1) knight nbs = {(2,0), (2,2), (1,3)}, clue=1
+        # (4,1) knight nbs = {(2,0), (2,2), (3,3)}, clue=2
+        # diff_{(4,1)\(0,1)} = {(3,3)} (size 1 == 2 - 1) -> (3,3)=MINE and (1,3)=SAFE in 1 propagate!
+        cons_k = KnightKConstraint(5, 5, [(1, 1), (4 * 5 + 1, 2)])
+        st_k = SolverState(5, 5)
+        st_k.assign(1, SAFE)
+        st_k.assign(4 * 5 + 1, SAFE)
+        self.assertTrue(cons_k.propagate(st_k))
+        self.assertEqual(st_k.vals[3 * 5 + 3], MINE)
+        self.assertEqual(st_k.vals[1 * 5 + 3], SAFE)
+
+        # [X] Cross pairwise subset on 4x4:
+        # (0,0) cross nbs = {(0,1),(0,2),(1,0),(2,0)}, clue=1
+        # Mark (0,2)=SAFE, (2,0)=SAFE -> unknowns={(0,1),(1,0)}.
+        # (1,1) cross nbs = {(0,1),(1,0),(1,2),(1,3),(2,1),(3,1)}; mark (1,3),(2,1),(3,1)=SAFE
+        # -> unknowns={(0,1),(1,0),(1,2)}, clue=2 -> (1,2)=MINE!
+        cons_x = CrossXConstraint(4, 4, [(0, 1), (5, 2)])
+        st_x = SolverState(4, 4)
+        for idx in (0, 2, 5, 7, 8, 9, 13):
+            st_x.assign(idx, SAFE)
+        self.assertTrue(cons_x.propagate(st_x))
+        self.assertEqual(st_x.vals[6], MINE)
+
+    def test_mv1_hash_merges_linear_rules_for_cross_shape_cancellation(self) -> None:
+        """On MV1 [#] boards, [X'] and [V] merge into LinearMaskClueConstraint for 0-node cross-rule diff."""
+        cells = [[Cell(r, c, CellState.UNREVEALED) for c in range(3)] for r in range(3)]
+        # (0, 0) is Vanilla [V] = 2 (nbs: (0,1), (1,0), (1,1))
+        # (0, 1) is MiniCross [X'] = 1 with (0,2) SAFE -> nbs {(0,0) SAFE, (1,1)} -> wait:
+        # Put (1,1) as [V]=4? No, simpler:
+        # (0, 0) [V] = 2 -> unknowns {(0,1), (1,0), (1,1)}
+        # (0, 0) can't have two rules, so put:
+        # (0, 0) [X'] = 1 -> unknowns {(0,1), (1,0)}
+        # (1, 1) [V] = 2, with all other cells SAFE except {(0,1), (1,0), (2,2)}!
+        # Then diff = {(2,2)}, rem_diff = 2 - 1 = 1 -> (2,2) MUST be MINE in 0 DFS nodes!
+        cells[0][0] = Cell(0, 0, CellState.CLUE, clue_value=1, cell_rule=RuleId.X_PRIME)
+        cells[1][1] = Cell(1, 1, CellState.CLUE, clue_value=2, cell_rule=RuleId.V)
+        for r, c in ((0, 2), (1, 2), (2, 0), (2, 1)):
+            cells[r][c] = Cell(r, c, CellState.HIDDEN_CLUE)
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.HASH], total_mines=2, remaining_mines=2, remaining_cells=3),
+            board=Board(3, 3, cells),
+        )
+        cons = build_constraints(gs)
+        self.assertTrue(any(isinstance(c, LinearMaskClueConstraint) for c in cons))
+        solver = SolverEngine()
+        st, _ = solver._init_state(gs)
+        # Deduced purely by root fixpoint propagation (0 DFS nodes)!
+        self.assertEqual(st.vals[2 * 3 + 2], MINE)
+
+    def test_2l_and_2i_pairwise_propagation_at_root(self) -> None:
+        """Non-modulo [2L] and single-offset [2I] resolve overlapping 1-2 patterns at root propagation."""
+        # [2L]: (0,0)=1 (known truth-teller: sec=(0,0) REJECTED) -> unknowns {(0,1),(1,0),(1,1)}
+        # (0,1)=2 (known truth-teller: sec=(0,1) REJECTED) with (0,2) SAFE -> unknowns {(1,0),(1,1),(1,2)}
+        # Wait: (0,0) unknowns={(1,0),(1,1)} (since (0,1) is clue SAFE) and (0,1) unknowns={(1,0),(1,1),(1,2)}
+        # Difference = {(1,2)}, rem_diff = 2 - 1 = 1 -> (1,2) MUST be MINE at root!
+        sec_2l = _make_sec_board(4, 4, rejects={(0, 0), (0, 1)})
+        gs_2l = _make_game_state(
+            4,
+            4,
+            [RuleId.R2L],
+            total_mines=4,
+            clues={(0, 0): 1, (0, 1): 2},
+            secondary_board=sec_2l,
+        )
+        # Also mark (0,2) as a hidden clue (SAFE) so (0,1)'s unknowns are {(1,0),(1,1),(1,2)}
+        assert gs_2l.board is not None
+        gs_2l.board.cells[0][2] = Cell(0, 2, CellState.HIDDEN_CLUE)
+        solver = SolverEngine()
+        st_2l, _ = solver._init_state(gs_2l)
+        self.assertEqual(st_2l.vals[1 * 4 + 2], MINE)
+
+        # [2I]: excluded offset = (-1,-1) (sidx=0 REJECTED).
+        # (0,0)=1 -> scope excluding (-1,-1) is {(0,1),(1,0),(1,1)}; (0,1) is clue -> unknowns {(1,0),(1,1)}
+        # (0,1)=2 with (0,2) SAFE -> scope excluding (-1,-1) is {(0,0)S,(0,2)S,(1,0),(1,1),(1,2)}
+        # Pairwise diff -> (1,2) MUST be MINE at root!
+        sec_2i = _make_sec_board(3, 3, rejects={(0, 0), (1, 1)})
+        gs_2i = _make_game_state(
+            4,
+            4,
+            [RuleId.R2I],
+            total_mines=4,
+            clues={(0, 0): 1, (0, 1): 2},
+            secondary_board=sec_2i,
+        )
+        assert gs_2i.board is not None
+        gs_2i.board.cells[0][2] = Cell(0, 2, CellState.HIDDEN_CLUE)
+        st_2i, _ = solver._init_state(gs_2i)
+        self.assertEqual(st_2i.vals[1 * 4 + 2], MINE)
 
 
 if __name__ == "__main__":

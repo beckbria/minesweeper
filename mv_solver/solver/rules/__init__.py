@@ -62,9 +62,11 @@ from mv_solver.solver.rules.mv1_neighborhood_clues import (
     CrossXConstraint,
     KnightKConstraint,
     LiarLConstraint,
+    LinearMaskClueConstraint,
     MiniCrossXPrimeConstraint,
     MultipleMConstraint,
     NegationNConstraint,
+    _mv1_scope,
 )
 from mv_solver.solver.rules.mv1_ring_clues import (
     LongestWallWPrimeConstraint,
@@ -296,19 +298,44 @@ def _build_hash_constraints(game_state: GameState) -> list[RuleConstraint]:
         out.append(WallWConstraint(rows, cols, wall_by_rule))
     if ep_by_rule:
         out.append(EyesightPrimeEConstraint(rows, cols, ep_by_rule))
+    # Merge single-rule linear neighborhood clues ([V], [X], [X'], [K]) when 2+ shapes
+    # coexist on a Hashtag board so cross-shape subset/difference deductions fire in 0 DFS nodes.
+    linear_rids = (RuleId.V, RuleId.X, RuleId.X_PRIME, RuleId.K)
+    present_linear: list[tuple[RuleId, list[tuple[int, int]]]] = []
+    for rid in linear_rids:
+        l_clues = by_rset.pop(frozenset({rid}), None)
+        if l_clues:
+            present_linear.append((rid, l_clues))
+
     single_order = (
         RuleId.E,
         RuleId.M,
         RuleId.V,
-        RuleId.X,
-        RuleId.X_PRIME,
-        RuleId.K,
         RuleId.P,
         RuleId.W_PRIME,
         RuleId.N,
         RuleId.L,
     )
     for rid in single_order:
+        if rid == RuleId.V:
+            if len(present_linear) == 1:
+                only_rid, only_clues = present_linear[0]
+                if only_rid == RuleId.V:
+                    out.append(VanillaClueConstraint(only_clues))
+                elif only_rid == RuleId.X:
+                    out.append(CrossXConstraint(rows, cols, only_clues))
+                elif only_rid == RuleId.X_PRIME:
+                    out.append(MiniCrossXPrimeConstraint(rows, cols, only_clues))
+                elif only_rid == RuleId.K:
+                    out.append(KnightKConstraint(rows, cols, only_clues))
+            elif len(present_linear) >= 2:
+                merged_groups: list[tuple[list[int], int]] = []
+                for l_rid, l_clues in present_linear:
+                    shape = None if l_rid == RuleId.V else l_rid
+                    for idx, val in l_clues:
+                        merged_groups.append((_mv1_scope(rows, cols, idx, shape), val))
+                out.append(LinearMaskClueConstraint(merged_groups))
+            continue
         clues = by_rset.pop(frozenset({rid}), None)
         if not clues:
             continue
@@ -316,14 +343,6 @@ def _build_hash_constraints(game_state: GameState) -> list[RuleConstraint]:
             out.append(EyesightEConstraint(rows, cols, clues))
         elif rid == RuleId.M:
             out.append(MultipleMConstraint(rows, cols, cmask, clues))
-        elif rid == RuleId.V:
-            out.append(VanillaClueConstraint(clues))
-        elif rid == RuleId.X:
-            out.append(CrossXConstraint(rows, cols, clues))
-        elif rid == RuleId.X_PRIME:
-            out.append(MiniCrossXPrimeConstraint(rows, cols, clues))
-        elif rid == RuleId.K:
-            out.append(KnightKConstraint(rows, cols, clues))
         elif rid == RuleId.P:
             out.append(PartitionPConstraint(rows, cols, clues))
         elif rid == RuleId.W_PRIME:

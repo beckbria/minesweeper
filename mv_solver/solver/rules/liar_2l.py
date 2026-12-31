@@ -17,6 +17,7 @@ from mv_solver.solver.rules.bijection import (
     propagate_bijection,
 )
 from mv_solver.solver.rules.encrypted_2e import _clue_scope, _matching_counts
+from mv_solver.solver.rules.mv1_connectivity import _assign_mask
 
 
 class Liar2LConstraint(RuleConstraint):
@@ -67,22 +68,26 @@ class Liar2LConstraint(RuleConstraint):
         self.clue_rows = sorted(clue_rows)
         self.clue_cols = sorted(clue_cols)
         self._clue_indices = [idx for idx, _val, _scope in self.clues]
+        self._scope_masks = [sum(1 << nb for nb in scope) for _idx, _val, scope in self.clues]
+        self._overlap_pairs: list[tuple[int, int]] = []
+        if not use_modulo:
+            m_cl = len(self._scope_masks)
+            for i in range(m_cl):
+                mi = self._scope_masks[i]
+                for j in range(i + 1, m_cl):
+                    if mi & self._scope_masks[j]:
+                        self._overlap_pairs.append((i, j))
 
     @staticmethod
-    def _prop_bounds(state: SolverState, nbs: list[int], lo: int, hi: int, m: int, u: int) -> bool:
+    def _prop_bounds(state: SolverState, u_m: int, lo: int, hi: int, m: int, u: int) -> bool:
         if m > hi or m + u < lo:
             return False
         if u == 0:
             return True
-        vals = state.vals
         if m == hi:
-            for nb in nbs:
-                if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
-                    return False
-        elif m + u == lo:
-            for nb in nbs:
-                if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
-                    return False
+            return _assign_mask(state, u_m, SAFE)
+        if m + u == lo:
+            return _assign_mask(state, u_m, MINE)
         return True
 
     def propagate(self, state: SolverState) -> bool:
@@ -111,20 +116,26 @@ class Liar2LConstraint(RuleConstraint):
         if state.mark() > prev_mark:
             return True
 
-        # 3. Clue propagation coupled with liar/non-liar flag
+        # 3. Clue propagation coupled with liar/non-liar flag (bitmask-accelerated)
         truth_val = MINE if self.liar_prime else SAFE
         liar_val = SAFE if self.liar_prime else MINE
         use_modulo = self.use_modulo
-        for idx, target, nbs in self.clues:
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
+        scope_masks = self._scope_masks
+        mark_before = state.mark()
+
+        u_masks: list[int] = []
+        mines_arr: list[int] = []
+        lo_rems: list[int] = []
+        hi_rems: list[int] = []
+
+        for ci, (idx, target, nbs) in enumerate(self.clues):
             deg = len(nbs)
-            m = 0
-            u = 0
-            for nb in nbs:
-                v = vals[nb]
-                if v == MINE:
-                    m += 1
-                elif v == UNKNOWN:
-                    u += 1
+            smask = scope_masks[ci]
+            m = (smask & mm).bit_count()
+            u_m = smask & um
+            u = u_m.bit_count()
 
             truth_counts = _matching_counts(m, u, target, use_modulo)
             max_domain = 2 if use_modulo else deg
@@ -138,12 +149,14 @@ class Liar2LConstraint(RuleConstraint):
             if sv == truth_val:  # Truth-teller
                 if not truth_counts:
                     return False
-                if not self._prop_bounds(state, nbs, truth_counts[0], truth_counts[-1], m, u):
+                lo, hi = truth_counts[0], truth_counts[-1]
+                if not self._prop_bounds(state, u_m, lo, hi, m, u):
                     return False
             elif sv == liar_val:  # Liar
                 if not liar_counts:
                     return False
-                if not self._prop_bounds(state, nbs, liar_counts[0], liar_counts[-1], m, u):
+                lo, hi = liar_counts[0], liar_counts[-1]
+                if not self._prop_bounds(state, u_m, lo, hi, m, u):
                     return False
             else:  # UNKNOWN liar status
                 if not truth_counts and not liar_counts:
@@ -158,8 +171,84 @@ class Liar2LConstraint(RuleConstraint):
                     return True
                 lo = min(truth_counts[0], liar_counts[0])
                 hi = max(truth_counts[-1], liar_counts[-1])
-                if not self._prop_bounds(state, nbs, lo, hi, m, u):
+                if not self._prop_bounds(state, u_m, lo, hi, m, u):
                     return False
+
+            if not use_modulo:
+                u_masks.append(u_m)
+                mines_arr.append(m)
+                lo_rems.append(max(0, lo - m))
+                hi_rems.append(min(u, hi - m))
+
+        if state.mark() > mark_before:
+            return True
+
+        # 4. Pairwise interval subset/difference bounds across overlapping non-modulo clues
+        if not use_modulo and self._overlap_pairs:
+            clues = self.clues
+            for i, j in self._overlap_pairs:
+                mi = u_masks[i]
+                mj = u_masks[j]
+                if mi == 0 or mj == 0 or (mi & mj) == 0:
+                    continue
+                diff_ij = mi & ~mj
+                diff_ji = mj & ~mi
+                c_ij = diff_ij.bit_count()
+                c_ji = diff_ji.bit_count()
+                lo_i, hi_i = lo_rems[i], hi_rems[i]
+                lo_j, hi_j = lo_rems[j], hi_rems[j]
+                if lo_i - hi_j > c_ij or lo_j - hi_i > c_ji:
+                    return False
+                if lo_i - hi_j == c_ij:
+                    if not _assign_mask(state, diff_ij, MINE):
+                        return False
+                    if not _assign_mask(state, diff_ji, SAFE):
+                        return False
+                elif lo_j - hi_i == c_ji:
+                    if not _assign_mask(state, diff_ji, MINE):
+                        return False
+                    if not _assign_mask(state, diff_ij, SAFE):
+                        return False
+
+                # Also tighten undecided liar status using neighbor-overlap count bounds
+                idx_i, target_i, nbs_i = clues[i]
+                if sec[idx_i] == UNKNOWN:
+                    min_ai = max(mines_arr[i], mines_arr[i] + lo_j - c_ji)
+                    max_ai = min(mines_arr[i] + mi.bit_count(), mines_arr[i] + hi_j + c_ij)
+                    truth_ok = min_ai <= target_i <= max_ai
+                    liar_ok = (
+                        (target_i - 1 >= 0 and min_ai <= target_i - 1 <= max_ai)
+                        or (target_i + 1 <= len(nbs_i) and min_ai <= target_i + 1 <= max_ai)
+                    )
+                    if not truth_ok and not liar_ok:
+                        return False
+                    if not truth_ok:
+                        if not state.assign_sec(idx_i, liar_val):
+                            return False
+                    elif not liar_ok:
+                        if not state.assign_sec(idx_i, truth_val):
+                            return False
+
+                idx_j, target_j, nbs_j = clues[j]
+                if sec[idx_j] == UNKNOWN:
+                    min_aj = max(mines_arr[j], mines_arr[j] + lo_i - c_ij)
+                    max_aj = min(mines_arr[j] + mj.bit_count(), mines_arr[j] + hi_i + c_ji)
+                    truth_ok = min_aj <= target_j <= max_aj
+                    liar_ok = (
+                        (target_j - 1 >= 0 and min_aj <= target_j - 1 <= max_aj)
+                        or (target_j + 1 <= len(nbs_j) and min_aj <= target_j + 1 <= max_aj)
+                    )
+                    if not truth_ok and not liar_ok:
+                        return False
+                    if not truth_ok:
+                        if not state.assign_sec(idx_j, liar_val):
+                            return False
+                    elif not liar_ok:
+                        if not state.assign_sec(idx_j, truth_val):
+                            return False
+
+                if state.mark() > mark_before:
+                    return True
 
         return True
 

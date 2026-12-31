@@ -13,6 +13,7 @@ from mv_solver.solver.base import (
     build_clue_list,
 )
 from mv_solver.solver.rules.encrypted_2e import _matching_counts
+from mv_solver.solver.rules.mv1_connectivity import _assign_mask
 
 # 3x3 secondary board outer indices and their corresponding (dr, dc) offsets.
 # Center index 4 ((1, 1)) displays '7' and is fixed internally to SAFE.
@@ -90,6 +91,22 @@ class Incompleteness2IConstraint(RuleConstraint):
                 )
             self.clues.append((target, scopes, scope_sets, all_nbs))
 
+        # Precompute per-excluded-offset bitmasks and overlap pairs for fast propagation
+        self._scope_masks_by_excl: dict[int, list[int]] = {}
+        self._overlap_pairs_by_excl: dict[int, list[tuple[int, int]]] = {}
+        m_cl = len(self.clues)
+        for excl in OUTER_INDICES:
+            masks = [sum(1 << nb for nb in scopes[excl]) for _t, scopes, _ss, _an in self.clues]
+            self._scope_masks_by_excl[excl] = masks
+            if not use_modulo:
+                pairs: list[tuple[int, int]] = []
+                for i in range(m_cl):
+                    mi = masks[i]
+                    for j in range(i + 1, m_cl):
+                        if mi & masks[j]:
+                            pairs.append((i, j))
+                self._overlap_pairs_by_excl[excl] = pairs
+
     def _candidate_excluded(self, sec: list[int]) -> list[int] | None:
         rej = [s for s in OUTER_INDICES if sec[s] == SAFE]
         if len(rej) > 1:
@@ -130,20 +147,17 @@ class Incompleteness2IConstraint(RuleConstraint):
                     return False
             cand_excl = list(unk)
 
-        # Prune candidate excluded offsets against every clue
+        # Prune candidate excluded offsets against every clue (bitmask-accelerated)
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
         surviving: list[int] = []
         for excl in cand_excl:
             ok = True
-            for target, scopes, _ssets, _all_nbs in self.clues:
-                scope = scopes[excl]
-                m = 0
-                u = 0
-                for nb in scope:
-                    v = vals[nb]
-                    if v == MINE:
-                        m += 1
-                    elif v == UNKNOWN:
-                        u += 1
+            masks = self._scope_masks_by_excl[excl]
+            for ci, (target, _scopes, _ssets, _all_nbs) in enumerate(self.clues):
+                smask = masks[ci]
+                m = (smask & mm).bit_count()
+                u = (smask & um).bit_count()
                 if not _matching_counts(m, u, target, use_modulo):
                     ok = False
                     break
@@ -166,30 +180,90 @@ class Incompleteness2IConstraint(RuleConstraint):
                     if not state.assign_sec(s, MINE):
                         return False
 
-            # Exact single-offset clue propagation
-            for target, scopes, _ssets, _all_nbs in self.clues:
-                scope = scopes[e_only]
-                m = 0
-                u = 0
-                for nb in scope:
-                    v = vals[nb]
-                    if v == MINE:
-                        m += 1
-                    elif v == UNKNOWN:
-                        u += 1
-                valid = _matching_counts(m, u, target, use_modulo)
+            # Exact single-offset clue propagation (+ pairwise subset/difference when non-modulo)
+            masks = self._scope_masks_by_excl[e_only]
+            if not use_modulo:
+                mark_before = state.mark()
+                u_masks: list[int] = []
+                rems: list[int] = []
+                for ci, (target, _scopes, _ssets, _all_nbs) in enumerate(self.clues):
+                    smask = masks[ci]
+                    m = (smask & mm).bit_count()
+                    u_m = smask & um
+                    u = u_m.bit_count()
+                    rem = target - m
+                    if rem < 0 or rem > u:
+                        return False
+                    if u > 0:
+                        if rem == 0:
+                            if not _assign_mask(state, u_m, SAFE):
+                                return False
+                            u_m = 0
+                        elif rem == u:
+                            if not _assign_mask(state, u_m, MINE):
+                                return False
+                            u_m = 0
+                            rem = 0
+                    u_masks.append(u_m)
+                    rems.append(rem)
+
+                if state.mark() > mark_before:
+                    return True
+
+                for i, j in self._overlap_pairs_by_excl[e_only]:
+                    mi = u_masks[i]
+                    mj = u_masks[j]
+                    if mi == 0 or mj == 0 or (mi & mj) == 0:
+                        continue
+                    ri = rems[i]
+                    rj = rems[j]
+                    diff_ij = mi & ~mj
+                    diff_ji = mj & ~mi
+                    if ri > rj:
+                        c_ij = diff_ij.bit_count()
+                        if ri - rj > c_ij:
+                            return False
+                        if ri - rj == c_ij:
+                            if not _assign_mask(state, diff_ij, MINE):
+                                return False
+                            if not _assign_mask(state, diff_ji, SAFE):
+                                return False
+                    elif rj > ri:
+                        c_ji = diff_ji.bit_count()
+                        if rj - ri > c_ji:
+                            return False
+                        if rj - ri == c_ji:
+                            if not _assign_mask(state, diff_ji, MINE):
+                                return False
+                            if not _assign_mask(state, diff_ij, SAFE):
+                                return False
+                    else:
+                        if diff_ij == 0 and diff_ji != 0:
+                            if not _assign_mask(state, diff_ji, SAFE):
+                                return False
+                        elif diff_ji == 0 and diff_ij != 0:
+                            if not _assign_mask(state, diff_ij, SAFE):
+                                return False
+                    if state.mark() > mark_before:
+                        return True
+                return True
+
+            for ci, (target, _scopes, _ssets, _all_nbs) in enumerate(self.clues):
+                smask = masks[ci]
+                m = (smask & mm).bit_count()
+                u_m = smask & um
+                u = u_m.bit_count()
+                valid = _matching_counts(m, u, target, True)
                 if not valid:
                     return False
                 if u > 0:
                     lo, hi = valid[0], valid[-1]
                     if m == hi:
-                        for nb in scope:
-                            if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
-                                return False
+                        if not _assign_mask(state, u_m, SAFE):
+                            return False
                     elif m + u == lo:
-                        for nb in scope:
-                            if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
-                                return False
+                        if not _assign_mask(state, u_m, MINE):
+                            return False
             return True
 
         # Multiple candidate excluded offsets remain: propagate any primary assignment

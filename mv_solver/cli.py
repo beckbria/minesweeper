@@ -219,6 +219,12 @@ def _cmd_solve(args: argparse.Namespace) -> int:
             close_fn()
 
 
+def _cmd_gui(_args: argparse.Namespace) -> int:
+    from mv_solver.gui import main as gui_main
+
+    return int(gui_main())
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="mv-solver",
@@ -308,6 +314,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Explicit window caption to match (overrides auto-detection)",
     )
     p_solve.set_defaults(func=_cmd_solve)
+
+    p_gui = sub.add_parser("gui", help="Launch the Windows desktop GUI")
+    p_gui.set_defaults(func=_cmd_gui)
 
     return parser
 

@@ -70,6 +70,18 @@ python -m mv_solver capture snapshot.png
 python -m mv_solver capture mv1.png --game 1
 ```
 
+## GUI Usage (Windows)
+
+Launch the desktop GUI (with game selector, mode selector, Start/Stop buttons, global **`Ctrl+Alt+Shift+Q`** stop hotkey, and live output log):
+
+```bash
+python -m mv_solver.gui
+# or
+mv-solver gui
+# or (console-less script installed via pip)
+mv-solver-gui
+```
+
 ## Running Tests
 
 ```bash
@@ -80,5 +92,8 @@ python3 -m unittest discover -s tests -v
 
 ```bash
 pip install pyinstaller
+# CLI executable
 pyinstaller --onefile --name mv-solver --add-data "mv_solver/vision/glyph_templates.json;mv_solver/vision" -m mv_solver
+# Console-less GUI executable
+pyinstaller --onefile --windowed --name mv-solver-gui --add-data "mv_solver/vision/glyph_templates.json;mv_solver/vision" mv_solver/gui/__main__.py
 ```

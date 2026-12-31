@@ -92,10 +92,13 @@ class Win32Backend:
             )
             self._hotkey_listener.start()
 
-    def _on_hotkey_abort(self) -> None:
+    def request_stop(self, reason: str = "stop requested") -> None:
         if self._abort_reason is None:
-            self._abort_reason = f"hotkey {self._abort_hotkey} pressed"
+            self._abort_reason = reason
         self.stop_event.set()
+
+    def _on_hotkey_abort(self) -> None:
+        self.request_stop(f"hotkey {self._abort_hotkey} pressed")
 
     def capture(self) -> Image.Image:
         from mv_solver.win32.capture import capture_client_area

@@ -15,6 +15,9 @@ dependencies = [
 [project.scripts]
 mv-solver = "mv_solver.cli:main"
 
+[project.gui-scripts]
+mv-solver-gui = "mv_solver.gui:main"
+
 [tool.setuptools.packages.find]
 include = ["mv_solver*"]
 

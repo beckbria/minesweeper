@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import random
 import unittest
 
 from mv_solver.models import (
@@ -19,9 +20,16 @@ from mv_solver.solver.base import MINE, SAFE, UNKNOWN, SolverState, Unsatisfiabl
 from mv_solver.solver.engine import SolverEngine
 from mv_solver.solver.rules import build_constraints
 from mv_solver.solver.rules.bijection import choose_liar_clue_branch
+from mv_solver.solver.rules.connected_2c import Connected2CConstraint
 from mv_solver.solver.rules.cross_2x import CrossPrime2XConstraint
 from mv_solver.solver.rules.group_2g import DualDConstraint, Group2GConstraint, GroupPrime2GConstraint
 from mv_solver.solver.rules.mv1_eyesight import EyesightEConstraint, EyesightPrimeEConstraint
+from mv_solver.solver.rules.mv1_local_global import (
+    AntiKnightAConstraint,
+    BattleshipDPrimeConstraint,
+    MinePackingBoundConstraint,
+    UnaryUConstraint,
+)
 from mv_solver.solver.rules.mv1_neighborhood_clues import (
     CrossXConstraint,
     KnightKConstraint,
@@ -32,6 +40,7 @@ from mv_solver.solver.rules.mv1_neighborhood_clues import (
 )
 from mv_solver.solver.rules.mv1_ring_clues import LongestWallWPrimeConstraint, PartitionPConstraint
 from mv_solver.solver.rules.mv1_snake import SnakeSConstraint
+from mv_solver.solver.rules.triplet_2t import Triplet2TConstraint
 
 
 def _make_sec_board(
@@ -563,6 +572,154 @@ class TestFinding5BranchPriorityPenalties(unittest.TestCase):
         # Must pick a neighbor of the Vanilla clue (0, 2), NOT the Eyesight ray front at (6, 7)/(7, 6)
         v_nbs = set(st.neigh8[2])
         self.assertIn(var, v_nbs)
+
+
+class TestFinding6PackingAndBitmaskStencils(unittest.TestCase):
+    def test_bitmask_stencils_match_bruteforce_for_2c_2t_u_a_dprime(self) -> None:
+        rng = random.Random(1234)
+        for rows, cols in ((3, 3), (4, 5), (6, 6)):
+            n = rows * cols
+            c_2c = Connected2CConstraint(rows, cols)
+            c_2t = Triplet2TConstraint(rows, cols)
+            c_u = UnaryUConstraint(rows, cols)
+            c_a = AntiKnightAConstraint(rows, cols)
+            c_dp = BattleshipDPrimeConstraint(rows, cols)
+
+            for _ in range(30):
+                vals0 = [rng.choice((UNKNOWN, SAFE, MINE)) for _ in range(n)]
+
+                # [2T] without total_mines: verify exact stencil propagation
+                st = SolverState(rows, cols)
+                for i, v in enumerate(vals0):
+                    if v != UNKNOWN:
+                        st.assign(i, v)
+                ref_unsat = any(
+                    all(vals0[x] == MINE for x in w) or all(vals0[x] == SAFE for x in w)
+                    for w in c_2t.windows
+                )
+                ref_safe: set[int] = set()
+                ref_mine: set[int] = set()
+                if not ref_unsat:
+                    for a, b, c in c_2t.windows:
+                        vs = (vals0[a], vals0[b], vals0[c])
+                        if vs.count(UNKNOWN) == 1:
+                            u = a if vals0[a] == UNKNOWN else (b if vals0[b] == UNKNOWN else c)
+                            if vs.count(MINE) == 2:
+                                ref_safe.add(u)
+                            elif vs.count(SAFE) == 2:
+                                ref_mine.add(u)
+                    if ref_safe & ref_mine:
+                        ref_unsat = True
+                ok = c_2t.propagate(st)
+                if ref_unsat:
+                    self.assertFalse(ok)
+                else:
+                    self.assertTrue(ok)
+                    self.assertEqual(
+                        {i for i in range(n) if vals0[i] == UNKNOWN and st.vals[i] == SAFE},
+                        ref_safe,
+                    )
+                    self.assertEqual(
+                        {i for i in range(n) if vals0[i] == UNKNOWN and st.vals[i] == MINE},
+                        ref_mine,
+                    )
+
+                # [U] Unary without total_mines
+                st = SolverState(rows, cols)
+                for i, v in enumerate(vals0):
+                    if v != UNKNOWN:
+                        st.assign(i, v)
+                u_unsat = any(
+                    vals0[i] == MINE and vals0[nb] == MINE
+                    for i in range(n)
+                    for nb in st.neigh4[i]
+                )
+                ok = c_u.propagate(st)
+                self.assertEqual(ok, not u_unsat)
+
+                # [A] Anti-knight
+                st = SolverState(rows, cols)
+                for i, v in enumerate(vals0):
+                    if v != UNKNOWN:
+                        st.assign(i, v)
+                a_unsat = any(
+                    vals0[i] == MINE and vals0[nb] == MINE
+                    for i in range(n)
+                    for nb in c_a.knight_nbs[i]
+                )
+                ok = c_a.propagate(st)
+                self.assertEqual(ok, not a_unsat)
+
+                # [D'] Battleship without total_mines
+                st = SolverState(rows, cols)
+                for i, v in enumerate(vals0):
+                    if v != UNKNOWN:
+                        st.assign(i, v)
+                dp_unsat = any(
+                    vals0[i] == MINE and vals0[nb] == MINE
+                    for i in range(n)
+                    for nb in c_dp.diag_nbs[i]
+                ) or any(all(vals0[x] == MINE for x in w) for w in c_dp.fives)
+                ok = c_dp.propagate(st)
+                self.assertEqual(ok, not dp_unsat)
+
+                # [2C] complete-board check_complete equivalence
+                st_full = SolverState(rows, cols)
+                for i, v in enumerate(vals0):
+                    st_full.assign(i, MINE if v == MINE else SAFE)
+                has_3 = any(
+                    sum(1 for x in blk if st_full.vals[x] == MINE) == 3 for blk in c_2c.blocks
+                )
+                if has_3:
+                    self.assertFalse(c_2c.check_complete(st_full))
+
+    def test_unary_and_battleship_disjoint_pair_capacity_bounds(self) -> None:
+        # 2x2 block under [U] can hold at most 2 mines; asking for 3 fails immediately at root
+        cons_u = UnaryUConstraint(2, 2)
+        st = SolverState(2, 2, total_mines=3)
+        self.assertFalse(cons_u.propagate(st))
+
+        # 3x3 board under [U] with 5 mines: 4 disjoint pairs leave 1 unmatched cell -> must be MINE!
+        cons_u3 = UnaryUConstraint(3, 3)
+        st3 = SolverState(3, 3, total_mines=5)
+        self.assertTrue(cons_u3.propagate(st3))
+        self.assertGreater(st3.mine_count, 0)
+
+        # 2x2 block under [D'] can hold at most 2 mines (2 diagonal pairs); asking for 3 fails
+        cons_dp = BattleshipDPrimeConstraint(2, 2)
+        st_dp = SolverState(2, 2, total_mines=3)
+        self.assertFalse(cons_dp.propagate(st_dp))
+
+    def test_triplet_2t_and_generalized_mine_packing_bounds(self) -> None:
+        # 1x6 row under [2T] needs >= 2 mines (two disjoint 3-windows) and >= 2 safes -> total_mines=1 fails
+        cons_2t = Triplet2TConstraint(1, 6)
+        st_low = SolverState(1, 6, total_mines=1)
+        self.assertFalse(cons_2t.propagate(st_low))
+        st_high = SolverState(1, 6, total_mines=5)
+        self.assertFalse(cons_2t.propagate(st_high))
+
+        # 1x7 row under [2T] with total_mines=2: two disjoint 3-windows [0,1,2] and [3,4,5] use
+        # both mines -> cell 6 MUST be SAFE at root!
+        cons_2t7 = Triplet2TConstraint(1, 7)
+        st7 = SolverState(1, 7, total_mines=2)
+        self.assertTrue(cons_2t7.propagate(st7))
+        self.assertEqual(st7.vals[6], SAFE)
+
+        # Generalized MinePackingBoundConstraint with [2G] incomplete pocket + linear clue:
+        # 5x5 board with total_mines=5? Use [2G] k=4, total_mines=4:
+        # Put 1 mine at (0,0) in top-left isolated 4-cell pocket {(0,0),(0,1),(1,0),(1,1)} -> needs 3 more mines.
+        # Add linear clue requiring 2 mines in bottom-right {(3,3),(3,4),(4,3),(4,4)} -> 3 + 2 = 5 > 3 rem -> UNSAT!
+        pack = MinePackingBoundConstraint(
+            5,
+            5,
+            linear_clues=[(2, (1 << 18) | (1 << 19) | (1 << 23) | (1 << 24))],
+            group_size=4,
+        )
+        st_p = SolverState(5, 5, total_mines=4)
+        st_p.assign(0, MINE)
+        for r, c in ((0, 2), (1, 2), (2, 0), (2, 1), (2, 2)):
+            st_p.assign(r * 5 + c, SAFE)
+        self.assertFalse(pack.propagate(st_p))
 
 
 if __name__ == "__main__":

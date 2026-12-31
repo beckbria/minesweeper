@@ -66,6 +66,7 @@ from mv_solver.solver.rules.mv1_neighborhood_clues import (
     MiniCrossXPrimeConstraint,
     MultipleMConstraint,
     NegationNConstraint,
+    _NeighborhoodCountConstraint,
     _mv1_scope,
 )
 from mv_solver.solver.rules.mv1_ring_clues import (
@@ -1018,25 +1019,13 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             constraints.append(HorizontalHConstraint(rows, cols))
         outside_cons: OutsideOConstraint | None = None
         quad_cons: QuadQConstraint | None = None
+        triplet_2t_cons: Triplet2TConstraint | None = None
         if RuleId.O in active_rules:
             outside_cons = OutsideOConstraint(rows, cols)
             constraints.append(outside_cons)
         if RuleId.Q in active_rules:
             quad_cons = QuadQConstraint(rows, cols)
             constraints.append(quad_cons)
-        if quad_cons is not None and total_mines is not None:
-            vanilla_clues = (
-                build_clue_list(game_state) if not active_clue_rules else None
-            )
-            constraints.append(
-                MinePackingBoundConstraint(
-                    rows,
-                    cols,
-                    valid_tl_mask=quad_cons.valid_tl_mask,
-                    border_mask=outside_cons.border_mask if outside_cons is not None else 0,
-                    vanilla_clues=vanilla_clues,
-                )
-            )
         if RuleId.S in active_rules:
             constraints.append(SnakeSConstraint(rows, cols))
         if RuleId.T in active_rules:
@@ -1059,7 +1048,49 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
         if RuleId.R2H in active_rules:
             constraints.append(Horizontal2HConstraint(rows, cols))
         if RuleId.R2T in active_rules:
-            constraints.append(Triplet2TConstraint(rows, cols))
+            triplet_2t_cons = Triplet2TConstraint(rows, cols)
+            constraints.append(triplet_2t_cons)
+
+        # Generalized disjoint mine-budget lower-bound packing across [Q], [2T], [O], [2G]/[2G']/[D], and linear clues
+        if total_mines is not None:
+            linear_clue_masks: list[tuple[int, int]] = []
+            for cons in constraints:
+                if isinstance(cons, VanillaClueConstraint):
+                    for idx, target in cons.clues:
+                        linear_clue_masks.append(
+                            (target, sum(1 << nb for nb in _mv1_scope(rows, cols, idx, None)))
+                        )
+                elif isinstance(cons, _NeighborhoodCountConstraint):
+                    for (_grp, target), mask in zip(cons.clue_groups, cons._nb_masks):
+                        linear_clue_masks.append((target, mask))
+                elif isinstance(cons, Deviation2DConstraint):
+                    for (_sc, target), mask in zip(cons.clues, cons._nb_masks):
+                        linear_clue_masks.append((target, mask))
+            pack_group_size = (
+                GROUP_SIZE
+                if has_2g
+                else (GROUP_PRIME_SIZE if has_2g_prime else (2 if RuleId.D in active_rules else None))
+            )
+            has_structural_lb = (
+                quad_cons is not None
+                or outside_cons is not None
+                or triplet_2t_cons is not None
+                or (pack_group_size is not None and bool(linear_clue_masks))
+            )
+            if has_structural_lb:
+                constraints.append(
+                    MinePackingBoundConstraint(
+                        rows,
+                        cols,
+                        valid_tl_mask=quad_cons.valid_tl_mask if quad_cons is not None else 0,
+                        border_mask=outside_cons.border_mask if outside_cons is not None else 0,
+                        linear_clues=linear_clue_masks,
+                        triplet_2t_specs=(
+                            triplet_2t_cons._dir_specs if triplet_2t_cons is not None else ()
+                        ),
+                        group_size=pack_group_size,
+                    )
+                )
         if RuleId.R2S in active_rules:
             constraints.append(Segment2SConstraint(rows, cols))
         if RuleId.R2S_PRIME in active_rules:

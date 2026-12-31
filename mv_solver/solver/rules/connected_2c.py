@@ -5,6 +5,7 @@ from __future__ import annotations
 from mv_solver.models import RuleId
 from mv_solver.solver.base import MINE, SAFE, UNKNOWN, RuleConstraint, SolverState
 from mv_solver.solver.rules.mv1_connectivity import (
+    _assign_mask,
     _propagate_single_component,
     _smallest_comp_exits_mask,
 )
@@ -30,32 +31,61 @@ class Connected2CConstraint(RuleConstraint):
             for r in range(rows - 1)
             for c in range(cols - 1)
         ]
+        tl = 0
+        for r in range(rows - 1):
+            base = r * cols
+            for c in range(cols - 1):
+                tl |= 1 << (base + c)
+        self.valid_tl_mask: int = tl
 
     def propagate(self, state: SolverState) -> bool:
-        vals = state.vals
-
-        # 1. Exact 2x2 rectangle rule: no 2x2 block may have exactly 3 mines
-        for a, b, c, d in self.blocks:
-            va, vb, vc, vd = vals[a], vals[b], vals[c], vals[d]
-            m = (va == MINE) + (vb == MINE) + (vc == MINE) + (vd == MINE)
-            s = (va == SAFE) + (vb == SAFE) + (vc == SAFE) + (vd == SAFE)
-            u = 4 - m - s
-            if m == 3:
-                if s == 1:
-                    return False
-                if u == 1:
-                    unk = (
-                        a if va == UNKNOWN else (b if vb == UNKNOWN else (c if vc == UNKNOWN else d))
-                    )
-                    if not state.assign(unk, MINE):
-                        return False
-                    # Adding a mine can affect 8-connectivity; restart fixpoint pass
-                    return True
-            elif m == 2 and s == 1 and u == 1:
-                unk = (
-                    a if va == UNKNOWN else (b if vb == UNKNOWN else (c if vc == UNKNOWN else d))
+        # 1. Exact 2x2 rectangle rule in O(1) bitops: no 2x2 block may have exactly 3 mines
+        tl = self.valid_tl_mask
+        if tl:
+            cols = self.cols
+            mm = state.mine_mask
+            sm = state.safe_mask
+            um = state.all_mask ^ mm ^ sm
+            a_m, b_m, c_m, d_m = mm, mm >> 1, mm >> cols, mm >> (cols + 1)
+            a_s, b_s, c_s, d_s = sm, sm >> 1, sm >> cols, sm >> (cols + 1)
+            if (
+                (a_s & b_m & c_m & d_m)
+                | (a_m & b_s & c_m & d_m)
+                | (a_m & b_m & c_s & d_m)
+                | (a_m & b_m & c_m & d_s)
+            ) & tl:
+                return False
+            if um:
+                a_u, b_u, c_u, d_u = um, um >> 1, um >> cols, um >> (cols + 1)
+                force_mine = (
+                    (a_u & b_m & c_m & d_m & tl)
+                    | ((a_m & b_u & c_m & d_m & tl) << 1)
+                    | ((a_m & b_m & c_u & d_m & tl) << cols)
+                    | ((a_m & b_m & c_m & d_u & tl) << (cols + 1))
                 )
-                if not state.assign(unk, SAFE):
+                force_safe = (
+                    (a_u & ((b_s & c_m & d_m) | (b_m & c_s & d_m) | (b_m & c_m & d_s)) & tl)
+                    | (
+                        (b_u & ((a_s & c_m & d_m) | (a_m & c_s & d_m) | (a_m & c_m & d_s)) & tl)
+                        << 1
+                    )
+                    | (
+                        (c_u & ((a_s & b_m & d_m) | (a_m & b_s & d_m) | (a_m & b_m & d_s)) & tl)
+                        << cols
+                    )
+                    | (
+                        (d_u & ((a_s & b_m & c_m) | (a_m & b_s & c_m) | (a_m & b_m & c_s)) & tl)
+                        << (cols + 1)
+                    )
+                )
+                if force_mine & force_safe:
+                    return False
+                if force_mine:
+                    if not _assign_mask(state, force_mine, MINE):
+                        return False
+                    # Adding mines can affect 8-connectivity; restart fixpoint pass
+                    return True
+                if force_safe and not _assign_mask(state, force_safe, SAFE):
                     return False
 
         # 2. Enforce all mines form a single 8-connected component (bitmask + Tarjan O(V + E))
@@ -64,32 +94,25 @@ class Connected2CConstraint(RuleConstraint):
         )
 
     def check_complete(self, state: SolverState) -> bool:
-        vals = state.vals
+        mm = state.mine_mask
         # 1. No 2x2 block has exactly 3 mines
-        for a, b, c, d in self.blocks:
-            m = (vals[a] == MINE) + (vals[b] == MINE) + (vals[c] == MINE) + (vals[d] == MINE)
-            if m == 3:
+        tl = self.valid_tl_mask
+        if tl and mm:
+            cols = self.cols
+            sm = state.safe_mask
+            a_m, b_m, c_m, d_m = mm, mm >> 1, mm >> cols, mm >> (cols + 1)
+            a_s, b_s, c_s, d_s = sm, sm >> 1, sm >> cols, sm >> (cols + 1)
+            if (
+                (a_s & b_m & c_m & d_m)
+                | (a_m & b_s & c_m & d_m)
+                | (a_m & b_m & c_s & d_m)
+                | (a_m & b_m & c_m & d_s)
+            ) & tl:
                 return False
         # 2. All mines form at most 1 8-connected component
-        neigh8 = state.neigh8
-        first = -1
-        mine_total = 0
-        for i in range(state.n):
-            if vals[i] == MINE:
-                mine_total += 1
-                if first < 0:
-                    first = i
-        if mine_total <= 1:
-            return True
-        vis = {first}
-        stack = [first]
-        while stack:
-            cur = stack.pop()
-            for nb in neigh8[cur]:
-                if vals[nb] == MINE and nb not in vis:
-                    vis.add(nb)
-                    stack.append(nb)
-        return len(vis) == mine_total
+        if mm and state.flood8(mm & -mm, mm) != mm:
+            return False
+        return True
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         mm = state.mine_mask
@@ -100,7 +123,7 @@ class Connected2CConstraint(RuleConstraint):
                 return exits
         vals = state.vals
         for a, b, c, d in self.blocks:
-            m = sum(1 for x in (a, b, c, d) if vals[x] == MINE)
+            m = (vals[a] == MINE) + (vals[b] == MINE) + (vals[c] == MINE) + (vals[d] == MINE)
             if m == 2:
                 unks = [x for x in (a, b, c, d) if vals[x] == UNKNOWN]
                 if unks:

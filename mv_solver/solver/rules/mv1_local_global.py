@@ -4,6 +4,75 @@ from __future__ import annotations
 
 from mv_solver.models import RuleId
 from mv_solver.solver.base import MINE, SAFE, UNKNOWN, RuleConstraint, SolverState
+from mv_solver.solver.rules.mv1_connectivity import _assign_mask
+
+
+def _propagate_disjoint_pair_capacity(
+    state: SolverState,
+    um: int,
+    adj_masks: list[int],
+) -> bool:
+    """Enforce disjoint-edge safe-cell loss bound when no two adjacent cells may both be MINE.
+
+    Each pairwise-disjoint adjacent pair `{u, v}` inside `um` forces at least 1 SAFE cell.
+    Greedily matches degree-1 leaves first (exact on trees/paths), then remaining edges.
+    """
+    if state.total_mines is None or um == 0:
+        return True
+    rem_m = state.total_mines - state.mine_count
+    u_cnt = um.bit_count()
+    slack = u_cnt - rem_m
+    if slack < 0:
+        return False
+
+    rem = um
+    used = 0
+    pairs = 0
+
+    # Pass 1: match leaves (degree-1 vertices in the remaining unknown graph) iteratively
+    changed = True
+    while changed and rem:
+        changed = False
+        bits = rem
+        while bits:
+            lsb = bits & -bits
+            u = lsb.bit_length() - 1
+            bits ^= lsb
+            if not (rem & lsb):
+                continue
+            nbs = adj_masks[u] & rem
+            if nbs and (nbs & (nbs - 1)) == 0:
+                pair_m = lsb | nbs
+                rem ^= pair_m
+                used |= pair_m
+                pairs += 1
+                if pairs > slack:
+                    return False
+                changed = True
+
+    # Pass 2: greedily match remaining adjacent pairs in `rem`
+    bits = rem
+    while bits:
+        lsb = bits & -bits
+        u = lsb.bit_length() - 1
+        bits ^= lsb
+        if not (rem & lsb):
+            continue
+        nbs = adj_masks[u] & rem
+        if nbs:
+            v_bit = nbs & -nbs
+            pair_m = lsb | v_bit
+            rem ^= pair_m
+            used |= pair_m
+            pairs += 1
+            if pairs > slack:
+                return False
+
+    if pairs == slack:
+        must_mine = um & ~used
+        if must_mine and not _assign_mask(state, must_mine, MINE):
+            return False
+    return True
 
 
 class AntiKnightAConstraint(RuleConstraint):
@@ -19,37 +88,50 @@ class AntiKnightAConstraint(RuleConstraint):
             (-2, -1), (-2, 1), (-1, -2), (-1, 2),
             (1, -2), (1, 2), (2, -1), (2, 1),
         )
-        self.knight_nbs: list[list[int]] = [[] for _ in range(rows * cols)]
+        n = rows * cols
+        self.knight_nbs: list[list[int]] = [[] for _ in range(n)]
+        knight_masks = [0] * n
         for r in range(rows):
             for c in range(cols):
                 idx = r * cols + c
+                m = 0
                 for dr, dc in offsets:
                     nr, nc = r + dr, c + dc
                     if 0 <= nr < rows and 0 <= nc < cols:
-                        self.knight_nbs[idx].append(nr * cols + nc)
+                        nb = nr * cols + nc
+                        self.knight_nbs[idx].append(nb)
+                        m |= 1 << nb
+                knight_masks[idx] = m
+        self.knight_masks: list[int] = knight_masks
 
     def propagate(self, state: SolverState) -> bool:
-        vals = state.vals
-        nbs = self.knight_nbs
-        for i in range(state.n):
-            if vals[i] == MINE:
-                for nb in nbs[i]:
-                    v = vals[nb]
-                    if v == MINE:
-                        return False
-                    if v == UNKNOWN:
-                        if not state.assign(nb, SAFE):
-                            return False
+        mm = state.mine_mask
+        if mm == 0:
+            return True
+        km = self.knight_masks
+        adj = 0
+        bits = mm
+        while bits:
+            lsb = bits & -bits
+            adj |= km[lsb.bit_length() - 1]
+            bits ^= lsb
+        if adj & mm:
+            return False
+        um = state.all_mask ^ mm ^ state.safe_mask
+        force_safe = adj & um
+        if force_safe and not _assign_mask(state, force_safe, SAFE):
+            return False
         return True
 
     def check_complete(self, state: SolverState) -> bool:
-        vals = state.vals
-        nbs = self.knight_nbs
-        for i in range(state.n):
-            if vals[i] == MINE:
-                for nb in nbs[i]:
-                    if vals[nb] == MINE:
-                        return False
+        mm = state.mine_mask
+        km = self.knight_masks
+        bits = mm
+        while bits:
+            lsb = bits & -bits
+            if km[lsb.bit_length() - 1] & mm:
+                return False
+            bits ^= lsb
         return True
 
 
@@ -119,29 +201,42 @@ class UnaryUConstraint(RuleConstraint):
     def __init__(self, rows: int, cols: int) -> None:
         self.rows = rows
         self.cols = cols
+        n = rows * cols
+        orth_masks = [0] * n
+        for r in range(rows):
+            base = r * cols
+            for c in range(cols):
+                m = 0
+                if r > 0:
+                    m |= 1 << (base - cols + c)
+                if r + 1 < rows:
+                    m |= 1 << (base + cols + c)
+                if c > 0:
+                    m |= 1 << (base + c - 1)
+                if c + 1 < cols:
+                    m |= 1 << (base + c + 1)
+                orth_masks[base + c] = m
+        self._orth_masks: list[int] = orth_masks
 
     def propagate(self, state: SolverState) -> bool:
-        vals = state.vals
-        neigh4 = state.neigh4
-        for i in range(state.n):
-            if vals[i] == MINE:
-                for nb in neigh4[i]:
-                    v = vals[nb]
-                    if v == MINE:
-                        return False
-                    if v == UNKNOWN and not state.assign(nb, SAFE):
-                        return False
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
+        if mm:
+            adj = state.expand4(mm)
+            if adj & mm:
+                return False
+            force_safe = adj & um
+            if force_safe:
+                if not _assign_mask(state, force_safe, SAFE):
+                    return False
+                um ^= force_safe
+        if state.total_mines is not None and um:
+            return _propagate_disjoint_pair_capacity(state, um, self._orth_masks)
         return True
 
     def check_complete(self, state: SolverState) -> bool:
-        vals = state.vals
-        neigh4 = state.neigh4
-        for i in range(state.n):
-            if vals[i] == MINE:
-                for nb in neigh4[i]:
-                    if vals[nb] == MINE:
-                        return False
-        return True
+        mm = state.mine_mask
+        return (state.expand4(mm) & mm) == 0
 
 
 class QuadQConstraint(RuleConstraint):
@@ -239,7 +334,7 @@ class QuadQConstraint(RuleConstraint):
 
 
 class MinePackingBoundConstraint(RuleConstraint):
-    """Joint disjoint lower-bound packing across [Q] 2x2 blocks, [O] interior mines, and [V] clues.
+    """Joint disjoint lower-bound packing across [Q], [2T], [O], [2G]/[2G']/[D], and linear clues.
 
     Finds pairwise-disjoint at-least-k unknown-cell sets; if their combined
     minimum exceeds `remaining_mines`, prunes immediately. If it equals
@@ -254,16 +349,23 @@ class MinePackingBoundConstraint(RuleConstraint):
         self,
         rows: int,
         cols: int,
-        valid_tl_mask: int,
+        valid_tl_mask: int = 0,
         border_mask: int = 0,
         vanilla_clues: list[tuple[int, int]] | None = None,
+        linear_clues: list[tuple[int, int]] | None = None,
+        triplet_2t_specs: tuple[tuple[int, int], ...] = (),
+        group_size: int | None = None,
     ) -> None:
         self.rows = rows
         self.cols = cols
         self.valid_tl_mask = valid_tl_mask
         self.border_mask = border_mask
         self._raw_clues = vanilla_clues or []
-        self._clue_masks: list[tuple[int, int]] | None = None
+        self._clue_masks: list[tuple[int, int]] | None = (
+            list(linear_clues) if linear_clues is not None else None
+        )
+        self.triplet_2t_specs = triplet_2t_specs
+        self.group_size = group_size
 
     def propagate(self, state: SolverState) -> bool:
         if state.total_mines is None:
@@ -294,7 +396,20 @@ class MinePackingBoundConstraint(RuleConstraint):
                 clauses.append((cnt - 1, cnt, bm, 1))
                 unsat ^= lsb
 
-        # 2. Interior [O] MINE components not yet touching border (each exit set needs >= 1 mine)
+        # 2. Unsatisfied [2T] 3-windows (each 0-mine window requires >= 1 mine)
+        for step, vmask in self.triplet_2t_specs:
+            step2 = step + step
+            unsat_t = vmask & ~(mm | (mm >> step) | (mm >> step2))
+            while unsat_t:
+                lsb = unsat_t & -unsat_t
+                wm = (lsb | (lsb << step) | (lsb << step2)) & um
+                cnt = wm.bit_count()
+                if cnt == 0:
+                    return False
+                clauses.append((cnt - 1, cnt, wm, 1))
+                unsat_t ^= lsb
+
+        # 3. Interior [O] MINE components not yet touching border (each exit set needs >= 1 mine)
         b_mask = self.border_mask
         if b_mask and mm:
             rem_int = mm & ~state.flood4(b_mask, mm)
@@ -308,14 +423,42 @@ class MinePackingBoundConstraint(RuleConstraint):
                     return False
                 clauses.append((ec - 1, ec, exits, 1))
 
-        # 3. Unfinished [V] clues (each requires `need` mines among its unknown 8-neighbors)
-        if self._raw_clues:
-            if self._clue_masks is None:
-                neigh8 = state.neigh8
-                self._clue_masks = [
-                    (target, sum(1 << nb for nb in neigh8[idx]))
-                    for idx, target in self._raw_clues
-                ]
+        # 4. Incomplete [2G]/[2G']/[D] mine pockets: any non-SAFE pocket containing an
+        #    incomplete component (size < k) needs at least `k - (mines_in_pocket % k)` mines.
+        gk = self.group_size
+        if gk is not None and mm:
+            non_safe = state.all_mask ^ sm
+            inc_mm = 0
+            rem_c = mm
+            while rem_c:
+                seed = rem_c & -rem_c
+                comp = state.flood4(seed, rem_c)
+                rem_c ^= comp
+                sz = comp.bit_count()
+                if sz > gk:
+                    return False
+                if sz < gk:
+                    inc_mm |= comp
+            while inc_mm:
+                seed = inc_mm & -inc_mm
+                pocket = state.flood4(seed, non_safe)
+                inc_mm &= ~pocket
+                m_in_p = (pocket & mm).bit_count()
+                need = gk - (m_in_p % gk)
+                pm_u = pocket & um
+                cnt = pm_u.bit_count()
+                if cnt < need:
+                    return False
+                clauses.append((cnt - need, cnt, pm_u, need))
+
+        # 5. Unfinished exact linear clues ([V], [X], [X'], [K], [2D], [2D'], merged [#])
+        if self._clue_masks is None and self._raw_clues:
+            neigh8 = state.neigh8
+            self._clue_masks = [
+                (target, sum(1 << nb for nb in neigh8[idx]))
+                for idx, target in self._raw_clues
+            ]
+        if self._clue_masks:
             for target, nb_mask in self._clue_masks:
                 need = target - (nb_mask & mm).bit_count()
                 if need > 0:
@@ -340,11 +483,8 @@ class MinePackingBoundConstraint(RuleConstraint):
 
         if lb == rem_m:
             rem_free = um & ~used
-            while rem_free:
-                lsb = rem_free & -rem_free
-                if not state.assign(lsb.bit_length() - 1, SAFE):
-                    return False
-                rem_free ^= lsb
+            if rem_free and not _assign_mask(state, rem_free, SAFE):
+                return False
         return True
 
     def check_complete(self, state: SolverState) -> bool:
@@ -536,59 +676,98 @@ class BattleshipDPrimeConstraint(RuleConstraint):
         self.cols = cols
         n = rows * cols
         self.diag_nbs: list[list[int]] = [[] for _ in range(n)]
+        diag_masks = [0] * n
         for r in range(rows):
             for c in range(cols):
                 idx = r * cols + c
+                m = 0
                 for dr, dc in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
                     nr, nc = r + dr, c + dc
                     if 0 <= nr < rows and 0 <= nc < cols:
-                        self.diag_nbs[idx].append(nr * cols + nc)
+                        nb = nr * cols + nc
+                        self.diag_nbs[idx].append(nb)
+                        m |= 1 << nb
+                diag_masks[idx] = m
+        self._diag_masks: list[int] = diag_masks
+
         self.fives: list[tuple[int, int, int, int, int]] = []
+        h5_mask = 0
         for r in range(rows):
+            base = r * cols
             for c in range(cols - 4):
-                self.fives.append(tuple(r * cols + c + k for k in range(5)))  # type: ignore[arg-type]
+                self.fives.append(tuple(base + c + k for k in range(5)))  # type: ignore[arg-type]
+                h5_mask |= 1 << (base + c)
+        v5_mask = 0
         for r in range(rows - 4):
+            base = r * cols
             for c in range(cols):
                 self.fives.append(tuple((r + k) * cols + c for k in range(5)))  # type: ignore[arg-type]
+                v5_mask |= 1 << (base + c)
+        five_specs: list[tuple[int, int]] = []
+        if h5_mask:
+            five_specs.append((1, h5_mask))
+        if v5_mask:
+            five_specs.append((cols, v5_mask))
+        self._five_specs: tuple[tuple[int, int], ...] = tuple(five_specs)
+
+    def _diag_expand(self, state: SolverState, mask: int) -> int:
+        cols = self.cols
+        if cols < 2 or self.rows < 2 or mask == 0:
+            return 0
+        m_nc0 = mask & state.not_col0_mask
+        m_ncl = mask & state.not_col_last_mask
+        return (
+            (((m_ncl << (cols + 1)) | (m_nc0 << (cols - 1))) & state.all_mask)
+            | (m_ncl >> (cols - 1))
+            | (m_nc0 >> (cols + 1))
+        )
 
     def propagate(self, state: SolverState) -> bool:
-        vals = state.vals
-        diag_nbs = self.diag_nbs
-        for i in range(state.n):
-            if vals[i] == MINE:
-                for nb in diag_nbs[i]:
-                    v = vals[nb]
-                    if v == MINE:
-                        return False
-                    if v == UNKNOWN and not state.assign(nb, SAFE):
-                        return False
-        for w in self.fives:
-            m = 0
-            u_idx = -1
-            u_cnt = 0
-            for idx in w:
-                v = vals[idx]
-                if v == MINE:
-                    m += 1
-                elif v == UNKNOWN:
-                    u_cnt += 1
-                    u_idx = idx
-            if m == 5:
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
+        force_safe = 0
+
+        if mm:
+            diag_adj = self._diag_expand(state, mm)
+            if diag_adj & mm:
                 return False
-            if m == 4 and u_cnt == 1:
-                if not state.assign(u_idx, SAFE):
+            force_safe |= diag_adj & um
+
+            for step, vmask in self._five_specs:
+                s2 = step + step
+                s3 = s2 + step
+                s4 = s2 + s2
+                m1, m2, m3, m4 = mm >> step, mm >> s2, mm >> s3, mm >> s4
+                if mm & m1 & m2 & m3 & m4 & vmask:
                     return False
+                if um:
+                    u1, u2, u3, u4 = um >> step, um >> s2, um >> s3, um >> s4
+                    force_safe |= (
+                        (um & m1 & m2 & m3 & m4 & vmask)
+                        | ((mm & u1 & m2 & m3 & m4 & vmask) << step)
+                        | ((mm & m1 & u2 & m3 & m4 & vmask) << s2)
+                        | ((mm & m1 & m2 & u3 & m4 & vmask) << s3)
+                        | ((mm & m1 & m2 & m3 & u4 & vmask) << s4)
+                    )
+
+        if force_safe:
+            if not _assign_mask(state, force_safe, SAFE):
+                return False
+            um ^= force_safe
+
+        if state.total_mines is not None and um and self.rows >= 2 and self.cols >= 2:
+            return _propagate_disjoint_pair_capacity(state, um, self._diag_masks)
         return True
 
     def check_complete(self, state: SolverState) -> bool:
-        vals = state.vals
-        for i in range(state.n):
-            if vals[i] == MINE:
-                for nb in self.diag_nbs[i]:
-                    if vals[nb] == MINE:
-                        return False
-        for w in self.fives:
-            if all(vals[idx] == MINE for idx in w):
+        mm = state.mine_mask
+        if mm == 0:
+            return True
+        if self._diag_expand(state, mm) & mm:
+            return False
+        for step, vmask in self._five_specs:
+            s2 = step + step
+            if mm & (mm >> step) & (mm >> s2) & (mm >> (s2 + step)) & (mm >> (s2 + s2)) & vmask:
                 return False
         return True
 

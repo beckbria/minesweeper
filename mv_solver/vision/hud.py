@@ -436,7 +436,9 @@ def parse_hud(im: Image.Image) -> HudInfo:
         if sm:
             r_spec, c_spec, t_spec, _seed = (int(g) for g in sm.groups())
             grid_spec = (r_spec, c_spec)
-            if total_mines is None:
+            if total_mines is None or (
+                remaining_mines is not None and total_mines < remaining_mines <= t_spec
+            ):
                 total_mines = t_spec
 
     # MV1 [#] never stacks with MV2 `2*` rules; upgrade to [2#] if an MV2 rule is active.

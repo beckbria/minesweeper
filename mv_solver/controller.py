@@ -211,6 +211,14 @@ def _cell_symbol(cell: Cell) -> str:
                 base = f"{pair_str}?"
             else:
                 base = pair_str
+        elif cell.clue_options is not None:
+            opt_str = "|".join(cell.clue_options)
+            if cell.liar_marked:
+                base = f"{opt_str}±"
+            elif cell.raw_text.endswith("?"):
+                base = f"{opt_str}?"
+            else:
+                base = opt_str
         elif cell.liar_marked and cell.clue_value is not None:
             base = f"{cell.clue_value}±"
         elif cell.clue_letter:
@@ -254,6 +262,7 @@ def _diff_boards(prev: Board, curr: Board) -> list[str]:
                 or old.product_sq != new.product_sq
                 or old.product_tokens != new.product_tokens
                 or old.clue_letter != new.clue_letter
+                or old.clue_options != new.clue_options
                 or old.liar_marked != new.liar_marked
                 or old.wall_lengths != new.wall_lengths
                 or old.clue_dir != new.clue_dir

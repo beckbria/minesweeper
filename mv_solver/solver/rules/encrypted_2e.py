@@ -544,7 +544,10 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
             self.k = 3 if use_modulo else board.rows
 
         self.clues: list[tuple[int, int, list[int]]] = []
-        self.numeric_clues: list[tuple[int, int, list[int]]] = []
+        # Each fixed clue: (idx, allowed_digits_tuple, scope) — covers single digits and `d1|d2`
+        self.fixed_clues: list[tuple[int, tuple[int, ...], list[int]]] = []
+        self.locked_hints: list[tuple[int, int]] = []
+        # Linear clue: (scope_mask, l_col_or_neg1, fixed_digit_mask)
         self._linear_clues: list[tuple[int, int, int]] = []
         present: set[int] = set()
         rows, cols = board.rows, board.cols
@@ -567,7 +570,53 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
                     )
                 else:
                     scope = _clue_scope(rows, cols, r, c, use_deviation, use_deviation_prime)
-                if cell.clue_letter:
+                smask = sum(1 << nb for nb in scope)
+                if cell.clue_options is not None:
+                    digits: list[int] = []
+                    letters: list[int] = []
+                    for tok in cell.clue_options:
+                        if tok.isdigit():
+                            dv = int(tok)
+                            if not (0 <= dv <= max_num):
+                                raise UnsatisfiableBoardError(
+                                    f"Encrypted^ [2E^] pipe clue digit {dv} at ({r}, {c}) out of range"
+                                )
+                            digits.append(dv)
+                        elif len(tok) == 1 and tok.isalpha():
+                            li = ord(tok.upper()) - ord("A")
+                            if not (0 <= li < self.k):
+                                raise UnsatisfiableBoardError(
+                                    f"Encrypted^ [2E^] pipe clue letter {tok!r} at ({r}, {c}) out of range for k={self.k}"
+                                )
+                            letters.append(li)
+                        else:
+                            raise UnsatisfiableBoardError(
+                                f"Encrypted^ [2E^] pipe clue token {tok!r} at ({r}, {c}) invalid"
+                            )
+                    if not letters and digits:
+                        d_tup = tuple(sorted(set(digits)))
+                        self.fixed_clues.append((idx, d_tup, scope))
+                        if not use_modulo:
+                            self._linear_clues.append(
+                                (smask, -1, sum(1 << d for d in d_tup))
+                            )
+                    elif len(letters) == 1:
+                        li = letters[0]
+                        for dv in digits:
+                            if not (0 <= dv < self.k):
+                                raise UnsatisfiableBoardError(
+                                    f"Encrypted^ [2E^] locked digit {dv} at ({r}, {c}) out of range for k={self.k}"
+                                )
+                            self.locked_hints.append((dv, li))
+                        self.clues.append((idx, li, scope))
+                        present.add(li)
+                        if not use_modulo:
+                            self._linear_clues.append((smask, li, 0))
+                    else:
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted^ [2E^] pipe clue {cell.clue_options!r} at ({r}, {c}) unsupported"
+                        )
+                elif cell.clue_letter:
                     if len(cell.clue_letter) != 1:
                         raise UnsatisfiableBoardError(
                             f"Encrypted^ [2E^] clue at ({r}, {c}) invalid letter (raw_text={cell.raw_text!r})"
@@ -580,17 +629,15 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
                     self.clues.append((idx, li, scope))
                     present.add(li)
                     if not use_modulo:
-                        self._linear_clues.append((sum(1 << nb for nb in scope), li, -1))
+                        self._linear_clues.append((smask, li, 0))
                 elif cell.clue_value is not None:
                     if not (0 <= cell.clue_value <= max_num):
                         raise UnsatisfiableBoardError(
                             f"Encrypted^ [2E^] numeric clue {cell.clue_value} at ({r}, {c}) out of range"
                         )
-                    self.numeric_clues.append((idx, cell.clue_value, scope))
+                    self.fixed_clues.append((idx, (cell.clue_value,), scope))
                     if not use_modulo:
-                        self._linear_clues.append(
-                            (sum(1 << nb for nb in scope), -1, cell.clue_value)
-                        )
+                        self._linear_clues.append((smask, -1, 1 << cell.clue_value))
                 else:
                     raise UnsatisfiableBoardError(
                         f"Encrypted^ [2E^] clue at ({r}, {c}) missing clue_letter/clue_value (raw_text={cell.raw_text!r})"
@@ -608,6 +655,12 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
     def propagate(self, state: SolverState) -> bool:
         k = self.k
         prev_mark = state.mark()
+        for d_lock, l_col in self.locked_hints:
+            sidx = d_lock * k + l_col
+            if state.sec_vals[sidx] == SAFE:
+                return False
+            if state.sec_vals[sidx] == UNKNOWN and not state.assign_sec(sidx, MINE):
+                return False
         if not propagate_biregular2(state, k):
             return False
         if state.mark() > prev_mark:
@@ -629,17 +682,23 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
             d_masks: list[int] = []
 
             # Pass 1: single-clue bitmask bounds
-            for scope_m, l_col, target_fix in lclues:
+            for scope_m, l_col, fixed_mask in lclues:
                 m = (scope_m & mm).bit_count()
                 u_m = scope_m & um
                 u = u_m.bit_count()
 
                 if l_col < 0:
-                    target = target_fix
-                    if m > target or m + u < target:
+                    hi_c = m + u
+                    win = ((1 << (hi_c - m + 1)) - 1) << m
+                    dmask = fixed_mask & win
+                    if dmask == 0:
                         return False
+                    lo_d = (dmask & -dmask).bit_length() - 1
+                    hi_d = dmask.bit_length() - 1
+                    lo_r = lo_d - m
+                    hi_r = hi_d - m
                     if u > 0:
-                        if m == target:
+                        if hi_r == 0:
                             bits = u_m
                             while bits:
                                 lsb = bits & -bits
@@ -648,7 +707,7 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
                                 bits ^= lsb
                             u_m = 0
                             u = 0
-                        elif m + u == target:
+                        elif lo_r == u:
                             bits = u_m
                             while bits:
                                 lsb = bits & -bits
@@ -656,11 +715,10 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
                                     return False
                                 bits ^= lsb
                             m += u
+                            lo_r = 0
+                            hi_r = 0
                             u_m = 0
                             u = 0
-                    lo_r = target - m
-                    hi_r = lo_r
-                    dmask = 1 << target
                 else:
                     hi_c = m + u
                     lo_d = k
@@ -785,7 +843,7 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
             return True
 
         # Modulo [2E^][2M] path
-        for _idx, target, scope in self.numeric_clues:
+        for _idx, d_tup, scope in self.fixed_clues:
             m = 0
             u = 0
             for nb in scope:
@@ -794,11 +852,13 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
                     m += 1
                 elif v == UNKNOWN:
                     u += 1
-            valid = _matching_counts(m, u, target, use_modulo)
-            if not valid:
+            allowed_counts: set[int] = set()
+            for target in d_tup:
+                allowed_counts.update(_matching_counts(m, u, target, use_modulo))
+            if not allowed_counts:
                 return False
+            lo, hi = min(allowed_counts), max(allowed_counts)
             if u > 0:
-                lo, hi = valid[0], valid[-1]
                 if m == hi:
                     for nb in scope:
                         if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
@@ -860,11 +920,11 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
         sec = state.sec_vals
         vals = state.vals
         use_modulo = self.use_modulo
-        for _idx, target, scope in self.numeric_clues:
+        for _idx, d_tup, scope in self.fixed_clues:
             actual = sum(1 for nb in scope if vals[nb] == MINE)
             if use_modulo:
                 actual %= 3
-            if actual != target:
+            if actual not in d_tup:
                 return False
         for _idx, l_col, scope in self.clues:
             actual = sum(1 for nb in scope if vals[nb] == MINE)
@@ -888,11 +948,11 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
         k = self.k
         best_score = 1000
         best_unks: list[int] = []
-        for _idx, _target, scope in self.numeric_clues:
+        for _idx, d_tup, scope in self.fixed_clues:
             unks = [nb for nb in scope if vals[nb] == UNKNOWN]
             if not unks:
                 continue
-            score = 10 + len(unks)
+            score = len(d_tup) * 10 + len(unks)
             if score < best_score:
                 best_score = score
                 best_unks = unks

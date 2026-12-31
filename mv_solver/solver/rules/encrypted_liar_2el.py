@@ -75,8 +75,9 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
                 f"Liar tertiary board must be {self.k_l}x{self.k_l}, got {tert.rows}x{tert.cols}"
             )
 
-        # Each clue: (idx, l_col, fixed_digit, scope, scope_mask)
-        self.clues: list[tuple[int, int, int, list[int], int]] = []
+        # Each clue: (idx, l_col, fixed_digits_tuple, scope, scope_mask)
+        self.clues: list[tuple[int, int, tuple[int, ...], list[int], int]] = []
+        self.locked_hints: list[tuple[int, int]] = []
         present: set[int] = set()
         clue_rows: set[int] = set()
         clue_cols: set[int] = set()
@@ -92,7 +93,45 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
                     self.k_l, self.k_l, r, c, use_deviation, use_deviation_prime
                 )
                 smask = sum(1 << nb for nb in scope)
-                if cell.clue_letter:
+                if cell.clue_options is not None:
+                    digits: list[int] = []
+                    letters: list[int] = []
+                    for tok in cell.clue_options:
+                        if tok.isdigit():
+                            dv = int(tok)
+                            if not (0 <= dv <= max_num):
+                                raise UnsatisfiableBoardError(
+                                    f"Encrypted+Liar pipe digit {dv} at ({r}, {c}) out of range"
+                                )
+                            digits.append(dv)
+                        elif len(tok) == 1 and tok.isalpha():
+                            li = ord(tok.upper()) - ord("A")
+                            if not (0 <= li < self.k_e):
+                                raise UnsatisfiableBoardError(
+                                    f"Encrypted+Liar pipe letter {tok!r} at ({r}, {c}) out of range for k={self.k_e}"
+                                )
+                            letters.append(li)
+                        else:
+                            raise UnsatisfiableBoardError(
+                                f"Encrypted+Liar pipe token {tok!r} at ({r}, {c}) invalid"
+                            )
+                    if not letters and digits:
+                        self.clues.append((idx, -1, tuple(sorted(set(digits))), scope, smask))
+                    elif len(letters) == 1:
+                        li = letters[0]
+                        for dv in digits:
+                            if not (0 <= dv < self.k_e):
+                                raise UnsatisfiableBoardError(
+                                    f"Encrypted+Liar locked digit {dv} at ({r}, {c}) out of range for k={self.k_e}"
+                                )
+                            self.locked_hints.append((dv, li))
+                        self.clues.append((idx, li, (), scope, smask))
+                        present.add(li)
+                    else:
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted+Liar pipe clue {cell.clue_options!r} at ({r}, {c}) unsupported"
+                        )
+                elif cell.clue_letter:
                     if len(cell.clue_letter) != 1:
                         raise UnsatisfiableBoardError(
                             f"Encrypted+Liar clue at ({r}, {c}) invalid letter (raw_text={cell.raw_text!r})"
@@ -102,14 +141,14 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
                         raise UnsatisfiableBoardError(
                             f"Encrypted+Liar letter {cell.clue_letter!r} at ({r}, {c}) out of range for k={self.k_e}"
                         )
-                    self.clues.append((idx, li, -1, scope, smask))
+                    self.clues.append((idx, li, (), scope, smask))
                     present.add(li)
                 elif cell.clue_value is not None:
                     if not (0 <= cell.clue_value <= max_num):
                         raise UnsatisfiableBoardError(
                             f"Encrypted+Liar numeric clue {cell.clue_value} at ({r}, {c}) out of range"
                         )
-                    self.clues.append((idx, -1, cell.clue_value, scope, smask))
+                    self.clues.append((idx, -1, (cell.clue_value,), scope, smask))
                 else:
                     raise UnsatisfiableBoardError(
                         f"Encrypted+Liar clue at ({r}, {c}) missing clue_letter/clue_value (raw_text={cell.raw_text!r})"
@@ -153,6 +192,12 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
 
         # 2. Propagate secondary cipher matrix and tertiary liar bijection
         prev_mark = state.mark()
+        for d_lock, l_col in self.locked_hints:
+            sidx = d_lock * k_e + l_col
+            if sec[sidx] == SAFE:
+                return False
+            if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, MINE):
+                return False
         if self.caret:
             if not propagate_biregular2(state, k_e):
                 return False
@@ -177,7 +222,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
         mm = state.mine_mask
         um = state.all_mask ^ mm ^ state.safe_mask
 
-        for idx, l_col, fixed_digit, scope, smask in self.clues:
+        for idx, l_col, fixed_digits, scope, smask in self.clues:
             deg = len(scope)
             m = (smask & mm).bit_count()
             u_m = smask & um
@@ -185,7 +230,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
             max_domain = 2 if use_modulo else deg
 
             dom_d = (
-                [fixed_digit]
+                list(fixed_digits)
                 if l_col < 0
                 else [d for d in range(k_e) if sec[d * k_e + l_col] != SAFE]
             )
@@ -344,13 +389,13 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
 
         truth_tval = MINE if self.liar_prime else SAFE
         use_modulo = self.use_modulo
-        for idx, l_col, fixed_digit, scope, _smask in self.clues:
+        for idx, l_col, fixed_digits, scope, _smask in self.clues:
             actual = sum(1 for nb in scope if vals[nb] == MINE)
             if use_modulo:
                 actual %= 3
             is_truth = tert[idx] == truth_tval
             if l_col < 0:
-                d_cands = [fixed_digit]
+                d_cands = list(fixed_digits)
             else:
                 d_cands = [d for d in range(k_e) if sec[d * k_e + l_col] == MINE]
             if is_truth:

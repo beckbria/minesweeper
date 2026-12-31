@@ -1132,5 +1132,314 @@ class TestControllerThreeGridAndBatchPruning(unittest.TestCase):
         self.assertEqual(backend.tert_clicks, 5)
 
 
+class TestEncryptedCaretPipeClues(unittest.TestCase):
+    """Tests for [2E^] half-decoded (`1|D`, `2|B`) and fully-decoded (`0|1`, `3|4`) pipe clues."""
+
+    def test_vision_2ecaret_pipe_clues_bright_dimmed_and_multiresolution(self) -> None:
+        from PIL import ImageDraw
+
+        from mv_solver.vision.cell_classifier import classify_board
+        from mv_solver.vision.glyphs import get_glyph_bank
+
+        bank = get_glyph_bank()
+        bsz = bank.size
+        digit_map = {t.char: t for t in bank.board}
+        letter_map = {t.char: t for t in bank.board_letters}
+
+        def _render_tpl(t, w: int, h: int, peak: int = 255) -> Image.Image:
+            raw = bytes(max(0, min(255, int(round(v * peak)))) for v in t.norm_vec)
+            return Image.frombytes("L", (bsz, bsz), raw).resize((w, h), Image.Resampling.BILINEAR)
+
+        def _paste_gray(im: Image.Image, gx: int, gy: int, g: Image.Image) -> None:
+            for py in range(g.size[1]):
+                for px in range(g.size[0]):
+                    v = g.getpixel((px, py))
+                    if v > 35:
+                        cur = im.getpixel((gx + px, gy + py))[0]
+                        nv = max(cur, v)
+                        im.putpixel((gx + px, gy + py), (nv, nv, nv))
+
+        # Build a 5x5 [2E^] board matching the mid-game screenshot of [2E^]5x10-10-536
+        rows, cols = 5, 5
+        cell_sz = 90
+        ox, oy = 30, 30
+        base_im = Image.new("RGB", (cols * cell_sz + 60, rows * cell_sz + 60), (0, 0, 0))
+        draw = ImageDraw.Draw(base_im)
+        xs = [ox + c * cell_sz for c in range(cols + 1)]
+        ys = [oy + r * cell_sz for r in range(rows + 1)]
+        for r in range(rows):
+            for c in range(cols):
+                if (r + c) % 2 == 1:
+                    draw.rectangle([xs[c], ys[r], xs[c + 1], ys[r + 1]], fill=(76, 76, 76))
+        for x in xs:
+            draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+        for y in ys:
+            draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+        def _draw_pipe_cell(r: int, c: int, t1: str, t2: str, *, dimmed: bool = False) -> None:
+            is_gray = (r + c) % 2 == 1
+            peak = (165 if is_gray else 128) if dimmed else 255
+            x0, y0 = xs[c], ys[r]
+            gh = 34
+            pipe_h = 48
+            pipe_w = 5
+            g1_tpl = digit_map[t1] if t1.isdigit() else letter_map[t1]
+            g2_tpl = digit_map[t2] if t2.isdigit() else letter_map[t2]
+            w1 = max(10, int(round(gh * g1_tpl.aspect)))
+            w2 = max(10, int(round(gh * g2_tpl.aspect)))
+            gap = 6
+            total_w = w1 + gap + pipe_w + gap + w2
+            sx = x0 + (cell_sz - total_w) // 2
+            cy = y0 + cell_sz // 2
+            _paste_gray(base_im, sx, cy - gh // 2, _render_tpl(g1_tpl, w1, gh, peak=peak))
+            px0 = sx + w1 + gap
+            draw.rectangle(
+                [px0, cy - pipe_h // 2, px0 + pipe_w - 1, cy + pipe_h // 2],
+                fill=(peak, peak, peak),
+            )
+            _paste_gray(
+                base_im, px0 + pipe_w + gap, cy - gh // 2, _render_tpl(g2_tpl, w2, gh, peak=peak)
+            )
+
+        def _draw_question(r: int, c: int) -> None:
+            x0, y0 = xs[c], ys[r]
+            q_tpl = digit_map["?"]
+            qh = 46
+            qw = max(14, int(round(qh * q_tpl.aspect)))
+            _paste_gray(
+                base_im,
+                x0 + (cell_sz - qw) // 2,
+                y0 + (cell_sz - qh) // 2,
+                _render_tpl(q_tpl, qw, qh, peak=140),
+            )
+
+        def _draw_flag(r: int, c: int) -> None:
+            x0, y0 = xs[c], ys[r]
+            draw.rectangle([x0 + 30, y0 + 20, x0 + 58, y0 + 44], fill=(230, 230, 0))
+            draw.rectangle([x0 + 30, y0 + 20, x0 + 36, y0 + 68], fill=(230, 230, 0))
+
+        pipe_specs = {
+            (0, 0): ("1", "D", True),
+            (0, 2): ("1", "D", False),
+            (1, 0): ("2", "B", True),
+            (1, 1): ("2", "B", False),
+            (2, 0): ("0", "1", True),
+            (2, 4): ("3", "4", False),
+            (3, 0): ("1", "D", True),
+            (3, 1): ("1", "D", False),
+            (3, 3): ("3", "4", False),
+            (4, 0): ("0", "1", True),
+            (4, 2): ("2", "B", True),
+        }
+        for (r, c), (t1, t2, is_dim) in pipe_specs.items():
+            _draw_pipe_cell(r, c, t1, t2, dimmed=is_dim)
+        _draw_question(4, 1)
+        for r, c in ((0, 1), (2, 1), (3, 2), (4, 3)):
+            _draw_flag(r, c)
+
+        # Verify at native scale, downscaled (44px/cell like 1024x584), and upscaled
+        for scale in (0.50, 1.0, 1.5):
+            sw = int(round(base_im.width * scale))
+            sh = int(round(base_im.height * scale))
+            scaled = base_im.resize((sw, sh), Image.Resampling.LANCZOS) if scale != 1.0 else base_im
+            sgrid = GridGeometry(
+                rows=5,
+                cols=5,
+                x_lines=[int(round(x * scale)) for x in xs],
+                y_lines=[int(round(y * scale)) for y in ys],
+            )
+            with self.subTest(scale=scale):
+                board = classify_board(
+                    scaled, sgrid, has_coloring=False, rules=[RuleId.R2E_CARET], max_letters=5
+                )
+                self.assertEqual(board.count_state(CellState.UNKNOWN), 0)
+                for (r, c), (t1, t2, _dim) in pipe_specs.items():
+                    cell = board.cell(r, c)
+                    self.assertEqual(cell.state, CellState.CLUE)
+                    self.assertEqual(cell.clue_options, (t1, t2))
+                    self.assertEqual(cell.raw_text, f"{t1}|{t2}")
+                self.assertEqual(board.cell(4, 1).state, CellState.HIDDEN_CLUE)
+                for r, c in ((0, 1), (2, 1), (3, 2), (4, 3)):
+                    self.assertEqual(board.cell(r, c).state, CellState.FLAG)
+                ascii_out = board.to_ascii()
+                self.assertIn("1|D", ascii_out)
+                self.assertIn("0|1", ascii_out)
+                self.assertIn("3|4", ascii_out)
+
+    def test_solver_2ecaret_midgame_536_exact_forced_moves(self) -> None:
+        # Exact state from [2E^]5x10-10-536 after Step 1
+        flags = {(0, 1), (2, 1), (3, 2), (4, 3)}
+        pipes = {
+            (0, 0): ("1", "D"),
+            (0, 2): ("1", "D"),
+            (1, 0): ("2", "B"),
+            (1, 1): ("2", "B"),
+            (2, 0): ("0", "1"),
+            (2, 4): ("3", "4"),
+            (3, 0): ("1", "D"),
+            (3, 1): ("1", "D"),
+            (3, 3): ("3", "4"),
+            (4, 0): ("0", "1"),
+            (4, 2): ("2", "B"),
+        }
+        pcells: list[list[Cell]] = []
+        for r in range(5):
+            row: list[Cell] = []
+            for c in range(5):
+                if (r, c) in flags:
+                    row.append(Cell(r, c, CellState.FLAG))
+                elif (r, c) == (4, 1):
+                    row.append(Cell(r, c, CellState.HIDDEN_CLUE, raw_text="?"))
+                elif (r, c) in pipes:
+                    t1, t2 = pipes[(r, c)]
+                    row.append(
+                        Cell(r, c, CellState.CLUE, clue_options=(t1, t2), raw_text=f"{t1}|{t2}")
+                    )
+                else:
+                    row.append(Cell(r, c, CellState.UNREVEALED))
+            pcells.append(row)
+
+        sec_locked = {(0, 2), (0, 4), (1, 2), (1, 3), (2, 1), (2, 4), (3, 0), (4, 0)}
+        sec_rej = {
+            (0, 0),
+            (0, 1),
+            (0, 3),
+            (1, 0),
+            (1, 1),
+            (1, 4),
+            (2, 0),
+            (2, 2),
+            (2, 3),
+            (3, 2),
+            (3, 4),
+            (4, 2),
+            (4, 4),
+        }
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2E_CARET],
+                total_mines=10,
+                remaining_mines=6,
+                remaining_cells=9,
+                puzzle_id="[2E^]5x10-10-536",
+            ),
+            board=Board(5, 5, pcells),
+            secondary_board=_make_sec_board(5, 5, locked=sec_locked, rejected=sec_rej),
+        )
+        solver = SolverEngine()
+        moves = solver.find_forced_moves(gs, find_all=True)
+
+        pri_rev = {(m.row, m.col) for m in moves if m.board_target == "primary" and m.action == Action.REVEAL}
+        pri_flg = {(m.row, m.col) for m in moves if m.board_target == "primary" and m.action == Action.FLAG}
+        sec_lck = {(m.row, m.col) for m in moves if m.board_target == "secondary" and m.action == Action.SECONDARY_LOCK}
+        sec_r = {(m.row, m.col) for m in moves if m.board_target == "secondary" and m.action == Action.SECONDARY_REJECT}
+
+        self.assertEqual(pri_rev, {(0, 3), (4, 4)})
+        self.assertEqual(pri_flg, {(0, 4), (1, 2), (1, 3), (1, 4), (2, 2)})
+        self.assertEqual(sec_lck, {(3, 3), (4, 1)})
+        self.assertEqual(sec_r, {(3, 1), (4, 3)})
+
+        # Verify every returned move is strictly refuted
+        sstate, cons = solver._init_state(gs)
+        for mv in moves:
+            if mv.board_target == "primary":
+                alt = SAFE if mv.action == Action.FLAG else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, assumptions=[(mv.row * 5 + mv.col, alt)]
+                )
+            else:
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, cons, sec_assumptions=[(mv.row * 5 + mv.col, alt)]
+                )
+            self.assertFalse(to)
+            self.assertIsNone(w)
+
+    def test_solver_2ecaret_pipe_clues_with_2l_2a_and_2hash(self) -> None:
+        # 1. [2E^] locked_hints: `1|D` implies sec[1, D] == MINE even if secondary board starts blank
+        pcells = [[Cell(r, c, CellState.UNREVEALED) for c in range(4)] for r in range(4)]
+        pcells[0][0] = Cell(0, 0, CellState.CLUE, clue_options=("1", "D"), raw_text="1|D")
+        pcells[3][3] = Cell(3, 3, CellState.CLUE, clue_options=("0", "2"), raw_text="0|2")
+        gs_hint = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E_CARET], total_mines=4),
+            board=Board(4, 4, pcells),
+            secondary_board=_make_sec_board(4, 4),
+        )
+        solver = SolverEngine()
+        moves = solver.find_forced_moves(gs_hint, find_all=True)
+        self.assertIn(Move(1, 3, Action.SECONDARY_LOCK, "secondary", "Unit/bijection propagation"), moves)
+
+        # 2. 3-grid [2E^][2L] with pipe clues (`1|D?`, `0|1`)
+        gs_2el_caret = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E_CARET, RuleId.R2L], total_mines=4),
+            board=Board(4, 4, pcells),
+            secondary_board=_make_sec_board(4, 4),
+            tertiary_board=_make_sec_board(4, 4),
+        )
+        moves_3g = solver.find_forced_moves(gs_2el_caret, find_all=True)
+        self.assertTrue(
+            any(
+                m.board_target == "secondary"
+                and m.action == Action.SECONDARY_LOCK
+                and (m.row, m.col) == (1, 3)
+                for m in moves_3g
+            )
+        )
+
+        # 3. [2E^][2A] with pipe clues (`0|1`, `1|D`)
+        pcells_a = [[Cell(r, c, CellState.UNREVEALED) for c in range(4)] for r in range(4)]
+        pcells_a[0][0] = Cell(0, 0, CellState.CLUE, clue_options=("0", "1"), raw_text="0|1")
+        pcells_a[2][2] = Cell(2, 2, CellState.CLUE, clue_options=("1", "D"), raw_text="1|D")
+        gs_2a = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E_CARET, RuleId.R2A], total_mines=3),
+            board=Board(4, 4, pcells_a),
+            secondary_board=_make_sec_board(4, 4),
+        )
+        moves_2a = solver.find_forced_moves(gs_2a, find_all=True)
+        self.assertTrue(
+            any(
+                m.board_target == "secondary"
+                and m.action == Action.SECONDARY_LOCK
+                and (m.row, m.col) == (1, 3)
+                for m in moves_2a
+            )
+        )
+
+        # 4. [2E^][2#] Hashtag preserves pipe clues inside EncryptedCaret2ECaretConstraint
+        pcells_h = [[Cell(r, c, CellState.UNREVEALED) for c in range(4)] for r in range(4)]
+        pcells_h[0][0] = Cell(
+            0, 0, CellState.CLUE, clue_options=("0", "1"), cell_rule=RuleId.V, raw_text="0|1_V"
+        )
+        pcells_h[2][2] = Cell(
+            2, 2, CellState.CLUE, clue_options=("1", "D"), cell_rule=RuleId.R2D, raw_text="1|D_D"
+        )
+        gs_h = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E_CARET, RuleId.R2HASH], total_mines=3),
+            board=Board(4, 4, pcells_h),
+            secondary_board=_make_sec_board(4, 4),
+        )
+        cons_h = build_constraints(gs_h)
+        self.assertTrue(any(isinstance(c, EncryptedCaret2ECaretConstraint) for c in cons_h))
+        moves_h = solver.find_forced_moves(gs_h, find_all=True)
+        self.assertTrue(
+            any(
+                m.board_target == "secondary"
+                and m.action == Action.SECONDARY_LOCK
+                and (m.row, m.col) == (1, 3)
+                for m in moves_h
+            )
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

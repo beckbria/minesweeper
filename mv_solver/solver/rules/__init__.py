@@ -602,7 +602,7 @@ def _build_mv2_hash_constraints(
             if len(rset) > 1 and RuleId.V in rset:
                 rset = rset - {RuleId.V}
             # In [2E][2#] / [2E^][2#], strip [2E]/[2E^] from unencrypted/decoded non-linear clues
-            if e_extra is not None:
+            if e_extra is not None and cell.clue_options is None:
                 if RuleId.R2P in rset and cell.product_sq is not None:
                     rset = rset - {e_extra}
                 elif RuleId.R2M in rset and cell.clue_value is not None and not cell.clue_letter:

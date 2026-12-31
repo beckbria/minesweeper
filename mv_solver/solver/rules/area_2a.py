@@ -968,7 +968,8 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
             self.k = 3 if use_modulo else board.rows
 
         self.clues: list[tuple[int, int]] = []
-        self.numeric_clues: list[tuple[int, int]] = []
+        self.numeric_clues: list[tuple[int, tuple[int, ...]]] = []
+        self.locked_hints: list[tuple[int, int]] = []
         present: set[int] = set()
         rows, cols = board.rows, board.cols
         for r in range(rows):
@@ -977,7 +978,45 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                 if cell.state != CellState.CLUE:
                     continue
                 idx = r * cols + c
-                if cell.clue_letter:
+                if cell.clue_options is not None:
+                    digits: list[int] = []
+                    letters: list[int] = []
+                    for tok in cell.clue_options:
+                        if tok.isdigit():
+                            dv = int(tok)
+                            if dv < 0 or (use_modulo and dv > 2):
+                                raise UnsatisfiableBoardError(
+                                    f"Encrypted+Area pipe digit {dv} at ({r}, {c}) out of range"
+                                )
+                            digits.append(dv)
+                        elif len(tok) == 1 and tok.isalpha():
+                            li = ord(tok.upper()) - ord("A")
+                            if not (0 <= li < self.k):
+                                raise UnsatisfiableBoardError(
+                                    f"Encrypted+Area pipe letter {tok!r} at ({r}, {c}) out of range for k={self.k}"
+                                )
+                            letters.append(li)
+                        else:
+                            raise UnsatisfiableBoardError(
+                                f"Encrypted+Area pipe token {tok!r} at ({r}, {c}) invalid"
+                            )
+                    if not letters and digits:
+                        self.numeric_clues.append((idx, tuple(sorted(set(digits)))))
+                    elif len(letters) == 1:
+                        li = letters[0]
+                        for dv in digits:
+                            if not (0 <= dv < self.k):
+                                raise UnsatisfiableBoardError(
+                                    f"Encrypted+Area locked digit {dv} at ({r}, {c}) out of range for k={self.k}"
+                                )
+                            self.locked_hints.append((dv, li))
+                        self.clues.append((idx, li))
+                        present.add(li)
+                    else:
+                        raise UnsatisfiableBoardError(
+                            f"Encrypted+Area pipe clue {cell.clue_options!r} at ({r}, {c}) unsupported"
+                        )
+                elif cell.clue_letter:
                     if len(cell.clue_letter) != 1:
                         raise UnsatisfiableBoardError(
                             f"Encrypted+Area clue at ({r}, {c}) invalid letter {cell.clue_letter!r}"
@@ -994,7 +1033,7 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                         raise UnsatisfiableBoardError(
                             f"Encrypted+Area numeric clue {cell.clue_value} at ({r}, {c}) out of range"
                         )
-                    self.numeric_clues.append((idx, cell.clue_value))
+                    self.numeric_clues.append((idx, (cell.clue_value,)))
                 else:
                     raise UnsatisfiableBoardError(
                         f"Encrypted+Area clue at ({r}, {c}) missing clue_letter/clue_value"
@@ -1008,6 +1047,12 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         k = self.k
         caret = self.caret
         prev_mark = state.mark()
+        for d_lock, l_col in self.locked_hints:
+            sidx = d_lock * k + l_col
+            if state.sec_vals[sidx] == SAFE:
+                return False
+            if state.sec_vals[sidx] == UNKNOWN and not state.assign_sec(sidx, MINE):
+                return False
         if caret:
             if not propagate_biregular2(state, k):
                 return False
@@ -1036,12 +1081,12 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         total_mines = state.total_mines
         mine_count = state.mine_count
         clue_records: list[tuple[int, set[int], int, int]] = []
-        # (is_letter, idx, target_or_lcol, adj_cids, min_sum, valid, reach, max_possible, adj_pids, allowed_d)
+        # (is_letter, idx, targets_or_lcol, adj_cids, min_sum, valid, reach, max_possible, adj_pids, allowed_d)
         clue_work: list[
             tuple[
                 bool,
                 int,
-                int,
+                int | tuple[int, ...],
                 set[int],
                 int,
                 list[int],
@@ -1068,7 +1113,7 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
             r, mp = _reachability_upper_bound(state, idx, fmask)
             return r, mp, None
 
-        for idx, target in self.numeric_clues:
+        for idx, targets in self.numeric_clues:
             adj_cids = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             min_sum = sum(comp_sizes[cid] for cid in adj_cids)
             reach, max_possible, adj_pids = _reach_info(idx)
@@ -1076,19 +1121,19 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                 valid = [
                     t
                     for t in range(min_sum, max_possible + 1)
-                    if t % 3 == target and (ecs is None or t % ecs == 0)
+                    if (t % 3) in targets and (ecs is None or t % ecs == 0)
                 ]
             else:
-                valid = (
-                    [target]
-                    if (min_sum <= target <= max_possible and (ecs is None or target % ecs == 0))
-                    else []
-                )
+                valid = [
+                    t
+                    for t in targets
+                    if min_sum <= t <= max_possible and (ecs is None or t % ecs == 0)
+                ]
             if not valid:
                 return False
             clue_records.append((idx, adj_cids, min_sum, valid[-1]))
             clue_work.append(
-                (False, idx, target, adj_cids, min_sum, valid, reach, max_possible, adj_pids, None)
+                (False, idx, targets, adj_cids, min_sum, valid, reach, max_possible, adj_pids, None)
             )
 
         for idx, l_col in self.clues:
@@ -1184,7 +1229,7 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
             if new_max < max_possible:
                 max_possible = new_max
                 if is_letter:
-                    assert allowed_d is not None
+                    assert allowed_d is not None and isinstance(tag, int)
                     l_col = tag
                     new_allowed: set[int] = set()
                     for d in allowed_d:
@@ -1222,18 +1267,20 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
                             if min_sum <= d <= max_possible and (ecs is None or d % ecs == 0)
                         )
                 else:
+                    assert isinstance(tag, tuple)
                     if use_modulo:
                         valid = [t for t in valid if t <= max_possible]
                     else:
-                        valid = (
-                            [tag]
-                            if (min_sum <= tag <= max_possible and (ecs is None or tag % ecs == 0))
-                            else []
-                        )
+                        valid = [
+                            t
+                            for t in tag
+                            if min_sum <= t <= max_possible and (ecs is None or t % ecs == 0)
+                        ]
                 if not valid:
                     return False
 
             if caret and is_letter and allowed_d is not None:
+                assert isinstance(tag, int)
                 by_letter_masks.setdefault(tag, []).append(sum(1 << d for d in allowed_d))
 
             if (
@@ -1292,12 +1339,12 @@ class EncryptedArea2E2AConstraint(RuleConstraint):
         neigh4 = state.neigh4
         comp_id, comp_sizes, _ = _build_mine_components(state)
         use_modulo = self.use_modulo
-        for idx, target in self.numeric_clues:
+        for idx, targets in self.numeric_clues:
             seen = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}
             actual = sum(comp_sizes[cid] for cid in seen)
             if use_modulo:
                 actual %= 3
-            if actual != target:
+            if actual not in targets:
                 return False
         for idx, l_col in self.clues:
             seen = {comp_id[nb] for nb in neigh4[idx] if comp_id[nb] != -1}

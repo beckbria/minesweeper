@@ -378,6 +378,93 @@ def _parse_single_digit_clue(fg_tight: Image.Image) -> int | None:
     return None
 
 
+def _parse_2ecaret_pipe_clue(
+    fg_tight: Image.Image,
+    *,
+    max_letters: int,
+    allow_multi_digit: bool = False,
+) -> tuple[str, str] | None:
+    """Parse a `[2E^]` pipe-separated clue (`1|D`, `2|B`, `0|1`, `3|4`, etc.).
+
+    When one or both values of a letter in `[2E^]` are locked on the secondary
+    board, the game replaces the single letter with `<val1>|<val2>` (such as
+    `1|D` when one value is locked or `0|1` when both values are locked).
+    """
+    raw = fg_tight.tobytes()
+    if not raw:
+        return None
+    peak = max(raw)
+    if peak < 35:
+        return None
+    if peak < 240:
+        norm = bytes(min(255, int(v * 255 / peak)) for v in raw)
+        norm_im = Image.frombytes("L", fg_tight.size, norm)
+    else:
+        norm_im = fg_tight
+
+    def _recognize_side(side_boxes: list[tuple[int, int, int, int]]) -> str | None:
+        if len(side_boxes) == 1:
+            ch, sc = recognize_board_encrypted_glyph(
+                norm_im.crop(side_boxes[0]),
+                max_letters=max_letters,
+                allow_all_digits=True,
+            )
+            if ch and sc > 0.35:
+                return ch
+            return None
+        if allow_multi_digit and len(side_boxes) == 2:
+            d1, s1 = recognize_board_glyph(
+                norm_im.crop(side_boxes[0]), allow_question=False
+            )
+            d2, s2 = recognize_board_glyph(
+                norm_im.crop(side_boxes[1]), allow_question=False
+            )
+            if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
+                val = int(d1 + d2)
+                if 10 <= val <= 64:
+                    return str(val)
+        return None
+
+    for split_th in (65, 90, 115, 140):
+        boxes = segment_text_line(
+            norm_im, thresh=50, do_strip=False, split_thresh=split_th
+        )
+        max_boxes = 5 if allow_multi_digit else 3
+        if not (3 <= len(boxes) <= max_boxes):
+            continue
+        for pi in range(1, len(boxes) - 1):
+            left_boxes = boxes[:pi]
+            right_boxes = boxes[pi + 1 :]
+            if not allow_multi_digit and (len(left_boxes) != 1 or len(right_boxes) != 1):
+                continue
+            if len(left_boxes) > 2 or len(right_boxes) > 2:
+                continue
+            bp = boxes[pi]
+            pw = bp[2] - bp[0]
+            ph = bp[3] - bp[1]
+            if ph < 8 or pw / ph > 0.28:
+                continue
+            max_side_h = max(b[3] - b[1] for b in left_boxes + right_boxes)
+            if ph < max_side_h * 1.12:
+                continue
+            pipe_raw = norm_im.crop(bp).tobytes()
+            if not pipe_raw:
+                continue
+            fill = sum(1 for v in pipe_raw if v > 80) / len(pipe_raw)
+            if fill < 0.50:
+                continue
+            t1 = _recognize_side(left_boxes)
+            if t1 is None:
+                continue
+            t2 = _recognize_side(right_boxes)
+            if t2 is None:
+                continue
+            if not (t1.isdigit() or t2.isdigit()):
+                continue
+            return (t1, t2)
+    return None
+
+
 def _parse_multi_digit_clue(fg_tight: Image.Image, max_val: int) -> int | None:
     for split_th in (80, 110, 135):
         boxes = segment_text_line(fg_tight, thresh=80, do_strip=False, split_thresh=split_th)
@@ -1236,6 +1323,7 @@ def _classify_cell(
     is_2p = RuleId.R2P in rules
     is_2l = RuleId.R2L in rules or RuleId.R2L_PRIME in rules
     is_2e = RuleId.R2E in rules or RuleId.R2E_CARET in rules
+    is_2e_caret = RuleId.R2E_CARET in rules
     is_2e_prime = RuleId.R2E_PRIME in rules
     is_2x = RuleId.R2X in rules
     is_2a = RuleId.R2A in rules
@@ -1269,6 +1357,11 @@ def _classify_cell(
     elif is_2l or (is_2x and is_2e):
         pad_left = pad_right = max(2, int(rect.w * 0.06))
         pad_y = max(2, int(rect.h * 0.06))
+    elif is_2e_caret:
+        # Preserve wide pipe-separated clues (`2|B`, `3|4`, `1|D`, `0|1`) while
+        # clearing the cell border cleanly across low and high resolutions.
+        pad_left = pad_right = max(2, int(round(rect.w * 0.055)))
+        pad_y = max(3, int(round(rect.h * 0.07)))
     else:
         pad_left = pad_right = max(2, int(rect.w * 0.11))
         pad_y = max(2, int(rect.h * 0.11))
@@ -1524,6 +1617,23 @@ def _classify_cell(
                     )
         elif RuleId.R2A in rule_set:
             if is_2e:
+                if is_2e_caret:
+                    pipe_toks = _parse_2ecaret_pipe_clue(
+                        main_tight, max_letters=max_letters, allow_multi_digit=True
+                    )
+                    if pipe_toks is not None:
+                        return Cell(
+                            row=r,
+                            col=c,
+                            state=CellState.CLUE,
+                            clue_options=pipe_toks,
+                            cell_rule=single_rule,
+                            cell_rules=cell_rules,
+                            raw_text=f"{pipe_toks[0]}|{pipe_toks[1]}{sup_detected}_{sub_label}",
+                            colored=colored,
+                            dimmed=dimmed,
+                            liar_marked=liar_marked,
+                        )
                 val = _parse_multi_digit_clue(main_tight, max_val=64)
                 if val is not None and val >= 10:
                     return Cell(
@@ -1572,6 +1682,23 @@ def _classify_cell(
                     )
         else:
             if is_2e:
+                if is_2e_caret:
+                    pipe_toks = _parse_2ecaret_pipe_clue(
+                        main_tight, max_letters=max_letters, allow_multi_digit=False
+                    )
+                    if pipe_toks is not None:
+                        return Cell(
+                            row=r,
+                            col=c,
+                            state=CellState.CLUE,
+                            clue_options=pipe_toks,
+                            cell_rule=single_rule,
+                            cell_rules=cell_rules,
+                            raw_text=f"{pipe_toks[0]}|{pipe_toks[1]}{sup_detected}_{sub_label}",
+                            colored=colored,
+                            dimmed=dimmed,
+                            liar_marked=liar_marked,
+                        )
                 ch_e, sc_e = recognize_board_encrypted_glyph(
                     main_tight, max_letters=max_letters
                 )
@@ -1984,6 +2111,24 @@ def _classify_cell(
                 if cand_sup in ("±", "?"):
                     sup_detected = cand_sup
                     work_tight = main_no_sup
+
+        if is_2e_caret:
+            # Check pipe-separated [2E^] clues (`1|D`, `2|B`, `0|1`, `3|4`) BEFORE `?`
+            # because wide multi-glyph crops can otherwise false-match `?` at some scales.
+            pipe_toks = _parse_2ecaret_pipe_clue(
+                work_tight, max_letters=max_letters, allow_multi_digit=is_2a
+            )
+            if pipe_toks is not None:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_options=pipe_toks,
+                    raw_text=f"{pipe_toks[0]}|{pipe_toks[1]}{sup_detected}",
+                    colored=colored,
+                    dimmed=dimmed,
+                    liar_marked=(sup_detected == "±"),
+                )
 
         if not sup_detected:
             ch_q, score_q = recognize_board_glyph(fg_tight, allow_radical=False, allow_question=True)

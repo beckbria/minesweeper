@@ -169,6 +169,7 @@ class Cell:
     product_offset: int = 0
     product_tokens: tuple[str, str] | None = None
     clue_letter: str | None = None
+    clue_options: tuple[str, ...] | None = None
     liar_marked: bool = False
     wall_lengths: tuple[int, ...] | None = None
     clue_dir: str | None = None
@@ -254,6 +255,14 @@ class Board:
                             base = f"{pair_str}?"
                         else:
                             base = pair_str
+                    elif cell.clue_options is not None:
+                        opt_str = "|".join(cell.clue_options)
+                        if cell.liar_marked:
+                            base = f"{opt_str}±"
+                        elif cell.raw_text.endswith("?"):
+                            base = f"{opt_str}?"
+                        else:
+                            base = opt_str
                     elif cell.liar_marked and cell.clue_value is not None:
                         base = f"{cell.clue_value}±"
                     elif cell.clue_letter:

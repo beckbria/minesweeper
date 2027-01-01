@@ -40,6 +40,7 @@ from mv_solver.solver.rules.deviation_2d import (
 from mv_solver.solver.rules.encrypted_2e import (
     Encrypted2EConstraint,
     EncryptedCaret2ECaretConstraint,
+    _clue_scope,
 )
 from mv_solver.solver.rules.encrypted_liar_2el import (
     EncryptedLiar2E2LConstraint,
@@ -696,6 +697,328 @@ def _build_mv2_hash_constraints(
     return out
 
 
+def _build_mixed_hash_constraints(
+    game_state: GameState,
+    extra_board_clue_rules: list[RuleId],
+) -> list[RuleConstraint]:
+    """Build per-cell clue constraints for MV2 `1+2#` (`[1#][2#]`) mixed-game Hashtag boards.
+
+    Supports any mix of Vanilla `[V]`, MV1 per-cell rules (`[1M]`, `[1L]`, `[1W]`, `[1W']`,
+    `[1N]`, `[1X]`, `[1X']`, `[1P]`, `[1E]`, `[1E']`, `[1K]`), and MV2 per-cell rules
+    (`[2X]`, `[2X']`, `[2D]`, `[2D']`, `[2A]`, `[2M]`, `[2P]`), optionally stacked with a
+    secondary-board clue rule (`[2E]`, `[2E^]`, `[2L]`, `[2L']`, `[2I]`).
+    """
+    board = game_state.board
+    if board is None:
+        return []
+    rows, cols = board.rows, board.cols
+    extra_set = frozenset(extra_board_clue_rules)
+    allowed_board_extras = frozenset(
+        {RuleId.R2E, RuleId.R2E_CARET, RuleId.R2L, RuleId.R2L_PRIME, RuleId.R2I}
+    )
+    if not extra_set.issubset(allowed_board_extras) or len(extra_set) > 1:
+        names = ", ".join(
+            f"[{r.value}]" for r in [RuleId.HASH, RuleId.R2HASH, *extra_board_clue_rules]
+        )
+        raise UnsupportedRuleError(
+            f"Combining multiple clue-interpretation rules ({names}) is not supported."
+        )
+
+    if not extra_set:
+        cmask = _colored_mask(game_state)
+        linear_rids = (
+            RuleId.V,
+            RuleId.X,
+            RuleId.X_PRIME,
+            RuleId.K,
+            RuleId.R2D,
+            RuleId.R2D_PRIME,
+        )
+        linear_set = frozenset(linear_rids)
+        linear_by_rid: dict[RuleId, list[tuple[int, int]]] = defaultdict(list)
+        wall_by_rule: list[tuple[int, tuple[int, ...]]] = []
+        ep_by_rule: list[tuple[int, int, str | None]] = []
+        mv1_by_rset: dict[frozenset[RuleId], list[tuple[int, int]]] = defaultdict(list)
+        mv2_coords_by_rset: dict[frozenset[RuleId], set[tuple[int, int]]] = defaultdict(set)
+
+        for r in range(rows):
+            for c in range(cols):
+                cell = board.cell(r, c)
+                if cell.state != CellState.CLUE:
+                    continue
+                eff = cell.effective_cell_rules
+                if not eff:
+                    raise UnsatisfiableBoardError(
+                        f"Mixed Hashtag [1#][2#] clue at ({r}, {c}) missing cell_rule (raw_text={cell.raw_text!r})"
+                    )
+                idx = r * cols + c
+                rset = frozenset(eff)
+                if len(rset) > 1 and RuleId.V in rset:
+                    rset = rset - {RuleId.V}
+                if len(rset) == 1:
+                    only = next(iter(rset))
+                    if only in linear_set:
+                        if cell.clue_value is None:
+                            raise UnsatisfiableBoardError(
+                                f"Mixed Hashtag [{only.value}] clue at ({r}, {c}) missing clue_value"
+                            )
+                        linear_by_rid[only].append((idx, cell.clue_value))
+                    elif only == RuleId.W:
+                        if cell.wall_lengths is None:
+                            raise UnsatisfiableBoardError(
+                                f"Mixed Hashtag [1W] clue at ({r}, {c}) missing wall_lengths"
+                            )
+                        wall_by_rule.append((idx, cell.wall_lengths))
+                    elif only == RuleId.E_PRIME:
+                        if cell.clue_value is None:
+                            raise UnsatisfiableBoardError(
+                                f"Mixed Hashtag [1E'] clue at ({r}, {c}) missing clue_value"
+                            )
+                        ep_by_rule.append((idx, cell.clue_value, cell.clue_dir))
+                    elif only in MV1_CLUE_RULES:
+                        if cell.clue_value is None:
+                            raise UnsatisfiableBoardError(
+                                f"Mixed Hashtag [{only.value}] clue at ({r}, {c}) missing clue_value"
+                            )
+                        mv1_by_rset[rset].append((idx, cell.clue_value))
+                    elif only in MV2_CLUE_RULES:
+                        mv2_coords_by_rset[rset].add((r, c))
+                    else:
+                        raise UnsupportedRuleError(
+                            f"Unsupported [1#][2#] per-cell rule: [{only.value}]"
+                        )
+                elif rset.issubset(MV1_CLUE_RULES):
+                    if cell.clue_value is None:
+                        raise UnsatisfiableBoardError(
+                            f"Mixed Hashtag [{''.join(x.value for x in eff)}] clue at ({r}, {c}) missing clue_value"
+                        )
+                    mv1_by_rset[rset].append((idx, cell.clue_value))
+                elif rset.issubset(MV2_CLUE_RULES):
+                    mv2_coords_by_rset[rset].add((r, c))
+                else:
+                    bad = "".join(sorted(x.value for x in rset))
+                    raise UnsupportedRuleError(
+                        f"Unsupported [1#][2#] per-cell rule combination: [{bad}]"
+                    )
+
+        out: list[RuleConstraint] = []
+        # Tightest non-linear MV2/MV1 constraints first for stronger MRV branching
+        for mv2_rid in (RuleId.R2P, RuleId.R2X):
+            coords = mv2_coords_by_rset.pop(frozenset({mv2_rid}), None)
+            if coords:
+                out.append(
+                    _build_single_mv2_clue_constraint(
+                        _filter_board_clues(game_state, coords), mv2_rid
+                    )
+                )
+        if wall_by_rule:
+            out.append(WallWConstraint(rows, cols, wall_by_rule))
+        if ep_by_rule:
+            out.append(EyesightPrimeEConstraint(rows, cols, ep_by_rule))
+
+        # Merge exact linear clues ([V], [1X], [1X'], [1K], [2D], [2D']) across both games
+        # so cross-shape pairwise subset/difference deductions fire in 0 DFS nodes.
+        present_linear = [
+            (rid, linear_by_rid[rid]) for rid in linear_rids if linear_by_rid.get(rid)
+        ]
+        if len(present_linear) == 1:
+            only_rid, only_clues = present_linear[0]
+            if only_rid == RuleId.V:
+                out.append(VanillaClueConstraint(only_clues))
+            elif only_rid == RuleId.X:
+                out.append(CrossXConstraint(rows, cols, only_clues))
+            elif only_rid == RuleId.X_PRIME:
+                out.append(MiniCrossXPrimeConstraint(rows, cols, only_clues))
+            elif only_rid == RuleId.K:
+                out.append(KnightKConstraint(rows, cols, only_clues))
+            elif only_rid == RuleId.R2D:
+                out.append(Deviation2DConstraint(rows, cols, only_clues))
+            elif only_rid == RuleId.R2D_PRIME:
+                out.append(DeviationPrime2DConstraint(rows, cols, only_clues))
+        elif len(present_linear) >= 2:
+            merged_groups: list[tuple[list[int], int]] = []
+            for l_rid, l_clues in present_linear:
+                for idx, val in l_clues:
+                    if l_rid in (RuleId.R2D, RuleId.R2D_PRIME):
+                        rr, cc = divmod(idx, cols)
+                        scope = _clue_scope(
+                            rows,
+                            cols,
+                            rr,
+                            cc,
+                            l_rid == RuleId.R2D,
+                            l_rid == RuleId.R2D_PRIME,
+                        )
+                    else:
+                        shape = None if l_rid == RuleId.V else l_rid
+                        scope = _mv1_scope(rows, cols, idx, shape)
+                    if not (0 <= val <= len(scope)):
+                        rr, cc = divmod(idx, cols)
+                        raise UnsatisfiableBoardError(
+                            f"Mixed Hashtag [{l_rid.value}] clue {val} at ({rr}, {cc}) out of range [0, {len(scope)}]"
+                        )
+                    merged_groups.append((scope, val))
+            out.append(LinearMaskClueConstraint(merged_groups))
+
+        for rid in (RuleId.E, RuleId.M):
+            clues = mv1_by_rset.pop(frozenset({rid}), None)
+            if clues:
+                if rid == RuleId.E:
+                    out.append(EyesightEConstraint(rows, cols, clues))
+                else:
+                    out.append(MultipleMConstraint(rows, cols, cmask, clues))
+        coords_2xp = mv2_coords_by_rset.pop(frozenset({RuleId.R2X_PRIME}), None)
+        if coords_2xp:
+            out.append(
+                _build_single_mv2_clue_constraint(
+                    _filter_board_clues(game_state, coords_2xp), RuleId.R2X_PRIME
+                )
+            )
+        for rid in (RuleId.P, RuleId.W_PRIME, RuleId.N, RuleId.L):
+            clues = mv1_by_rset.pop(frozenset({rid}), None)
+            if not clues:
+                continue
+            if rid == RuleId.P:
+                out.append(PartitionPConstraint(rows, cols, clues))
+            elif rid == RuleId.W_PRIME:
+                out.append(LongestWallWPrimeConstraint(rows, cols, clues))
+            elif rid == RuleId.N:
+                out.append(NegationNConstraint(rows, cols, cmask, clues))
+            elif rid == RuleId.L:
+                out.append(LiarLConstraint(clues))
+        for mv2_rid in (RuleId.R2M, RuleId.R2A):
+            coords = mv2_coords_by_rset.pop(frozenset({mv2_rid}), None)
+            if coords:
+                out.append(
+                    _build_single_mv2_clue_constraint(
+                        _filter_board_clues(game_state, coords), mv2_rid
+                    )
+                )
+
+        for rset, clues in list(mv1_by_rset.items()):
+            cons = _build_mv1_combined_clue_constraint(rows, cols, cmask, rset, clues)
+            if cons is None:
+                bad = "".join(sorted(x.value for x in rset))
+                raise UnsupportedRuleError(f"Unsupported [1#][2#] per-cell rule(s): [{bad}]")
+            out.append(cons)
+            del mv1_by_rset[rset]
+
+        for rset, coords in sorted(
+            mv2_coords_by_rset.items(), key=lambda kv: tuple(sorted(x.value for x in kv[0]))
+        ):
+            sub_gs = _filter_board_clues(game_state, coords)
+            out.append(
+                _build_mv2_combined_clue_constraint(
+                    sub_gs, sorted(rset, key=lambda x: x.value)
+                )
+            )
+        return out
+
+    # [1#][2#] combined with a secondary-board MV2 clue wrapper ([2E]/[2E^]/[2L]/[2L']/[2I])
+    mv2_sec = next(iter(extra_set))
+    e_extra = mv2_sec if mv2_sec in (RuleId.R2E, RuleId.R2E_CARET) else None
+    linear_e_rsets = (
+        frozenset(
+            {
+                frozenset({RuleId.V}),
+                frozenset({RuleId.K}),
+                frozenset({RuleId.X}),
+                frozenset({RuleId.X_PRIME}),
+                frozenset({RuleId.R2D}),
+                frozenset({RuleId.R2D_PRIME}),
+            }
+        )
+        if e_extra is not None
+        else frozenset()
+    )
+    linear_e_coords: set[tuple[int, int]] = set()
+    mv1_coords: dict[frozenset[RuleId], set[tuple[int, int]]] = defaultdict(set)
+    mv2_coords: dict[frozenset[RuleId], set[tuple[int, int]]] = defaultdict(set)
+
+    for r in range(rows):
+        for c in range(cols):
+            cell = board.cell(r, c)
+            if cell.state != CellState.CLUE:
+                continue
+            eff = cell.effective_cell_rules
+            if not eff:
+                raise UnsatisfiableBoardError(
+                    f"Crossover [{mv2_sec.value}][1#][2#] clue at ({r}, {c}) missing cell_rule (raw_text={cell.raw_text!r})"
+                )
+            rset = frozenset(eff)
+            if len(rset) > 1 and RuleId.V in rset:
+                rset = rset - {RuleId.V}
+            if e_extra is not None and rset in linear_e_rsets:
+                linear_e_coords.add((r, c))
+                continue
+            if rset == frozenset({RuleId.V}) or rset.issubset(MV2_CLUE_RULES):
+                comb = rset | extra_set
+                if len(comb) > 1 and RuleId.V in comb:
+                    comb = comb - {RuleId.V}
+                if e_extra is not None and cell.clue_options is None:
+                    if RuleId.R2P in comb and cell.product_sq is not None:
+                        comb = comb - {e_extra}
+                    elif RuleId.R2M in comb and cell.clue_value is not None and not cell.clue_letter:
+                        comb = comb - {e_extra}
+                    elif (
+                        RuleId.R2X in comb
+                        and cell.clue_pair is not None
+                        and (cell.clue_pair_tokens is None or all(t.isdigit() for t in cell.clue_pair_tokens))
+                    ):
+                        comb = comb - {e_extra}
+                    elif RuleId.R2A in comb and cell.clue_value is not None and not cell.clue_letter:
+                        comb = comb - {e_extra}
+                mv2_coords[comb].add((r, c))
+            elif rset.issubset(MV1_CLUE_RULES):
+                mv1_coords[rset].add((r, c))
+            else:
+                bad = "".join(sorted(x.value for x in rset))
+                raise UnsupportedRuleError(
+                    f"Unsupported crossover [{mv2_sec.value}][1#][2#] per-cell rule [{bad}]."
+                )
+
+    out = []
+    used_board_extra = False
+    if linear_e_coords:
+        used_board_extra = True
+        linear_cls = (
+            EncryptedCaret2ECaretConstraint
+            if e_extra == RuleId.R2E_CARET
+            else Encrypted2EConstraint
+        )
+        out.append(linear_cls(_filter_board_clues(game_state, linear_e_coords), use_cell_rules=True))
+    for comb, coords in sorted(
+        mv2_coords.items(), key=lambda kv: tuple(sorted(x.value for x in kv[0]))
+    ):
+        sub_gs = _filter_board_clues(game_state, coords)
+        if extra_set.issubset(comb):
+            used_board_extra = True
+        if len(comb) == 1:
+            out.append(_build_single_mv2_clue_constraint(sub_gs, next(iter(comb))))
+        else:
+            out.append(
+                _build_mv2_combined_clue_constraint(
+                    sub_gs, sorted(comb, key=lambda x: x.value)
+                )
+            )
+    for rset, coords in sorted(
+        mv1_coords.items(), key=lambda kv: tuple(sorted(x.value for x in kv[0]))
+    ):
+        sub_gs = _filter_board_clues(game_state, coords)
+        cons = _build_single_crossover_2_1_constraint(sub_gs, mv2_sec, rset)
+        if cons is None:
+            bad = "".join(sorted(x.value for x in rset))
+            raise UnsupportedRuleError(
+                f"Unsupported crossover [{mv2_sec.value}][1#][2#] per-cell rule [{bad}]."
+            )
+        used_board_extra = True
+        out.append(cons)
+    if not used_board_extra:
+        empty_gs = _filter_board_clues(game_state, set())
+        out.append(_build_single_mv2_clue_constraint(empty_gs, mv2_sec))
+    return out
+
+
 def _build_mv2_combined_clue_constraint(
     game_state: GameState,
     active_clue_rules: list[RuleId],
@@ -1149,6 +1472,11 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
     # Clue-interpretation rule(s) (default to Vanilla [V] if no alternate clue rule is active)
     if not active_clue_rules:
         constraints.append(VanillaClueConstraint(build_clue_list(game_state)))
+    elif RuleId.HASH in active_clue_rules and RuleId.R2HASH in active_clue_rules:
+        extra_clue_rules = [
+            r for r in active_clue_rules if r not in (RuleId.HASH, RuleId.R2HASH)
+        ]
+        constraints.extend(_build_mixed_hash_constraints(game_state, extra_clue_rules))
     elif RuleId.R2HASH in active_clue_rules:
         extra_clue_rules = [r for r in active_clue_rules if r != RuleId.R2HASH]
         constraints.extend(_build_mv2_hash_constraints(game_state, extra_clue_rules))

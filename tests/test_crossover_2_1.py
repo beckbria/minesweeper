@@ -766,6 +766,371 @@ class TestCrossover2Plus1Ampersand(unittest.TestCase):
         self.assertEqual(b_ew.cell(0, 3).wall_tokens, ("A", "B"))
         self.assertIsNone(b_ew.cell(0, 3).wall_lengths)
 
+    def test_vision_mixed_1_2_hash_subscripts_and_compact_cells(self) -> None:
+        """Verify `[1#][2#]` cell classification across all MV1/MV2 subscripts including 45px flush `2M`."""
+        bank = get_glyph_bank()
+        board_map = {t.char: t for t in bank.board}
+        let_map = {t.char: t for t in bank.board_letters}
+        sub_map = {t.char: t for t in bank.hash_subscripts}
+
+        def _render(tmpl, w: int, h: int) -> Image.Image:
+            raw = bytes(min(255, max(0, int(round(v * 255)))) for v in tmpl.norm_vec)
+            return Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+
+        def _sub_tmpl(ch: str):
+            if ch in sub_map:
+                return sub_map[ch]
+            if ch in let_map:
+                return let_map[ch]
+            return board_map[ch]
+
+        # Test all 13 tooltip rules from `[1#][2#]` + primes across both 45px (compact 1024x584) and 80px cells
+        specs: list[tuple[str, str, RuleId, int | tuple[int, int] | tuple[int, ...]]] = [
+            ("1", "V", RuleId.V, 1),
+            ("1", "2M", RuleId.R2M, 1),
+            ("3", "1M", RuleId.M, 3),
+            ("2", "1L", RuleId.L, 2),
+            ("1 2", "1W", RuleId.W, (1, 2)),
+            ("1", "1N", RuleId.N, 1),
+            ("4", "1X", RuleId.X, 4),
+            ("2", "1P", RuleId.P, 2),
+            ("5", "1E", RuleId.E, 5),
+            ("12", "2X", RuleId.R2X, (1, 2)),
+            ("3", "2D", RuleId.R2D, 3),
+            ("10", "2A", RuleId.R2A, 10),
+            ("2", "2P", RuleId.R2P, 4),
+            ("2", "1X'", RuleId.X_PRIME, 2),
+            ("2", "2D'", RuleId.R2D_PRIME, 2),
+        ]
+
+        for cell_sz in (45, 80):
+            with self.subTest(cell_sz=cell_sz):
+                ncols = len(specs)
+                im = Image.new("RGB", (cell_sz * ncols + 2, cell_sz + 2), (0, 0, 0))
+                # Draw 1px white grid lines (just like MV2 at 1024x584)
+                for gx in range(ncols + 1):
+                    x_line = 1 + gx * cell_sz
+                    for yy in range(1, cell_sz + 2):
+                        im.putpixel((x_line, yy), (255, 255, 255))
+                for gy in (1, 1 + cell_sz):
+                    for xx in range(1, cell_sz * ncols + 2):
+                        im.putpixel((xx, gy), (255, 255, 255))
+
+                def _paste(g: Image.Image, x0: int, y0: int) -> None:
+                    gw, gh = g.size
+                    raw = g.tobytes()
+                    for yy in range(gh):
+                        for xx in range(gw):
+                            v = raw[yy * gw + xx]
+                            if v > 20:
+                                im.putpixel((x0 + xx, y0 + yy), (v, v, v))
+
+                for ci, (main_txt, sub_txt, _exp_rule, _exp_val) in enumerate(specs):
+                    ox = 1 + ci * cell_sz
+                    oy = 1
+                    # Checkerboard coloring on even columns
+                    bg = 76 if (ci % 2 == 0) else 0
+                    if bg:
+                        for yy in range(oy + 1, oy + cell_sz):
+                            for xx in range(ox + 1, ox + cell_sz):
+                                im.putpixel((xx, yy), (bg, bg, bg))
+
+                    # Draw main clue centered in upper ~70% of cell
+                    mh = max(18, int(cell_sz * 0.48))
+                    mw_single = max(8, int(cell_sz * 0.24))
+                    my0 = oy + max(4, int(cell_sz * 0.14))
+                    if " " in main_txt:
+                        parts = main_txt.split(" ")
+                        dw = max(7, int(cell_sz * 0.18))
+                        dh = max(14, int(cell_sz * 0.36))
+                        gap = max(4, int(cell_sz * 0.14))
+                        tot_w = len(parts) * dw + (len(parts) - 1) * gap
+                        mx = ox + (cell_sz - tot_w) // 2
+                        for p in parts:
+                            _paste(_render(board_map[p], dw, dh), mx, my0)
+                            mx += dw + gap
+                    elif len(main_txt) == 2:
+                        dw = max(8, int(cell_sz * 0.21))
+                        dh = max(16, int(cell_sz * 0.42))
+                        gap = max(3, int(cell_sz * 0.08))
+                        tot_w = 2 * dw + gap
+                        mx = ox + (cell_sz - tot_w) // 2
+                        for ch in main_txt:
+                            _paste(_render(board_map[ch], dw, dh), mx, my0)
+                            mx += dw + gap
+                    else:
+                        ch = main_txt
+                        dw = max(8, int(cell_sz * (0.18 if ch == "1" else 0.25)))
+                        _paste(_render(board_map[ch], dw, mh), ox + (cell_sz - dw) // 2, my0)
+
+                    # Draw subscript flush against bottom-right border (1px gap at 45px, 2px at 80px)
+                    sh = max(9, int(cell_sz * 0.22))
+                    margin = 1 if cell_sz <= 50 else 2
+                    has_prime = sub_txt.endswith("'")
+                    base_sub = sub_txt[:-1] if has_prime else sub_txt
+                    glyph_specs: list[tuple[str, int, int]] = []
+                    for ch in base_sub:
+                        gw = max(5, int(sh * (0.62 if ch == "1" else (1.05 if ch in ("M", "W") else 0.85))))
+                        glyph_specs.append((ch, gw, sh))
+                    prime_w = max(2, int(sh * 0.28)) if has_prime else 0
+                    sgap = max(1, int(sh * 0.14))
+                    total_sw = (
+                        sum(g[1] for g in glyph_specs)
+                        + max(0, len(glyph_specs) - 1) * sgap
+                        + (sgap + prime_w if has_prime else 0)
+                    )
+                    sx = ox + cell_sz - margin - total_sw
+                    sy = oy + cell_sz - margin - sh
+                    for ch, gw, gh in glyph_specs:
+                        _paste(_render(_sub_tmpl(ch), gw, gh), sx, sy)
+                        sx += gw + sgap
+                    if has_prime:
+                        for yy in range(sy, sy + max(3, int(sh * 0.42))):
+                            for xx in range(sx, sx + prime_w):
+                                im.putpixel((xx, yy), (240, 240, 240))
+
+                geom = GridGeometry(
+                    rows=1,
+                    cols=ncols,
+                    x_lines=[1 + ci * cell_sz for ci in range(ncols + 1)],
+                    y_lines=[1, 1 + cell_sz],
+                )
+                board = classify_board(
+                    im,
+                    geom,
+                    has_coloring=True,
+                    rules=[RuleId.HASH, RuleId.R2HASH],
+                )
+                for ci, (_m, sub_txt, exp_rule, exp_val) in enumerate(specs):
+                    cell = board.cell(0, ci)
+                    self.assertEqual(
+                        cell.state,
+                        CellState.CLUE,
+                        f"cell_sz={cell_sz} col={ci} sub={sub_txt} raw={cell.raw_text!r}",
+                    )
+                    self.assertEqual(
+                        cell.cell_rule,
+                        exp_rule,
+                        f"cell_sz={cell_sz} col={ci} sub={sub_txt} raw={cell.raw_text!r}",
+                    )
+                    if exp_rule == RuleId.R2X:
+                        self.assertEqual(cell.clue_pair, exp_val)
+                    elif exp_rule == RuleId.W:
+                        self.assertEqual(cell.wall_lengths, exp_val)
+                    elif exp_rule == RuleId.R2P:
+                        self.assertEqual(cell.product_sq, exp_val)
+                    else:
+                        self.assertEqual(cell.clue_value, exp_val)
+
+    def test_solver_mixed_1_2_hash_exact_user_board_and_combinations(self) -> None:
+        """Verify `[1#][2#]` solving on the user's `5x5-10-208` board, mixed MV1+MV2 clues, and `[2E][1#][2#]`."""
+        # 1. Exact initial board from user report `[1#][2#][@c]5x5-10-208`:
+        #    (3,4) = 1_V, (4,4) = 1_2M -> {(3,3),(4,3)} has exactly 1 mine -> (2,3) and (2,4) are SAFE.
+        cells_u: list[list[Cell]] = []
+        for r in range(5):
+            row: list[Cell] = []
+            for c in range(5):
+                colored = (r + c) % 2 == 1
+                if (r, c) in {(0, 1), (0, 3), (4, 0)}:
+                    row.append(Cell(row=r, col=c, state=CellState.HIDDEN_CLUE, raw_text="?", colored=colored))
+                elif (r, c) == (3, 4):
+                    row.append(
+                        Cell(
+                            row=r,
+                            col=c,
+                            state=CellState.CLUE,
+                            clue_value=1,
+                            cell_rule=RuleId.V,
+                            cell_rules=(RuleId.V,),
+                            raw_text="1_V",
+                            colored=colored,
+                        )
+                    )
+                elif (r, c) == (4, 4):
+                    row.append(
+                        Cell(
+                            row=r,
+                            col=c,
+                            state=CellState.CLUE,
+                            clue_value=1,
+                            cell_rule=RuleId.R2M,
+                            cell_rules=(RuleId.R2M,),
+                            raw_text="1_2M",
+                            colored=colored,
+                        )
+                    )
+                else:
+                    row.append(Cell(row=r, col=c, state=CellState.UNREVEALED, colored=colored))
+            cells_u.append(row)
+        gs_u = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.HASH, RuleId.R2HASH],
+                has_coloring=True,
+                total_mines=10,
+                remaining_mines=10,
+                remaining_cells=20,
+                puzzle_id="[1#][2#][@c]5x5-10-208",
+            ),
+            board=Board(rows=5, cols=5, cells=cells_u, is_checkerboard=True),
+        )
+        moves_u = self.engine.find_forced_moves(gs_u)
+        self.assertEqual(
+            {(m.row, m.col, m.action) for m in moves_u},
+            {(2, 3, Action.REVEAL), (2, 4, Action.REVEAL)},
+        )
+
+        # 2. Mixed MV1 + MV2 `[1#][2#]` 4x4 board combining V, 1M, 1W, 1X, 1P, 1E, 2D, 2M, 2X, 2A
+        rows, cols = 4, 4
+        mine_coords = {(0, 0), (0, 2), (1, 1), (2, 3), (3, 0)}
+        gt_mines = [1 if (r, c) in mine_coords else 0 for r in range(rows) for c in range(cols)]
+        colored = [_checker_colored(r, c) for r in range(rows) for c in range(cols)]
+        rule_assign: dict[tuple[int, int], RuleId] = {
+            (0, 1): RuleId.V,
+            (0, 3): RuleId.R2M,
+            (1, 0): RuleId.M,
+            (1, 2): RuleId.R2D,
+            (1, 3): RuleId.X,
+            (2, 0): RuleId.W,
+            (2, 1): RuleId.P,
+            (2, 2): RuleId.R2X,
+            (3, 1): RuleId.E,
+            (3, 2): RuleId.R2A,
+        }
+        cells_m: list[list[Cell]] = []
+        for r in range(rows):
+            row_c: list[Cell] = []
+            for c in range(cols):
+                idx = r * cols + c
+                rid = rule_assign.get((r, c))
+                if rid is None:
+                    row_c.append(Cell(row=r, col=c, state=CellState.UNREVEALED, colored=colored[idx]))
+                    continue
+                if rid in (RuleId.V, RuleId.M, RuleId.X, RuleId.P, RuleId.E):
+                    val = int(_compute_mv1_value(rows, cols, idx, rid, gt_mines, colored))
+                    row_c.append(Cell(row=r, col=c, state=CellState.CLUE, clue_value=val, cell_rule=rid, cell_rules=(rid,), colored=colored[idx]))
+                elif rid == RuleId.W:
+                    wlen = _compute_mv1_value(rows, cols, idx, rid, gt_mines, colored)
+                    assert isinstance(wlen, tuple)
+                    row_c.append(Cell(row=r, col=c, state=CellState.CLUE, wall_lengths=wlen, cell_rule=rid, cell_rules=(rid,), colored=colored[idx]))
+                elif rid == RuleId.R2M:
+                    val = int(_compute_mv1_value(rows, cols, idx, RuleId.V, gt_mines, colored)) % 3
+                    row_c.append(Cell(row=r, col=c, state=CellState.CLUE, clue_value=val, cell_rule=rid, cell_rules=(rid,), colored=colored[idx]))
+                elif rid == RuleId.R2D:
+                    cr = r - 1
+                    val = sum(
+                        gt_mines[rr * cols + cc]
+                        for rr in range(cr - 1, cr + 2)
+                        for cc in range(c - 1, c + 2)
+                        if 0 <= rr < rows and 0 <= cc < cols
+                    )
+                    row_c.append(Cell(row=r, col=c, state=CellState.CLUE, clue_value=val, cell_rule=rid, cell_rules=(rid,), colored=colored[idx]))
+                elif rid == RuleId.R2X:
+                    # MV2 [2X]: unordered (colored, uncolored) mine counts in 3x3 neighborhood
+                    scope = _mv1_scope(rows, cols, idx, None)
+                    cm = sum(1 for nb in scope if gt_mines[nb] and colored[nb])
+                    um = sum(1 for nb in scope if gt_mines[nb] and not colored[nb])
+                    pair = (min(cm, um), max(cm, um))
+                    row_c.append(Cell(row=r, col=c, state=CellState.CLUE, clue_pair=pair, cell_rule=rid, cell_rules=(rid,), colored=colored[idx]))
+                elif rid == RuleId.R2A:
+                    # MV2 [2A] Area: sum of sizes of distinct 4-connected mine components adjacent orthogonally
+                    seen_m: set[tuple[int, int]] = set()
+                    q = [
+                        (r + dr, c + dc)
+                        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1))
+                        if 0 <= r + dr < rows and 0 <= c + dc < cols and gt_mines[(r + dr) * cols + (c + dc)]
+                    ]
+                    seen_m.update(q)
+                    while q:
+                        qr, qc = q.pop()
+                        for dr, dc in ((-1, 0), (1, 0), (0, -1), (0, 1)):
+                            nr, nc = qr + dr, qc + dc
+                            if 0 <= nr < rows and 0 <= nc < cols and (nr, nc) not in seen_m and gt_mines[nr * cols + nc]:
+                                seen_m.add((nr, nc))
+                                q.append((nr, nc))
+                    row_c.append(Cell(row=r, col=c, state=CellState.CLUE, clue_value=len(seen_m), cell_rule=rid, cell_rules=(rid,), colored=colored[idx]))
+            cells_m.append(row_c)
+
+        gs_m = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.HASH, RuleId.R2HASH], has_coloring=True, total_mines=sum(gt_mines)),
+            board=Board(rows=rows, cols=cols, cells=cells_m, is_checkerboard=True),
+        )
+        moves_m = self.engine.find_forced_moves(gs_m)
+        self.assertTrue(len(moves_m) >= 1)
+        _assert_moves_sound(self, moves_m, gt_mines, cols, label="[1#][2#] mixed")
+
+        # 3. Cross-game linear clue merging: `[V]` + `[1X]` + `[2D]` merge into one `LinearMaskClueConstraint`
+        from mv_solver.solver.rules import build_constraints
+        from mv_solver.solver.rules.mv1_neighborhood_clues import LinearMaskClueConstraint
+
+        cons_list = build_constraints(gs_m)
+        self.assertTrue(
+            any(isinstance(c, LinearMaskClueConstraint) for c in cons_list),
+            f"Expected merged LinearMaskClueConstraint for V+1X+2D, got {[type(c).__name__ for c in cons_list]}",
+        )
+
+        # 4. `[2E][1#][2#]` combines MV2 secondary cipher with both MV1 and MV2 per-cell clues
+        gt_perm = [2, 0, 3, 1]  # A->2, B->0, C->3, D->1
+        val_to_let = {v: chr(ord("A") + li) for li, v in enumerate(gt_perm)}
+        gt_sec = [1 if gt_perm[c] == r else 0 for r in range(4) for c in range(4)]
+        e_rules: dict[tuple[int, int], RuleId] = {
+            (0, 1): RuleId.V,
+            (1, 2): RuleId.R2D,
+            (1, 3): RuleId.X,
+            (2, 1): RuleId.P,
+            (0, 3): RuleId.R2M,
+        }
+        cells_e: list[list[Cell]] = []
+        for r in range(rows):
+            row_e: list[Cell] = []
+            for c in range(cols):
+                idx = r * cols + c
+                rid = e_rules.get((r, c))
+                if rid is None:
+                    row_e.append(Cell(row=r, col=c, state=CellState.UNREVEALED, colored=colored[idx]))
+                    continue
+                if rid in (RuleId.V, RuleId.X, RuleId.P):
+                    val = int(_compute_mv1_value(rows, cols, idx, rid, gt_mines, colored))
+                elif rid == RuleId.R2D:
+                    cr = r - 1
+                    val = sum(
+                        gt_mines[rr * cols + cc]
+                        for rr in range(cr - 1, cr + 2)
+                        for cc in range(c - 1, c + 2)
+                        if 0 <= rr < rows and 0 <= cc < cols
+                    )
+                else:  # R2M
+                    val = int(_compute_mv1_value(rows, cols, idx, RuleId.V, gt_mines, colored)) % 3
+                if val in val_to_let:
+                    row_e.append(
+                        Cell(row=r, col=c, state=CellState.CLUE, clue_letter=val_to_let[val], cell_rule=rid, cell_rules=(rid,), colored=colored[idx])
+                    )
+                else:
+                    row_e.append(
+                        Cell(row=r, col=c, state=CellState.CLUE, clue_value=val, cell_rule=rid, cell_rules=(rid,), colored=colored[idx])
+                    )
+            cells_e.append(row_e)
+
+        sec_b = Board(
+            rows=4,
+            cols=4,
+            cells=[[Cell(row=r, col=c, state=CellState.SECONDARY_UNDECIDED) for c in range(4)] for r in range(4)],
+        )
+        gs_em = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E, RuleId.HASH, RuleId.R2HASH], has_coloring=True, total_mines=sum(gt_mines)),
+            board=Board(rows=rows, cols=cols, cells=cells_e, is_checkerboard=True),
+            secondary_board=sec_b,
+        )
+        moves_em = self.engine.find_forced_moves(gs_em)
+        _assert_moves_sound(self, moves_em, gt_mines, cols, gt_sec=gt_sec, sec_cols=4, label="[2E][1#][2#]")
+
 
 if __name__ == "__main__":
     unittest.main()

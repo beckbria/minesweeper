@@ -83,7 +83,7 @@ def _extract_linear_clues(
     if board is None:
         return []
     rset = set(game_state.hud.rules)
-    has_hash = RuleId.R2HASH in rset
+    has_hash = RuleId.R2HASH in rset or RuleId.HASH in rset
     if not has_hash and (rset & _NON_LINEAR_CLUE_RULES):
         return []
     board_wrappers = rset & _BOARD_CLUE_WRAPPERS

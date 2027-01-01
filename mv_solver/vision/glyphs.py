@@ -351,7 +351,33 @@ def recognize_hud_line(
             out.append(" ")
         g = work.crop((x0, y0, x1, y1))
         ch_pred, score = recognize_hud_glyph(g)
-        if score > 0.20:
+        best_chars: list[str] | None = None
+        if score < 0.55 and (x1 - x0) >= ch * 0.70:
+            best_mean = score + 0.15
+            for sub_th in (150, 175, 200):
+                sub_boxes = segment_text_line(
+                    g, thresh=thresh, do_strip=False, split_thresh=sub_th
+                )
+                if not (2 <= len(sub_boxes) <= 4):
+                    continue
+                sub_chars: list[str] = []
+                sub_scores: list[float] = []
+                ok = True
+                for sx0, sy0, sx1, sy1 in sub_boxes:
+                    sc_ch, sc_val = recognize_hud_glyph(g.crop((sx0, sy0, sx1, sy1)))
+                    if not sc_ch or sc_val <= 0.45:
+                        ok = False
+                        break
+                    sub_chars.append(sc_ch)
+                    sub_scores.append(sc_val)
+                if ok and sub_scores:
+                    mean_sc = sum(sub_scores) / len(sub_scores)
+                    if mean_sc > best_mean:
+                        best_mean = mean_sc
+                        best_chars = sub_chars
+        if best_chars is not None:
+            out.extend(best_chars)
+        elif score > 0.20:
             out.append(ch_pred)
         prev_x1 = x1
     return "".join(out).strip()
@@ -440,6 +466,9 @@ def recognize_hash_subscript(sub_fg_img: Image.Image) -> tuple[str, float]:
 
 
 _MV2_HASH_SUB_CHARS: frozenset[str] = frozenset({"A", "D", "M", "P", "V", "X"})
+_MIXED_HASH_SUB_CHARS: frozenset[str] = frozenset(
+    {"1", "2", "A", "D", "E", "K", "L", "M", "N", "P", "V", "W", "X"}
+)
 
 
 def recognize_mv2_hash_subscript(sub_fg_img: Image.Image) -> tuple[str, float]:
@@ -450,6 +479,33 @@ def recognize_mv2_hash_subscript(sub_fg_img: Image.Image) -> tuple[str, float]:
     }
     for t in bank.board_letters:
         if t.char in _MV2_HASH_SUB_CHARS and t.char not in by_char:
+            by_char[t.char] = t
+    templates = [by_char[ch] for ch in sorted(by_char)]
+    return _match_templates(
+        sub_fg_img,
+        templates,
+        size=bank.size,
+        hole_weight=0.16,
+        aspect_weight=0.22,
+        use_topology_override=False,
+    )
+
+
+def recognize_mixed_hash_subscript(
+    sub_fg_img: Image.Image,
+    allowed_chars: frozenset[str] | None = None,
+) -> tuple[str, float]:
+    """Recognize a bottom-right subscript glyph for mixed `[1#][2#]` (or `1`-prefixed `[1#]`) rules."""
+    bank = get_glyph_bank()
+    charset = allowed_chars if allowed_chars is not None else _MIXED_HASH_SUB_CHARS
+    by_char: dict[str, _Template] = {
+        t.char: t for t in bank.hash_subscripts if t.char in charset
+    }
+    for t in bank.board_letters:
+        if t.char in charset and t.char not in by_char:
+            by_char[t.char] = t
+    for t in bank.board:
+        if t.char in charset and t.char not in by_char:
             by_char[t.char] = t
     templates = [by_char[ch] for ch in sorted(by_char)]
     return _match_templates(

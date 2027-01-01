@@ -303,6 +303,84 @@ class TestVisionHud(unittest.TestCase):
             hud_no_stray = parse_hud(dummy)
             self.assertEqual(hud_no_stray.rules, [RuleId.R2S])
 
+            # Mixed MV1+MV2 `1+2#` mode: single `[#] Hashtag:` HUD line + `[1#][2#]` tag
+            mock_read.side_effect = [
+                [
+                    "[R] Mine Count: 10 (Remaining mines/cells: 10/20)",
+                    "[#] Hashtag: clues may have different rules; the rule of each clue is annotated individually",
+                ],
+                ["[1#][2#][@c]5x5-10-208 (Expert Mode)"],
+            ]
+            hud_mixed = parse_hud(dummy)
+            self.assertEqual(hud_mixed.rules, [RuleId.HASH, RuleId.R2HASH])
+            self.assertTrue(hud_mixed.has_coloring)
+            self.assertEqual(hud_mixed.total_mines, 10)
+            self.assertEqual(hud_mixed.grid_spec, (5, 5))
+
+            # Garbled opening bracket in tag must not swallow the following `[2#]` token
+            mock_read.side_effect = [
+                [
+                    "[R] Mine Count: 10 (Remaining mines/cells: 10/20)",
+                    "[#] Hashtag: clues may have different rules; the rule of each clue is annotated individually",
+                ],
+                ["[1-[2#][@c]5x5-10-208 (Expert Mode)"],
+            ]
+            hud_garbled = parse_hud(dummy)
+            self.assertIn(RuleId.R2HASH, hud_garbled.rules)
+            self.assertTrue(hud_garbled.has_coloring)
+
+            # `[2E][1#][2#]` preserves all three rules when bottom tag lists `[1#]` and `[2#]`
+            mock_read.side_effect = [
+                [
+                    "[R] Mine Count: 10 (Remaining mines/cells: 10/20)",
+                    "[2E] Encrypted: each letter corresponds to a number",
+                    "[#] Hashtag: clues may have different rules; the rule of each clue is annotated individually",
+                ],
+                ["[2E][1#][2#][@c]5x5-10-208 (Expert Mode)"],
+            ]
+            hud_2e_mixed = parse_hud(dummy)
+            self.assertEqual(set(hud_2e_mixed.rules), {RuleId.R2E, RuleId.HASH, RuleId.R2HASH})
+
+    def test_hud_line_splits_merged_hash_close_bracket(self) -> None:
+        """Tightly kerned `#]` in `[1#][2#]` tag line splits cleanly at higher threshold."""
+        from mv_solver.vision.glyphs import get_glyph_bank, recognize_hud_line
+
+        bank = get_glyph_bank()
+        hud_map = {t.char: t for t in bank.hud}
+
+        def _render(ch: str, w: int, h: int) -> Image.Image:
+            raw = bytes(min(255, max(0, int(round(v * 255)))) for v in hud_map[ch].norm_vec)
+            return Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+
+        line = Image.new("L", (140, 20), 0)
+        cursor = 6
+        specs = [
+            ("[", 5, 18, 1, 2),
+            ("1", 7, 15, 1, 2),
+            ("#", 12, 15, 1, 0),  # 0px gap + 140 bridge into `]` to mimic 1024x584 AA touch
+            ("]", 5, 18, 1, 2),
+            ("[", 5, 18, 1, 2),
+            ("2", 10, 15, 1, 1),
+            ("#", 12, 15, 1, 1),
+            ("]", 5, 18, 1, 2),
+        ]
+        bridge_x = None
+        for idx, (ch, w, h, y0, gap) in enumerate(specs):
+            g = _render(ch, w, h)
+            line.paste(g, (cursor, y0))
+            if idx == 2:
+                bridge_x = cursor + w
+                # Add a 1px 140-intensity AA bridge between `#` and `]`
+                for yy in range(1, 3):
+                    line.putpixel((bridge_x, yy), 140)
+                cursor += w + 1
+            else:
+                cursor += w + gap
+        text = recognize_hud_line(line, do_strip=False, thresh=80)
+        self.assertEqual(text, "[1#][2#]")
+
 
 if __name__ == "__main__":
     unittest.main()

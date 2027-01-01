@@ -1013,6 +1013,52 @@ class TestVisionBoard(unittest.TestCase):
                 self.assertEqual(sec_compact(st.secondary_board), exp_2el_sec)
                 self.assertEqual(sec_compact(st.tertiary_board), exp_2el_tert)
 
+    def test_long_wrapped_hud_text_above_7x7_grid_does_not_break_detection(self) -> None:
+        """Regression for [O][E']7x7-20-10437!: wrapped HUD text below y=0.18h must not be mistaken for a grid row."""
+        from PIL import ImageDraw
+
+        from mv_solver.models import RuleId
+        from mv_solver.vision.board_detector import detect_all_grids
+        from mv_solver.vision.hud import _extract_hud_line_rule, _normalize_rule_token
+
+        # Simulate 1024x585 canvas with a 7x7 grid at y=[156..507] (step=50) and dense
+        # wrapped HUD text at y=107..113 (46px above the top grid line, inside y_lo=0.18h).
+        w, h = 1024, 585
+        im = Image.new("RGB", (w, h), (0, 0, 0))
+        draw = ImageDraw.Draw(im)
+
+        # Draw dense letter-like short strokes across x=[20..660], y=[107..113] (total white > 250px,
+        # but max contiguous horizontal run <= 6px, just like wrapped [O][E'] HUD prose).
+        for y in range(107, 114):
+            for x in range(20, 660, 8):
+                draw.line([(x, y), (x + 4, y)], fill=(255, 255, 255), width=1)
+
+        xs = [338 + i * 50 for i in range(8)]
+        ys = [156 + i * 50 for i in range(8)]
+        for x in xs:
+            draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+        for y in ys:
+            draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+        pri, sec, tert = detect_all_grids(im)
+        self.assertIsNotNone(pri)
+        assert pri is not None
+        self.assertIsNone(sec)
+        self.assertIsNone(tert)
+        self.assertEqual((pri.rows, pri.cols), (7, 7))
+        self.assertEqual(pri.y_lines[0], 156)
+        self.assertEqual(pri.y_lines[-1], 506)
+
+        # Also verify degraded MV1 [E'] OCR punctuation variants (`[E.]`, `(E.] Eyesight.:`)
+        self.assertEqual(_normalize_rule_token("E."), "E'")
+        self.assertEqual(_normalize_rule_token("E-"), "E'")
+        parsed_rules: list[RuleId] = []
+        _extract_hud_line_rule(
+            "(E.] Eyesight.: the c.ue indicates the dinerence of non-mines it can see Vertica.ly and",
+            parsed_rules,
+        )
+        self.assertEqual(parsed_rules, [RuleId.E_PRIME])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -112,7 +112,7 @@ def _normalize_rule_token(tok: str) -> str:
         return cand
     # Common MV1 prime substitutions (`D'`, `E'`, `T'`, `W'`, `X'`)
     if len(t) == 2 and t[0].upper() in ("D", "E", "T", "W", "X"):
-        if t[1] in ("'", "`", "’", ",", "l", "1", "I", "f", "!"):
+        if t[1] in ("'", "`", "’", ",", ".", "-", ":", ";", "l", "1", "I", "f", "!"):
             return f"{t[0].upper()}'"
     # Common MV1 single-letter substitutions
     if t_up == "R":
@@ -223,7 +223,7 @@ def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
             if RuleId.M not in out_rules:
                 out_rules.append(RuleId.M)
             return False
-        if "mine" in low or "count" in low or "remaining" in low:
+        if ":" not in line or "remaining" in low or "mine count" in low or _MINE_COUNT_RE.search(line):
             return False
         tok = ""
         parts = line.split(" ", 1)
@@ -246,11 +246,14 @@ def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
                 if (
                     tok == "E'"
                     or (m is not None and len(m.group(1).strip()) >= 2)
+                    or len(name_part) >= 9
                     or "vertically" in after
+                    or "vertica" in after
                     or "arrow" in after
                     or "difference" in after
                     or "dirence" in after
                     or "dixerence" in after
+                    or "dinerence" in after
                 )
                 else RuleId.E
             )

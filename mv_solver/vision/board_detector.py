@@ -172,6 +172,19 @@ def _select_best_uniform_run(
     return best
 
 
+def _has_bright_run(row: bytes, lum_thresh: int, min_run: int) -> bool:
+    """Return True if `row` contains at least `min_run` consecutive pixels > `lum_thresh`."""
+    cur = 0
+    for v in row:
+        if v > lum_thresh:
+            cur += 1
+            if cur >= min_run:
+                return True
+        else:
+            cur = 0
+    return False
+
+
 def _line_has_span_coverage(
     data: bytes,
     w: int,
@@ -215,6 +228,7 @@ def _detect_secondary_grid_right(
         return None
 
     min_row_white = max(30, int(pri_ch * 2.2))
+    min_row_run = max(20, min(min_row_white, int(pri_ch * 1.2)))
     thresholds = [lum_thresh]
     lower = max(150, lum_thresh - 30)
     if lower < lum_thresh:
@@ -224,7 +238,10 @@ def _detect_secondary_grid_right(
         h_rows: list[int] = []
         for y in range(y_lo, y_hi):
             row = data[y * w + sec_x_lo : y * w + x_hi]
-            if sum(1 for v in row if v > thresh) >= min_row_white:
+            if (
+                sum(1 for v in row if v > thresh) >= min_row_white
+                and _has_bright_run(row, thresh, min_row_run)
+            ):
                 h_rows.append(y)
         ys_all = _group_centers(h_rows, max_gap=max_gap)
         ys = _select_best_uniform_run(ys_all, min_cells=3, max_cells=10)
@@ -284,6 +301,7 @@ def _detect_secondary_grid_left(
         return None
 
     min_row_white = max(30, int(pri_ch * 2.2))
+    min_row_run = max(20, min(min_row_white, int(pri_ch * 1.2)))
     thresholds = [lum_thresh]
     lower = max(150, lum_thresh - 30)
     if lower < lum_thresh:
@@ -293,7 +311,10 @@ def _detect_secondary_grid_left(
         h_rows: list[int] = []
         for y in range(y_lo, y_hi):
             row = data[y * w + x_lo : y * w + sec_x_hi]
-            if sum(1 for v in row if v > thresh) >= min_row_white:
+            if (
+                sum(1 for v in row if v > thresh) >= min_row_white
+                and _has_bright_run(row, thresh, min_row_run)
+            ):
                 h_rows.append(y)
         ys_all = _group_centers(h_rows, max_gap=max_gap)
         ys = _select_best_uniform_run(ys_all, min_cells=3, max_cells=10)
@@ -347,11 +368,12 @@ def _scan_primary_and_same_height_grids(
     max_gap: int,
     lum_thresh: int,
 ) -> list[GridGeometry]:
+    min_row_run = max(24, min(min_row_white, int(w * 0.08)))
     h_rows: list[int] = []
     for y in range(y_lo, y_hi):
         row = data[y * w + x_lo : y * w + x_hi]
         cnt = sum(1 for v in row if v > lum_thresh)
-        if cnt >= min_row_white:
+        if cnt >= min_row_white and _has_bright_run(row, lum_thresh, min_row_run):
             h_rows.append(y)
 
     y_lines_all = _group_centers(h_rows, max_gap=max_gap)
@@ -410,7 +432,15 @@ def _scan_primary_and_same_height_grids(
         if xs is not None:
             cols = len(xs) - 1
             cell_w = (xs[-1] - xs[0]) / cols
-            if 0.80 <= cell_w / max(1.0, cell_h) <= 1.25:
+            if (
+                0.80 <= cell_w / max(1.0, cell_h) <= 1.25
+                and all(
+                    _line_has_span_coverage(
+                        data, w, h, y, xs[0], xs[-1], lum_thresh, min_frac=0.70
+                    )
+                    for y in y_lines
+                )
+            ):
                 valid_grids.append(
                     GridGeometry(rows=rows, cols=cols, x_lines=xs, y_lines=y_lines)
                 )

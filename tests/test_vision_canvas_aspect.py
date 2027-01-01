@@ -223,6 +223,7 @@ class TestCanvasAspectNormalization(unittest.TestCase):
             ("level-list-unsolved.png", MenuScreenKind.LEVEL_LIST, 61),
             ("grid-unsolved.png", MenuScreenKind.GRID, 143),
             ("mv2-levels0.png", MenuScreenKind.LEVEL_LIST, 81),
+            ("mv2-levels1.png", MenuScreenKind.LEVEL_LIST, 28),
             ("mv2-levels2.png", MenuScreenKind.LEVEL_LIST, 81),
             ("mv2-grid.png", MenuScreenKind.GRID, 209),
         ]

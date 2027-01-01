@@ -1428,6 +1428,175 @@ class TestFullautoMock(unittest.TestCase):
         self.assertEqual(res.sections_completed, 6)
         self.assertEqual(res.sections_failed, 0)
 
+    def test_real_screenshot_mv2_four_column_sidebar_navigation(self) -> None:
+        mv2_l1 = Image.open(UX / "mv2-levels1.png").convert("RGB")
+        mv2_l2 = Image.open(UX / "mv2-levels2.png").convert("RGB")
+        mv2_grid = Image.open(UX / "mv2-grid.png").convert("RGB")
+        finish_im = Image.open(UX / "auto-finish-checkmark.png").convert("RGB")
+        pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
+        reader = ScreenReader()
+        finish_btn = reader.read(finish_im).finish_button
+        assert finish_btn is not None
+        pc_back_btn = reader.read(pc_im).dialog.buttons["Back"]
+
+        m_l1 = detect_menu(mv2_l1)
+        m_l2 = detect_menu(mv2_l2)
+        m_grid = detect_menu(mv2_grid)
+        self.assertEqual(len(m_l1.nav_sections), 18)
+        # 4 distinct columns in mv2-levels1 sidebar:
+        # idx 1 = col 2 (Flag_1, selected), idx 2 = col 3 (Flag_1!),
+        # idx 7 = col 1 (&'!), idx 9 = col 0 (5), idx 10 = col 2 (5+)
+
+        # Paint the 4-column sidebar from mv2-levels1 onto every test page so all 4 columns stay visible
+        sidebar_x0 = min(s.rect.x for s in m_l1.nav_sections) - 8
+        sidebar_strip = mv2_l1.crop((sidebar_x0, 0, mv2_l1.width, mv2_l1.height))
+
+        def _with_4col_sidebar(base_im: Image.Image) -> Image.Image:
+            out = Image.new("RGB", mv2_l1.size, (0, 0, 0))
+            out.paste(base_im.crop((0, 0, min(base_im.width, sidebar_x0), min(base_im.height, mv2_l1.height))), (0, 0))
+            out.paste(sidebar_strip, (sidebar_x0, 0))
+            return out
+
+        def _paint_entries_yellow(
+            base_im: Image.Image,
+            entries: list[MenuEntry],
+            keep_indices: set[int],
+        ) -> Image.Image:
+            out = base_im.copy()
+            px = out.load()
+            assert px is not None
+            for i, e in enumerate(entries):
+                if i in keep_indices or e.status != MenuEntryStatus.ELIGIBLE:
+                    continue
+                r = e.rect
+                cx, cy = r.center
+                half = max(6, min(r.w, r.h) // 6)
+                for y in range(cy - half, cy + half):
+                    for x in range(cx - half, cx + half):
+                        px[x, y] = (230, 230, 0)
+            return out
+
+        def _recolor_4col_nav(
+            base_im: Image.Image,
+            selected_idx: int,
+            yellow_idxs: set[int],
+        ) -> Image.Image:
+            out = base_im.copy()
+            px = out.load()
+            assert px is not None
+            for i, s in enumerate(m_l1.nav_sections):
+                r = s.rect
+                pad = max(3, int(min(r.w, r.h) * 0.10))
+                is_sel = i == selected_idx
+                is_yellow = i in yellow_idxs and s.status != MenuEntryStatus.LOCKED
+                for y in range(r.y + pad, r.y + r.h - pad):
+                    for x in range(r.x + pad, r.x + r.w - pad):
+                        pr, pg, pb = px[x, y]
+                        if pr > 150 and pg > 150:
+                            if is_yellow:
+                                px[x, y] = (230, 230, 0)
+                        elif is_sel:
+                            px[x, y] = (80, 80, 10)
+                        else:
+                            px[x, y] = (0, 0, 0)
+            return out
+
+        l1_elig = next(i for i, e in enumerate(m_l1.entries) if e.status == MenuEntryStatus.ELIGIBLE)
+        l2_elig = next(i for i, e in enumerate(m_l2.entries) if e.status == MenuEntryStatus.ELIGIBLE)
+        grid_elig = next(i for i, e in enumerate(m_grid.entries) if e.status == MenuEntryStatus.ELIGIBLE)
+
+        # Leave one eligible section in each of the 4 columns:
+        # start at idx 1 (col 2: Flag_1) -> idx 2 (col 3: Flag_1!) -> idx 7 (col 1: &'!) -> idx 9 (col 0: 5)
+        # Plus Phase 2 verifies yellow grid navs: idx 10 (col 2: 5+), 12 (6), 14 (7), 16 (8)
+        yellow_nav = {0, 1, 3, 4, 5, 6, 8, 10, 12, 14, 16}
+
+        l2_4c = _with_4col_sidebar(mv2_l2)
+        grid_4c = _with_4col_sidebar(mv2_grid)
+        pages = {
+            1: (mv2_l1, m_l1.entries, {l1_elig}),
+            2: (mv2_l1, m_l1.entries, {l1_elig}),
+            7: (l2_4c, m_l2.entries, {l2_elig}),
+            9: (grid_4c, m_grid.entries, {grid_elig}),
+            10: (grid_4c, m_grid.entries, set()),
+            12: (grid_4c, m_grid.entries, set()),
+            14: (grid_4c, m_grid.entries, set()),
+            16: (grid_4c, m_grid.entries, set()),
+        }
+
+        class _FourColBackend:
+            def __init__(self) -> None:
+                self.current_nav = 1
+                self.phase = "menu"
+                self.remaining = {k: set(v[2]) for k, v in pages.items()}
+                self.nav_visited = [1]
+                self.clicked_entries: list[tuple[int, int]] = []
+                self._cache: dict[tuple[int, frozenset[int]], Image.Image] = {}
+
+            def capture(self) -> Image.Image:
+                if self.phase == "finish":
+                    return finish_im
+                if self.phase == "perfect":
+                    return pc_im
+                key = (self.current_nav, frozenset(self.remaining[self.current_nav]))
+                cached = self._cache.get(key)
+                if cached is not None:
+                    return cached
+                base_im, entries, _ = pages[self.current_nav]
+                painted = _paint_entries_yellow(base_im, entries, self.remaining[self.current_nav])
+                frame = _recolor_4col_nav(painted, self.current_nav, yellow_nav)
+                self._cache[key] = frame
+                return frame
+
+            def click(self, x: int, y: int, button: str) -> None:
+                if button != "left":
+                    return
+                if self.phase == "finish":
+                    if _hit(finish_btn, x, y):
+                        self.phase = "perfect"
+                    return
+                if self.phase == "perfect":
+                    if _hit(pc_back_btn, x, y):
+                        self.phase = "menu"
+                    return
+                for idx, s in enumerate(m_l1.nav_sections):
+                    if _hit(s.rect, x, y) and idx in pages:
+                        self.current_nav = idx
+                        self.nav_visited.append(idx)
+                        return
+                _base_im, entries, _ = pages[self.current_nav]
+                for idx in list(self.remaining[self.current_nav]):
+                    if _hit(entries[idx].rect, x, y):
+                        self.remaining[self.current_nav].remove(idx)
+                        self.clicked_entries.append((self.current_nav, idx))
+                        self.phase = "finish"
+                        return
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _FourColBackend()
+        ctrl = SolverController(backend=backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl.run_fullauto(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+                level_list_target=4,
+            )
+
+        self.assertEqual(res.outcome, "FULLAUTO_DONE")
+        # Navigated across all 4 columns: col 2 (1) -> col 3 (2) -> col 1 (7) -> col 0 (9) -> Phase 2 grid_nav (10, 12, 14, 16)
+        self.assertEqual(backend.nav_visited, [1, 2, 7, 9, 10, 12, 14, 16])
+        self.assertEqual(
+            backend.clicked_entries,
+            [(1, l1_elig), (2, l1_elig), (7, l2_elig), (9, grid_elig)],
+        )
+        self.assertEqual(res.sections_completed, 4)
+        self.assertEqual(res.sections_failed, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

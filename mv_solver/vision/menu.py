@@ -404,7 +404,7 @@ def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEn
 def _is_plus_glyph(glyph: Image.Image, cell_h: int) -> bool:
     """Return True if a segmented foreground crop has the symmetric cross shape of `'+'`."""
     gw, gh = glyph.size
-    if gw < 5 or gh < 5 or gh < cell_h * 0.30:
+    if gw < 4 or gh < 4 or gh < cell_h * 0.22:
         return False
     if not (0.65 <= gw / max(1, gh) <= 1.40):
         return False
@@ -444,7 +444,7 @@ def _is_grid_nav_box(rgb: Image.Image, rect: Rect, status: MenuEntryStatus) -> b
     """Return True if a sidebar navigation box displays a numeric grid label (optionally followed by `'+'` and/or `'!'`)."""
     if status == MenuEntryStatus.LOCKED:
         return False
-    pad = max(3, int(min(rect.w, rect.h) * 0.12))
+    pad = max(2, int(min(rect.w, rect.h) * 0.08))
     x0 = rect.x + pad
     y0 = rect.y + pad
     x1 = rect.x + rect.w - pad
@@ -467,7 +467,7 @@ def _is_grid_nav_box(rgb: Image.Image, rect: Rect, status: MenuEntryStatus) -> b
     while len(digit_boxes) >= 2:
         lx0, ly0, lx1, ly1 = digit_boxes[-1]
         lw, lh = lx1 - lx0, ly1 - ly0
-        if lw / max(1, lh) < 0.45 and lh >= ch * 0.40:
+        if lw / max(1, lh) < 0.45 and lh >= ch * 0.35:
             digit_boxes.pop()
             continue
         if _is_plus_glyph(fg_im.crop((lx0, ly0, lx1, ly1)), ch):
@@ -477,11 +477,11 @@ def _is_grid_nav_box(rgb: Image.Image, rect: Rect, status: MenuEntryStatus) -> b
     if not digit_boxes:
         return False
     for bx0, by0, bx1, by1 in digit_boxes:
-        if (by1 - by0) < ch * 0.40:
+        if (by1 - by0) < ch * 0.35:
             return False
         g = fg_im.crop((bx0, by0, bx1, by1))
         ch_pred, score = recognize_board_glyph(g, allow_radical=False, allow_question=True)
-        if not (ch_pred.isdigit() and score >= 0.65):
+        if not (ch_pred.isdigit() and score >= 0.55):
             return False
     return True
 

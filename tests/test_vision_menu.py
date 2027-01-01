@@ -41,6 +41,7 @@ class TestVisionMenu(unittest.TestCase):
             ("level-list-full.png", 73, 73, 0, 0, 73),
             ("extra-levels.png", 36, 9, 0, 27, 36),
             ("mv2-levels0.png", 81, 42, 0, 39, 81),
+            ("mv2-levels1.png", 28, 5, 1, 22, 28),
             ("mv2-levels2.png", 81, 1, 11, 69, 60),
         ]
         for fname, total, comp, locked, elig, bright_total in cases:
@@ -183,6 +184,7 @@ class TestVisionMenu(unittest.TestCase):
         for fname, expected_kind in [
             ("level-list-unsolved.png", MenuScreenKind.LEVEL_LIST),
             ("grid-unsolved.png", MenuScreenKind.GRID),
+            ("mv2-levels1.png", MenuScreenKind.LEVEL_LIST),
             ("mv2-levels2.png", MenuScreenKind.LEVEL_LIST),
             ("mv2-grid.png", MenuScreenKind.GRID),
         ]:
@@ -211,16 +213,17 @@ class TestVisionMenu(unittest.TestCase):
 
     def test_section_navigation_sidebar_detection(self) -> None:
         cases = [
-            ("level-list-full.png", 14, 5, 2, 7, 0, [6, 7, 8, 9, 10, 12]),
-            ("level-list-unsolved.png", 9, 0, 7, 2, 0, []),
-            ("extra-levels.png", 14, 5, 2, 7, 4, [6, 7, 8, 9, 10, 12]),
-            ("grid-unsolved.png", 14, 5, 2, 7, 7, [6, 7, 8, 9, 10, 12]),
-            ("grid-solved.png", 14, 5, 2, 7, 6, [6, 7, 8, 9, 10, 12]),
-            ("mv2-levels0.png", 14, 0, 1, 13, 0, [8, 9, 10, 12, 13]),
-            ("mv2-levels2.png", 14, 0, 1, 13, 5, [8, 9, 10, 12, 13]),
-            ("mv2-grid.png", 14, 0, 1, 13, 8, [8, 9, 10, 12, 13]),
+            ("level-list-full.png", 14, 5, 2, 7, 0, [6, 7, 8, 9, 10, 12], 2),
+            ("level-list-unsolved.png", 9, 0, 7, 2, 0, [], 2),
+            ("extra-levels.png", 14, 5, 2, 7, 4, [6, 7, 8, 9, 10, 12], 2),
+            ("grid-unsolved.png", 14, 5, 2, 7, 7, [6, 7, 8, 9, 10, 12], 2),
+            ("grid-solved.png", 14, 5, 2, 7, 6, [6, 7, 8, 9, 10, 12], 2),
+            ("mv2-levels0.png", 14, 0, 1, 13, 0, [8, 9, 10, 12, 13], 3),
+            ("mv2-levels1.png", 18, 0, 4, 14, 1, [9, 10, 12, 14, 16], 4),
+            ("mv2-levels2.png", 14, 0, 1, 13, 5, [8, 9, 10, 12, 13], 3),
+            ("mv2-grid.png", 14, 0, 1, 13, 8, [8, 9, 10, 12, 13], 3),
         ]
-        for fname, total, comp, locked, elig, sel_idx, grid_nav_idxs in cases:
+        for fname, total, comp, locked, elig, sel_idx, grid_nav_idxs, exp_cols in cases:
             base = Image.open(UX / fname).convert("RGB")
             for sz in [None, (1920, 1080), (1280, 720), (908, 511)]:
                 im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
@@ -235,8 +238,42 @@ class TestVisionMenu(unittest.TestCase):
                     self.assertEqual(selected_indices, [sel_idx])
                     actual_grid_nav = [i for i, s in enumerate(ms.nav_sections) if s.is_grid_nav]
                     self.assertEqual(actual_grid_nav, grid_nav_idxs)
+                    # Verify distinct sidebar x-columns are all detected
+                    col_centers: list[float] = []
                     for s in ms.nav_sections:
                         self.assertGreaterEqual(s.rect.center[0], im.width * 0.80)
+                        cx = s.norm_center[0]
+                        if not any(abs(cx - prev) < 0.015 for prev in col_centers):
+                            col_centers.append(cx)
+                    self.assertEqual(len(col_centers), exp_cols)
+
+    def test_synthetic_col3_five_plus_bang_grid_nav(self) -> None:
+        base = Image.open(UX / "mv2-levels1.png").convert("RGB")
+        ms = detect_menu(base)
+        r_5plus = ms.nav_sections[10].rect
+        r_bang = ms.nav_sections[3].rect
+        r_slot = ms.nav_sections[11].rect  # 4th-column locked slot next to 5+
+
+        c_5p = base.crop((r_5plus.x + 10, r_5plus.y + 10, r_5plus.x + r_5plus.w - 10, r_5plus.y + r_5plus.h - 10))
+        c_b = base.crop((r_bang.x + 28, r_bang.y + 10, r_bang.x + r_bang.w - 28, r_bang.y + r_bang.h - 10))
+        s5p = c_5p.resize((int(c_5p.width * 0.70), int(c_5p.height * 0.70)), Image.Resampling.LANCZOS)
+        sb = c_b.resize((int(c_b.width * 0.70), int(c_b.height * 0.70)), Image.Resampling.LANCZOS)
+
+        patched = base.copy()
+        draw = ImageDraw.Draw(patched)
+        draw.rectangle((r_slot.x + 5, r_slot.y + 5, r_slot.x + r_slot.w - 5, r_slot.y + r_slot.h - 5), fill=(0, 0, 0))
+        cy = r_slot.y + (r_slot.h - s5p.height) // 2
+        patched.paste(s5p, (r_slot.x + 8, cy))
+        patched.paste(sb, (r_slot.x + 8 + s5p.width + 2, cy))
+
+        for sz in [None, (1920, 1080), (1280, 720), (908, 511)]:
+            im = patched if sz is None else patched.resize(sz, Image.Resampling.LANCZOS)
+            with self.subTest(size=sz or patched.size):
+                m = detect_menu(im)
+                self.assertEqual(len(m.nav_sections), 18)
+                s11 = m.nav_sections[11]
+                self.assertEqual(s11.status, MenuEntryStatus.ELIGIBLE)
+                self.assertTrue(s11.is_grid_nav)
 
     def test_synthetic_locked_cell_in_grid(self) -> None:
         base = Image.open(UX / "grid-unsolved.png").convert("RGB")
@@ -345,6 +382,7 @@ class TestVisionMenu(unittest.TestCase):
             "grid-solved.png",
             "grid-unsolved.png",
             "mv2-levels0.png",
+            "mv2-levels1.png",
             "mv2-levels2.png",
             "mv2-grid.png",
         ]:

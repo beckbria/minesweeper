@@ -255,23 +255,26 @@ class TestCrossover2Plus1Ampersand(unittest.TestCase):
                     colored = [_checker_colored(r, c) for r in range(n_side) for c in range(n_side)]
 
                     k = n_side
+                    val_offset = 1 if mv1_rule == RuleId.E else 0
                     # Build ground-truth cipher matrix (1-to-1 permutation or 2-regular biregular)
                     gt_sec = [0] * (k * k)
-                    digit_to_letters: dict[int, list[int]] = {d: [] for d in range(k)}
+                    digit_to_letters: dict[int, list[int]] = {
+                        row_i + val_offset: [] for row_i in range(k)
+                    }
                     if not caret:
                         perm = list(range(k))
                         rng.shuffle(perm)
-                        for l_col, d in enumerate(perm):
-                            gt_sec[d * k + l_col] = 1
-                            digit_to_letters[d].append(l_col)
+                        for l_col, row_i in enumerate(perm):
+                            gt_sec[row_i * k + l_col] = 1
+                            digit_to_letters[row_i + val_offset].append(l_col)
                     else:
                         p1 = list(range(k))
                         rng.shuffle(p1)
-                        p2 = [(d + 1) % k for d in p1]
+                        p2 = [(row_i + 1) % k for row_i in p1]
                         for l_col in range(k):
-                            for d in (p1[l_col], p2[l_col]):
-                                gt_sec[d * k + l_col] = 1
-                                digit_to_letters[d].append(l_col)
+                            for row_i in (p1[l_col], p2[l_col]):
+                                gt_sec[row_i * k + l_col] = 1
+                                digit_to_letters[row_i + val_offset].append(l_col)
 
                     cells: list[list[Cell]] = []
                     for r in range(n_side):
@@ -341,11 +344,15 @@ class TestCrossover2Plus1Ampersand(unittest.TestCase):
                                     )
                             else:
                                 assert isinstance(val, int)
-                                if 0 <= val < k and rng.random() < 0.85:
+                                if val_offset <= val < val_offset + k and rng.random() < 0.85:
                                     l_col = rng.choice(digit_to_letters[val])
                                     if caret and rng.random() < 0.25:
                                         # Pipe clue: e.g. `val|L` or `d1|d2`
-                                        other_ds = [d for d in range(k) if gt_sec[d * k + l_col] == 1]
+                                        other_ds = [
+                                            row_i + val_offset
+                                            for row_i in range(k)
+                                            if gt_sec[row_i * k + l_col] == 1
+                                        ]
                                         if rng.random() < 0.5:
                                             opts = (str(other_ds[0]), chr(ord("A") + l_col))
                                         else:
@@ -1316,6 +1323,147 @@ class TestCrossover2Plus1Ampersand(unittest.TestCase):
         self.assertIn(("secondary", Action.SECONDARY_LOCK, 0, 0), got3)
         self.assertIn(("secondary", Action.SECONDARY_LOCK, 1, 2), got3)
         self.assertIn(("secondary", Action.SECONDARY_LOCK, 2, 1), got3)
+
+    def test_2e_1e_5x10_10_590_regression_and_ray_gap_propagation(self) -> None:
+        """Regression for `[2E][1E]5x10-10-590`: 1-based cipher rows (`A=1..E=5`) and ray-gap forcing."""
+        cells = [[Cell(row=r, col=c, state=CellState.UNREVEALED) for c in range(5)] for r in range(5)]
+        cells[1][3] = Cell(row=1, col=3, state=CellState.CLUE, clue_letter="B")
+        cells[1][4] = Cell(row=1, col=4, state=CellState.CLUE, clue_letter="D")
+        cells[2][0] = Cell(row=2, col=0, state=CellState.HIDDEN_CLUE)
+        cells[2][2] = Cell(row=2, col=2, state=CellState.CLUE, clue_letter="E")
+        cells[3][2] = Cell(row=3, col=2, state=CellState.CLUE, clue_letter="D")
+        cells[3][3] = Cell(row=3, col=3, state=CellState.CLUE, clue_letter="D")
+        cells[3][4] = Cell(row=3, col=4, state=CellState.HIDDEN_CLUE)
+        cells[4][3] = Cell(row=4, col=3, state=CellState.HIDDEN_CLUE)
+
+        for offset_val in (None, 1):
+            sec = Board(
+                rows=5,
+                cols=5,
+                cells=[
+                    [Cell(row=r, col=c, state=CellState.SECONDARY_UNDECIDED) for c in range(5)]
+                    for r in range(5)
+                ],
+                cipher_row_offset=offset_val,
+            )
+            gs = GameState(
+                status=GameStatus.PLAYING,
+                dialog=DialogInfo(),
+                hud=HudInfo(
+                    rules=[RuleId.E, RuleId.R2E],
+                    total_mines=10,
+                    remaining_mines=10,
+                    remaining_cells=17,
+                    puzzle_id="[2E][1E]5x10-10-590",
+                ),
+                board=Board(rows=5, cols=5, cells=cells),
+                secondary_board=sec,
+            )
+            moves = self.engine.find_forced_moves(gs, find_all=True)
+            got = {(m.board_target, m.action, m.row, m.col) for m in moves}
+
+            # Exact ground-truth forced primary moves (and (0, 3) must NOT be clicked!)
+            self.assertEqual(
+                {(a, r, c) for tgt, a, r, c in got if tgt == "primary"},
+                {
+                    (Action.REVEAL, 2, 4),
+                    (Action.FLAG, 1, 2),
+                    (Action.FLAG, 2, 3),
+                    (Action.FLAG, 4, 2),
+                },
+            )
+            # Exact ground-truth forced secondary moves (D in {4,5} -> rows 0,1,2 rejected; no locks yet)
+            self.assertEqual(
+                {(a, r, c) for tgt, a, r, c in got if tgt == "secondary"},
+                {
+                    (Action.SECONDARY_REJECT, 0, 1),
+                    (Action.SECONDARY_REJECT, 0, 3),
+                    (Action.SECONDARY_REJECT, 0, 4),
+                    (Action.SECONDARY_REJECT, 1, 3),
+                    (Action.SECONDARY_REJECT, 2, 3),
+                    (Action.SECONDARY_REJECT, 2, 4),
+                    (Action.SECONDARY_REJECT, 3, 1),
+                    (Action.SECONDARY_REJECT, 4, 1),
+                    (Action.SECONDARY_REJECT, 4, 4),
+                },
+            )
+            # D at (3,3) must force (2,3)=MINE and D != 1,2,3 purely by unit propagation (0 DFS nodes)
+            by_key = {(m.board_target, m.action, m.row, m.col): m.reason for m in moves}
+            self.assertEqual(
+                by_key[("primary", Action.FLAG, 2, 3)], "Unit/structural propagation"
+            )
+            for row_i in (0, 1, 2):
+                self.assertEqual(
+                    by_key[("secondary", Action.SECONDARY_REJECT, row_i, 3)],
+                    "Unit/bijection propagation",
+                )
+
+        # `[2E^][1E]` pipe clue `5|D` locks row 4 (value 5 with val_offset=1) cleanly
+        caret_cells = [[Cell(row=r, col=c, state=CellState.UNREVEALED) for c in range(5)] for r in range(5)]
+        caret_cells[3][3] = Cell(row=3, col=3, state=CellState.CLUE, clue_options=("5", "D"))
+        caret_cells[3][2] = Cell(row=3, col=2, state=CellState.HIDDEN_CLUE)
+        caret_cells[3][4] = Cell(row=3, col=4, state=CellState.HIDDEN_CLUE)
+        caret_cells[4][3] = Cell(row=4, col=3, state=CellState.HIDDEN_CLUE)
+        caret_cells[1][3] = Cell(row=1, col=3, state=CellState.HIDDEN_CLUE)
+        caret_sec = Board(
+            rows=5,
+            cols=5,
+            cells=[
+                [Cell(row=r, col=c, state=CellState.SECONDARY_UNDECIDED) for c in range(5)]
+                for r in range(5)
+            ],
+        )
+        gs_caret = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.E, RuleId.R2E_CARET], total_mines=10),
+            board=Board(rows=5, cols=5, cells=caret_cells),
+            secondary_board=caret_sec,
+        )
+        caret_moves = self.engine.find_forced_moves(gs_caret, find_all=True)
+        caret_got = {(m.board_target, m.action, m.row, m.col) for m in caret_moves}
+        self.assertIn(("secondary", Action.SECONDARY_LOCK, 4, 3), caret_got)
+        self.assertIn(("primary", Action.FLAG, 2, 3), caret_got)
+
+        # Mixed `[2E][1#]` containing both `[V]` (can be 0) and `[1E]` keeps 0-based rows by default
+        hash_cells = [[Cell(row=r, col=c, state=CellState.UNREVEALED) for c in range(4)] for r in range(4)]
+        # Mines at (0,0), (1,0), (2,0), (3,0), (3,1) -> 5 mines
+        # (0,3) Vanilla = 0 -> A=0 (row 0); (1,2) Eyesight sees (1,2),(1,1),(1,3),(0,2),(2,2),(3,2) wait:
+        # Put mines at (0,1),(1,0),(2,1),(2,2),(2,3) -> (0,3) V=0 (A=0), (0,2) 1E sees (0,2),(0,3),(1,2) = 3 (D=3)
+        hash_cells[0][3] = Cell(row=0, col=3, state=CellState.CLUE, clue_letter="A", cell_rule=RuleId.V, cell_rules=(RuleId.V,))
+        hash_cells[0][2] = Cell(row=0, col=2, state=CellState.CLUE, clue_letter="D", cell_rule=RuleId.E, cell_rules=(RuleId.E,))
+        hash_sec = Board(
+            rows=4,
+            cols=4,
+            cells=[
+                [
+                    Cell(
+                        row=r,
+                        col=c,
+                        state=(
+                            CellState.SECONDARY_LOCKED
+                            if (r, c) in {(0, 0), (3, 3)}
+                            else CellState.SECONDARY_UNDECIDED
+                        ),
+                    )
+                    for c in range(4)
+                ]
+                for r in range(4)
+            ],
+        )
+        gs_hash = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E, RuleId.HASH], total_mines=5),
+            board=Board(rows=4, cols=4, cells=hash_cells),
+            secondary_board=hash_sec,
+        )
+        hash_moves = self.engine.find_forced_moves(gs_hash, find_all=True)
+        hash_got = {(m.board_target, m.action, m.row, m.col) for m in hash_moves}
+        # A=0 at (0,3) forces (1,2) and (1,3) SAFE; D=3 at (0,2) already sees (0,2),(0,3),(1,2)=3 -> (0,1) & (2,2) MINE!
+        self.assertIn(("primary", Action.REVEAL, 1, 2), hash_got)
+        self.assertIn(("primary", Action.FLAG, 0, 1), hash_got)
+        self.assertIn(("primary", Action.FLAG, 2, 2), hash_got)
 
 
 if __name__ == "__main__":

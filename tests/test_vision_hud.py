@@ -242,6 +242,11 @@ class TestVisionHud(unittest.TestCase):
                 [RuleId.E],
             ),
             (
+                "[1 E] Eyesight: the clue indicates the number of non-mines it can see in 4 directions",
+                [],
+                [RuleId.E],
+            ),
+            (
                 "[1E'] Eyesight': the clue indicates the difference between vertically and horizontally seen cells",
                 [],
                 [RuleId.E_PRIME],

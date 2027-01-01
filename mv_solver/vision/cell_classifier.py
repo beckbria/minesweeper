@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 import math
 import re
 
@@ -3535,6 +3536,155 @@ def classify_secondary_cell(
     )
 
 
+def _detect_secondary_row_offset(
+    rgb: Image.Image,
+    grid: GridGeometry,
+    cells: list[list[Cell]],
+) -> int | None:
+    """Infer the row-0 numeric value (`0` for `A=0..`, `1` for `A=1..`, etc.) from dim `X=N` labels."""
+    votes: Counter[int] = Counter()
+    total_votes = 0
+
+    for r in range(grid.rows):
+        for c in range(grid.cols):
+            if cells[r][c].state != CellState.SECONDARY_UNDECIDED:
+                continue
+            rect = grid.cell_rect(r, c)
+            pad_x = max(2, int(rect.w * 0.10))
+            pad_y = max(2, int(rect.h * 0.10))
+            if rect.w >= 40:
+                pad_x = max(pad_x, 3)
+                pad_y = max(pad_y, 3)
+            crop = rgb.crop(
+                (rect.x + pad_x, rect.y + pad_y, rect.x + rect.w - pad_x, rect.y + rect.h - pad_y)
+            ).convert("L")
+            cw, ch = crop.size
+            if cw <= 4 or ch <= 4:
+                continue
+            raw_l = crop.tobytes()
+            ring: list[int] = []
+            for x in range(cw):
+                ring.append(raw_l[x])
+                ring.append(raw_l[(ch - 1) * cw + x])
+            for y in range(ch):
+                ring.append(raw_l[y * cw])
+                ring.append(raw_l[y * cw + cw - 1])
+            ring.sort()
+            bg_lum = ring[len(ring) // 2]
+            peak_lum = max(raw_l)
+            if peak_lum <= bg_lum + 22:
+                continue
+            fg_thresh = max(bg_lum + 22, bg_lum + int((peak_lum - bg_lum) * 0.30))
+
+            # Split foreground into horizontal x-runs (`[letter, '=', digit(s)...]`).
+            runs: list[tuple[int, int, int, int]] = []
+            in_run = False
+            run_x0 = 0
+            for x in range(cw):
+                has_fg = any(raw_l[y * cw + x] > fg_thresh for y in range(ch))
+                if has_fg and not in_run:
+                    run_x0 = x
+                    in_run = True
+                elif not has_fg and in_run:
+                    runs.append((run_x0, x - 1, 0, 0))
+                    in_run = False
+            if in_run:
+                runs.append((run_x0, cw - 1, 0, 0))
+
+            if len(runs) < 3 or len(runs) > 5:
+                continue
+
+            # Measure vertical bounds of each run.
+            sized_runs: list[tuple[int, int, int, int]] = []
+            max_h = 0
+            for x0, x1, _, _ in runs:
+                y0, y1 = ch, -1
+                for y in range(ch):
+                    roff = y * cw
+                    for x in range(x0, x1 + 1):
+                        if raw_l[roff + x] > fg_thresh:
+                            if y < y0:
+                                y0 = y
+                            if y > y1:
+                                y1 = y
+                            break
+                if y1 < y0:
+                    continue
+                rh = y1 - y0 + 1
+                if rh > max_h:
+                    max_h = rh
+                sized_runs.append((x0, x1, y0, y1))
+
+            if len(sized_runs) < 3 or max_h < 6:
+                continue
+
+            # Locate the short `=` sign run between the letter (left) and digit(s) (right).
+            eq_idx = -1
+            for idx_r in range(1, len(sized_runs) - 1):
+                _, _, ry0, ry1 = sized_runs[idx_r]
+                if (ry1 - ry0 + 1) <= max_h * 0.65:
+                    eq_idx = idx_r
+                    break
+            if eq_idx < 1:
+                continue
+            digit_runs = sized_runs[eq_idx + 1 :]
+            if not (1 <= len(digit_runs) <= 2):
+                continue
+
+            digits: list[str] = []
+            ok = True
+            for x0, x1, y0, y1 in digit_runs:
+                rw, rh = x1 - x0 + 1, y1 - y0 + 1
+                if rh < max_h * 0.70:
+                    ok = False
+                    break
+                sub_peak = 0
+                for y in range(y0, y1 + 1):
+                    roff = y * cw
+                    for x in range(x0, x1 + 1):
+                        v = raw_l[roff + x]
+                        if v > sub_peak:
+                            sub_peak = v
+                denom = max(1, sub_peak - bg_lum)
+                buf = bytearray(rw * rh)
+                bi = 0
+                for y in range(y0, y1 + 1):
+                    roff = y * cw
+                    for x in range(x0, x1 + 1):
+                        v = raw_l[roff + x]
+                        if v > fg_thresh:
+                            buf[bi] = min(255, int((v - bg_lum) * 255 / denom))
+                        bi += 1
+                sub_im = Image.frombytes("L", (rw, rh), bytes(buf))
+                ch_d, sc_d = recognize_board_glyph(
+                    sub_im, allow_radical=False, allow_question=False
+                )
+                if not ch_d.isdigit() or sc_d < 0.45:
+                    ok = False
+                    break
+                digits.append(ch_d)
+            if not ok:
+                continue
+
+            val = int("".join(digits))
+            offset = val - r
+            if 0 <= offset <= 16:
+                votes[offset] += 1
+                total_votes += 1
+                best_off, best_cnt = votes.most_common(1)[0]
+                if best_cnt >= 6 and best_cnt / total_votes >= 0.85:
+                    return best_off
+
+    if not votes:
+        return None
+    best_off, best_cnt = votes.most_common(1)[0]
+    if best_cnt >= 2 and best_cnt / total_votes >= 0.65:
+        return best_off
+    if total_votes == 1:
+        return best_off
+    return None
+
+
 def classify_secondary_board(
     im: Image.Image,
     grid: GridGeometry,
@@ -3553,4 +3703,11 @@ def classify_secondary_board(
         ]
         cells.append(row_cells)
 
-    return Board(rows=grid.rows, cols=grid.cols, cells=cells, geometry=grid)
+    row_offset = _detect_secondary_row_offset(rgb, grid, cells) if is_2e else None
+    return Board(
+        rows=grid.rows,
+        cols=grid.cols,
+        cells=cells,
+        geometry=grid,
+        cipher_row_offset=row_offset,
+    )

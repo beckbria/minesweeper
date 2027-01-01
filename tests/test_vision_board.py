@@ -1059,6 +1059,53 @@ class TestVisionBoard(unittest.TestCase):
         )
         self.assertEqual(parsed_rules, [RuleId.E_PRIME])
 
+    def test_secondary_board_cipher_row_offset_detection(self) -> None:
+        """Vision detects `cipher_row_offset` (`0` for `A=0..`, `1` for `A=1..`) from dim secondary labels."""
+        from mv_solver.models import GridGeometry, RuleId
+        from mv_solver.vision.cell_classifier import classify_secondary_board
+        from mv_solver.vision.glyphs import get_glyph_bank
+
+        # 1. Real MV2 screenshots (`A=0..`) report `cipher_row_offset == 0`
+        for fname in ("2e-board.png", "2ecaret-board.png", "2el-board.png", "2u-board.png"):
+            p = Path(__file__).resolve().parent.parent / "rules2" / fname
+            if not p.exists():
+                continue
+            gs = ScreenReader().read(Image.open(p))
+            self.assertIsNotNone(gs.secondary_board, fname)
+            self.assertEqual(gs.secondary_board.cipher_row_offset, 0, fname)
+
+        # 2. Synthetic 5x5 secondary board displaying `A=1..E=5` reports `cipher_row_offset == 1`
+        bank = get_glyph_bank()
+        bmap = {t.char: t for t in bank.hud}
+        bmap.update({t.char: t for t in bank.board})
+        cell_sz = 44
+        im = Image.new("RGB", (5 * cell_sz + 1, 5 * cell_sz + 1), (0, 0, 0))
+        x_lines = [c * cell_sz for c in range(6)]
+        y_lines = [r * cell_sz for r in range(6)]
+        grid = GridGeometry(rows=5, cols=5, x_lines=x_lines, y_lines=y_lines)
+
+        def _paste_dim(ch: str, dst_x: int, dst_y: int, w: int, h: int) -> None:
+            raw = bytes(
+                min(255, max(0, int(round(v * 105)))) for v in bmap[ch].norm_vec
+            )
+            g_im = Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+            im.paste(Image.merge("RGB", (g_im, g_im, g_im)), (dst_x, dst_y))
+
+        for r in range(5):
+            for c in range(5):
+                x0, y0 = c * cell_sz, r * cell_sz
+                # Dim letter, `=` bars, and 1-based digit `r + 1`
+                _paste_dim(chr(ord("A") + c), x0 + 8, y0 + 16, 9, 11)
+                for dx in range(6):
+                    im.putpixel((x0 + 19 + dx, y0 + 19), (95, 95, 95))
+                    im.putpixel((x0 + 19 + dx, y0 + 23), (95, 95, 95))
+                _paste_dim(str(r + 1), x0 + 27, y0 + 16, 8, 11)
+
+        sec_b = classify_secondary_board(im, grid, rules=[RuleId.E, RuleId.R2E])
+        self.assertEqual(sec_b.cipher_row_offset, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

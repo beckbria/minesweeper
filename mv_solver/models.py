@@ -194,6 +194,7 @@ class Board:
     cells: list[list[Cell]]
     geometry: GridGeometry | None = None
     is_checkerboard: bool = False
+    cipher_row_offset: int | None = None
 
     def cell(self, r: int, c: int) -> Cell:
         return self.cells[r][c]

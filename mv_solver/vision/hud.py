@@ -286,7 +286,12 @@ def _extract_hud_line_rule(
                 out_rules.append(RuleId.D)
             return False
         if "eyesight" in name_part:
-            raw_inner = raw_tok[1:] if (len(raw_tok) >= 2 and raw_tok[0] == "1") else raw_tok
+            compact_tok = "".join(raw_tok.split())
+            raw_inner = (
+                compact_tok[1:]
+                if (len(compact_tok) >= 2 and compact_tok[0] == "1")
+                else compact_tok
+            )
             rid = (
                 RuleId.E_PRIME
                 if (

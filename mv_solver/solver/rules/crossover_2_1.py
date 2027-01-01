@@ -35,6 +35,9 @@ from mv_solver.solver.rules.mv1_connectivity import _assign_mask
 from mv_solver.solver.rules.mv1_eyesight import (
     _apply_ray_bounds,
     _build_rays,
+    _convolve_mask,
+    _propagate_four_ray_sum,
+    _ray_achievable_mask,
     _ray_bounds,
     _ray_sight,
 )
@@ -64,6 +67,8 @@ def _parse_encrypted_scalar_cell(
     max_num: int,
     caret: bool,
     label: str,
+    *,
+    val_offset: int = 0,
 ) -> tuple[int, tuple[int, ...], list[tuple[int, int]]]:
     """Decode an encrypted scalar clue cell into `(l_col_or_neg1, fixed_targets, locked_hints)`."""
     if cell.clue_options is not None:
@@ -98,11 +103,12 @@ def _parse_encrypted_scalar_cell(
             li = letters[0]
             hints: list[tuple[int, int]] = []
             for dv in digits:
-                if not (0 <= dv < k):
+                row_i = dv - val_offset
+                if not (0 <= row_i < k):
                     raise UnsatisfiableBoardError(
-                        f"{label} locked digit {dv} at ({r}, {c}) out of range for k={k}"
+                        f"{label} locked digit {dv} at ({r}, {c}) out of range for k={k} (offset={val_offset})"
                     )
-                hints.append((dv, li))
+                hints.append((row_i, li))
             return li, (), hints
         raise UnsatisfiableBoardError(
             f"{label} pipe clue {cell.clue_options!r} at ({r}, {c}) unsupported"
@@ -2063,6 +2069,7 @@ class EncryptedMV1EyesightConstraint(RuleConstraint):
         mv1_rule: RuleId,
         *,
         caret: bool = False,
+        val_offset: int | None = None,
     ) -> None:
         if mv1_rule not in (RuleId.E, RuleId.E_PRIME):
             raise UnsatisfiableBoardError(
@@ -2075,6 +2082,16 @@ class EncryptedMV1EyesightConstraint(RuleConstraint):
         self.mv1_rule = mv1_rule
         self.caret = caret
         self.k = _sec_cipher_k(game_state, caret, f"[{self.rule_id.value}][1{mv1_rule.value}]")
+        if val_offset is not None:
+            self.val_offset = val_offset
+        elif (
+            game_state.secondary_board is not None
+            and game_state.secondary_board.cipher_row_offset is not None
+        ):
+            self.val_offset = game_state.secondary_board.cipher_row_offset
+        else:
+            # Standalone [2E]/[2E^]+[1E] encodes 1..k (Eyesight includes self, so min clue is 1).
+            self.val_offset = 1 if mv1_rule == RuleId.E else 0
         self._last_branch_slack = 0
 
         rows, cols = board.rows, board.cols
@@ -2104,6 +2121,7 @@ class EncryptedMV1EyesightConstraint(RuleConstraint):
                     max_num,
                     caret,
                     f"[{self.rule_id.value}][1{mv1_rule.value}]",
+                    val_offset=self.val_offset,
                 )
                 self.locked_hints.extend(hints)
                 if l_col >= 0:
@@ -2114,6 +2132,7 @@ class EncryptedMV1EyesightConstraint(RuleConstraint):
     def propagate(self, state: SolverState) -> bool:
         k = self.k
         caret = self.caret
+        val_offset = self.val_offset
         sec = state.sec_vals
 
         prev_mark = state.mark()
@@ -2137,43 +2156,45 @@ class EncryptedMV1EyesightConstraint(RuleConstraint):
         is_prime = self.mv1_rule == RuleId.E_PRIME
 
         for rays, l_col, fixed_t, cdir in self.entries:
-            bounds = [_ray_bounds(vals, ray) for ray in rays]
             if not is_prime:
-                sum_min = sum(b[0] for b in bounds)
-                sum_max = sum(b[1] for b in bounds)
-                lo_fe = 1 + sum_min
-                hi_fe = 1 + sum_max
+                m0 = _ray_achievable_mask(vals, rays[0])
+                m1 = _ray_achievable_mask(vals, rays[1])
+                m2 = _ray_achievable_mask(vals, rays[2])
+                m3 = _ray_achievable_mask(vals, rays[3])
+                m01 = _convolve_mask(m0, m1)
+                m23 = _convolve_mask(m2, m3)
+                total_m = _convolve_mask(m01, m23)
 
-                cands: list[int] = []
+                allowed_ray_sum = 0
                 dmask = 0
                 if l_col < 0:
-                    cands = [d for d in fixed_t if lo_fe <= d <= hi_fe]
+                    for d_val in fixed_t:
+                        if d_val >= 1 and ((total_m >> (d_val - 1)) & 1):
+                            allowed_ray_sum |= 1 << (d_val - 1)
                 else:
-                    for d in range(k):
-                        sidx = d * k + l_col
-                        if lo_fe <= d <= hi_fe:
+                    for row_i in range(k):
+                        d_val = row_i + val_offset
+                        sidx = row_i * k + l_col
+                        if d_val >= 1 and ((total_m >> (d_val - 1)) & 1):
                             if sec[sidx] != SAFE:
-                                cands.append(d)
-                                dmask |= 1 << d
+                                allowed_ray_sum |= 1 << (d_val - 1)
+                                dmask |= 1 << row_i
                         elif not caret:
                             if sec[sidx] == MINE:
                                 return False
                             if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, SAFE):
                                 return False
-                if not cands:
+                if not allowed_ray_sum:
                     return False
                 if caret and l_col >= 0:
                     by_letter.setdefault(l_col, []).append(dmask)
 
-                t_lo = cands[0] - 1
-                t_hi = cands[-1] - 1
-                for d_i in range(4):
-                    mn_d, mx_d = bounds[d_i]
-                    lo_d = max(mn_d, t_lo - (sum_max - mx_d))
-                    hi_d = min(mx_d, t_hi - (sum_min - mn_d))
-                    if not _apply_ray_bounds(state, rays[d_i], lo_d, hi_d):
-                        return False
+                if not _propagate_four_ray_sum(
+                    state, rays, (m0, m1, m2, m3), m01, m23, allowed_ray_sum
+                ):
+                    return False
             else:
+                bounds = [_ray_bounds(vals, ray) for ray in rays]
                 (mn_u, mx_u), (mn_d, mx_d), (mn_l, mx_l), (mn_r, mx_r) = bounds
                 mn_v, mx_v = mn_u + mn_d, mx_u + mx_d
                 mn_h, mx_h = mn_l + mn_r, mx_l + mx_r
@@ -2193,12 +2214,13 @@ class EncryptedMV1EyesightConstraint(RuleConstraint):
                 if l_col < 0:
                     cands_m = [d for d in fixed_t if mag_lo <= d <= mag_hi]
                 else:
-                    for d in range(k):
-                        sidx = d * k + l_col
-                        if mag_lo <= d <= mag_hi:
+                    for row_i in range(k):
+                        d_val = row_i + val_offset
+                        sidx = row_i * k + l_col
+                        if mag_lo <= d_val <= mag_hi:
                             if sec[sidx] != SAFE:
-                                cands_m.append(d)
-                                dmask |= 1 << d
+                                cands_m.append(d_val)
+                                dmask |= 1 << row_i
                         elif not caret:
                             if sec[sidx] == MINE:
                                 return False
@@ -2239,6 +2261,7 @@ class EncryptedMV1EyesightConstraint(RuleConstraint):
 
     def check_complete(self, state: SolverState) -> bool:
         k = self.k
+        val_offset = self.val_offset
         if self.caret:
             if not check_biregular2_complete(state, k):
                 return False
@@ -2270,7 +2293,8 @@ class EncryptedMV1EyesightConstraint(RuleConstraint):
                 if actual not in fixed_t:
                     return False
             else:
-                if not (0 <= actual < k) or sec[actual * k + l_col] != MINE:
+                row_i = actual - val_offset
+                if not (0 <= row_i < k) or sec[row_i * k + l_col] != MINE:
                     return False
         return True
 
@@ -2390,44 +2414,48 @@ class LiarMV1EyesightConstraint(RuleConstraint):
         is_prime = self.mv1_rule == RuleId.E_PRIME
 
         for idx, rays, target in self.entries:
-            bounds = [_ray_bounds(vals, ray) for ray in rays]
             sv = sec[idx]
             if not is_prime:
-                sum_min = sum(b[0] for b in bounds)
-                sum_max = sum(b[1] for b in bounds)
-                t_ok = target >= 0 and sum_min <= target <= sum_max
-                l_cands = [t for t in (target - 1, target + 1) if t >= 0 and sum_min <= t <= sum_max]
-                l_ok = bool(l_cands)
+                m0 = _ray_achievable_mask(vals, rays[0])
+                m1 = _ray_achievable_mask(vals, rays[1])
+                m2 = _ray_achievable_mask(vals, rays[2])
+                m3 = _ray_achievable_mask(vals, rays[3])
+                m01 = _convolve_mask(m0, m1)
+                m23 = _convolve_mask(m2, m3)
+                total_m = _convolve_mask(m01, m23)
+                t_mask = (1 << target) if (target >= 0 and ((total_m >> target) & 1)) else 0
+                l_mask = 0
+                for t in (target - 1, target + 1):
+                    if t >= 0 and ((total_m >> t) & 1):
+                        l_mask |= 1 << t
 
                 if sv == truth_val:
-                    if not t_ok:
+                    if not t_mask:
                         return False
-                    t_lo = t_hi = target
+                    allowed_sum = t_mask
                 elif sv == liar_val:
-                    if not l_ok:
+                    if not l_mask:
                         return False
-                    t_lo, t_hi = l_cands[0], l_cands[-1]
+                    allowed_sum = l_mask
                 else:
-                    if not t_ok and not l_ok:
+                    if not t_mask and not l_mask:
                         return False
-                    if not t_ok:
+                    if not t_mask:
                         if not state.assign_sec(idx, liar_val):
                             return False
                         return True
-                    if not l_ok:
+                    if not l_mask:
                         if not state.assign_sec(idx, truth_val):
                             return False
                         return True
-                    t_lo = min(target, l_cands[0])
-                    t_hi = max(target, l_cands[-1])
+                    allowed_sum = t_mask | l_mask
 
-                for d_i in range(4):
-                    mn_d, mx_d = bounds[d_i]
-                    lo_d = max(mn_d, t_lo - (sum_max - mx_d))
-                    hi_d = min(mx_d, t_hi - (sum_min - mn_d))
-                    if not _apply_ray_bounds(state, rays[d_i], lo_d, hi_d):
-                        return False
+                if not _propagate_four_ray_sum(
+                    state, rays, (m0, m1, m2, m3), m01, m23, allowed_sum
+                ):
+                    return False
             else:
+                bounds = [_ray_bounds(vals, ray) for ray in rays]
                 (mn_u, mx_u), (mn_d, mx_d), (mn_l, mx_l), (mn_r, mx_r) = bounds
                 mn_v, mx_v = mn_u + mn_d, mx_u + mx_d
                 mn_h, mx_h = mn_l + mn_r, mx_l + mx_r

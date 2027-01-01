@@ -1005,7 +1005,9 @@ def _build_mixed_hash_constraints(
         mv1_coords.items(), key=lambda kv: tuple(sorted(x.value for x in kv[0]))
     ):
         sub_gs = _filter_board_clues(game_state, coords)
-        cons = _build_single_crossover_2_1_constraint(sub_gs, mv2_sec, rset)
+        cons = _build_single_crossover_2_1_constraint(
+            sub_gs, mv2_sec, rset, default_e_offset=0
+        )
         if cons is None:
             bad = "".join(sorted(x.value for x in rset))
             raise UnsupportedRuleError(
@@ -1228,6 +1230,7 @@ def _build_single_crossover_2_1_constraint(
     mv1_set: frozenset[RuleId],
     *,
     use_modulo: bool = False,
+    default_e_offset: int | None = None,
 ) -> RuleConstraint | None:
     """Build a single constraint pairing one MV2 secondary clue rule with MV1 clue rule(s)."""
     is_e = mv2_sec in (RuleId.R2E, RuleId.R2E_CARET)
@@ -1293,7 +1296,15 @@ def _build_single_crossover_2_1_constraint(
             return None
         if base in (RuleId.E, RuleId.E_PRIME):
             if is_e:
-                return EncryptedMV1EyesightConstraint(game_state, base, caret=caret)
+                sec_b = game_state.secondary_board
+                e_off = (
+                    sec_b.cipher_row_offset
+                    if (sec_b is not None and sec_b.cipher_row_offset is not None)
+                    else (default_e_offset if base == RuleId.E else None)
+                )
+                return EncryptedMV1EyesightConstraint(
+                    game_state, base, caret=caret, val_offset=e_off
+                )
             if is_l:
                 return LiarMV1EyesightConstraint(game_state, base, liar_prime=liar_prime)
             return None
@@ -1407,7 +1418,9 @@ def _build_crossover_2_1_clue_constraints(
             by_rset.items(), key=lambda kv: tuple(sorted(r.value for r in kv[0]))
         ):
             sub_gs = _filter_board_clues(game_state, coords)
-            cons = _build_single_crossover_2_1_constraint(sub_gs, mv2_sec, rset)
+            cons = _build_single_crossover_2_1_constraint(
+                sub_gs, mv2_sec, rset, default_e_offset=0
+            )
             if cons is None:
                 bad = "".join(sorted(r.value for r in rset))
                 raise UnsupportedRuleError(

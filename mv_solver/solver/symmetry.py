@@ -149,6 +149,7 @@ def _cells_equivalent(a: Cell, b: Cell, *, swap_axes: bool = False) -> bool:
         and a.clue_letter == b.clue_letter
         and a.liar_marked == b.liar_marked
         and a.wall_lengths == b.wall_lengths
+        and a.wall_tokens == b.wall_tokens
         and a_dir == b.clue_dir
         and a.effective_cell_rules == b.effective_cell_rules
         and a.raw_text.endswith("?") == b.raw_text.endswith("?")

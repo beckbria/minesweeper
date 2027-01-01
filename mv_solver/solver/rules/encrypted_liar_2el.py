@@ -84,6 +84,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
         use_deviation_prime: bool = False,
         use_modulo: bool = False,
         shared_secondary: bool = False,
+        shape_rule: RuleId | None = None,
     ) -> None:
         self.rule_id = RuleId.R2E_CARET if caret else RuleId.R2E
         self.caret = caret
@@ -92,6 +93,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
         self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
         self.shared_secondary = shared_secondary
+        self.shape_rule = shape_rule
         if use_modulo:
             self.branch_priority_penalty = 3
 
@@ -147,7 +149,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
                     continue
                 idx = r * self.k_l + c
                 scope = _clue_scope(
-                    self.k_l, self.k_l, r, c, use_deviation, use_deviation_prime
+                    self.k_l, self.k_l, r, c, use_deviation, use_deviation_prime, shape_rule=shape_rule
                 )
                 smask = sum(1 << nb for nb in scope)
                 if cell.clue_options is not None:

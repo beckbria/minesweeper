@@ -34,6 +34,7 @@ class Liar2LConstraint(RuleConstraint):
         use_deviation: bool = False,
         use_deviation_prime: bool = False,
         use_modulo: bool = False,
+        shape_rule: RuleId | None = None,
     ) -> None:
         self.liar_prime = liar_prime
         self.rule_id = RuleId.R2L_PRIME if liar_prime else RuleId.R2L
@@ -48,10 +49,11 @@ class Liar2LConstraint(RuleConstraint):
         self.use_deviation = use_deviation
         self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
+        self.shape_rule = shape_rule
         self.clues: list[tuple[int, int, list[int]]] = []
         clue_rows: set[int] = set()
         clue_cols: set[int] = set()
-        max_clue = 3 if use_modulo else 8
+        max_clue = 3 if use_modulo else 9
         for r in range(self.k):
             for c in range(self.k):
                 cell = board.cell(r, c)
@@ -61,7 +63,9 @@ class Liar2LConstraint(RuleConstraint):
                     raise UnsatisfiableBoardError(
                         f"Liar [2L] clue at ({r}, {c}) invalid value {cell.clue_value!r}"
                     )
-                scope = _clue_scope(self.k, self.k, r, c, use_deviation, use_deviation_prime)
+                scope = _clue_scope(
+                    self.k, self.k, r, c, use_deviation, use_deviation_prime, shape_rule=shape_rule
+                )
                 self.clues.append((r * self.k + c, cell.clue_value, scope))
                 clue_rows.add(r)
                 clue_cols.add(c)

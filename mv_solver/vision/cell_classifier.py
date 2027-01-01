@@ -520,6 +520,133 @@ def _parse_wall_clue(fg_tight: Image.Image) -> tuple[int, ...] | None:
     return wt
 
 
+def _parse_encrypted_wall_clue(
+    fg_tight: Image.Image, max_letters: int
+) -> tuple[str, ...] | None:
+    """Parse an encrypted `[2E]`/`[2E^]` + `[1W]` Wall clue (1..2 rows, 1..4 letters/digits)."""
+    fh = fg_tight.size[1]
+    row_spans = find_text_lines(
+        fg_tight, thresh=55, min_line_height=max(4, int(fh * 0.16))
+    )
+    if not (1 <= len(row_spans) <= 2):
+        return None
+    tokens: list[str] = []
+    for ry0, ry1 in row_spans:
+        row_im = fg_tight.crop((0, ry0, fg_tight.size[0], ry1))
+        parsed_row: list[str] | None = None
+        for split_th in (65, 90, 115, 140):
+            boxes = segment_text_line(
+                row_im, thresh=50, do_strip=False, split_thresh=split_th
+            )
+            if not (1 <= len(boxes) <= 3):
+                continue
+            cand: list[str] = []
+            ok = True
+            for box in boxes:
+                ch, sc = recognize_board_encrypted_glyph(
+                    row_im.crop(box),
+                    max_letters=max_letters,
+                    allow_all_digits=True,
+                )
+                if not ch or sc <= 0.35:
+                    ok = False
+                    break
+                if ch.isdigit() and int(ch) > 8:
+                    ok = False
+                    break
+                cand.append(ch)
+            if ok and cand:
+                parsed_row = cand
+                break
+        if parsed_row is None:
+            return None
+        tokens.extend(parsed_row)
+    if not (1 <= len(tokens) <= 4):
+        return None
+    if len(tokens) > 1 and any(t == "0" for t in tokens):
+        return None
+    if all(t.isdigit() for t in tokens):
+        wt = tuple(sorted(int(t) for t in tokens))
+        if wt not in VALID_WALL_TUPLES:
+            return None
+        return tuple(str(d) for d in wt)
+    return tuple(tokens)
+
+
+def _parse_encrypted_eyesight_prime_clue(
+    fg_tight: Image.Image, max_diff: int, max_letters: int
+) -> tuple[int | None, str | None, str | None] | None:
+    """Parse `[2E]`/`[2E^]` + `[1E']` Eyesight' clue: `(val_or_None, letter_or_None, 'H'|'V'|None)`."""
+    fw, fh = fg_tight.size
+    peak = max(fg_tight.tobytes(), default=0)
+    if peak < 35:
+        return None
+    line_th = min(55, max(20, int(peak * 0.35)))
+    crop_th = min(35, line_th)
+    v_lines = find_text_lines(
+        fg_tight, thresh=line_th, min_line_height=max(4, int(fh * 0.15))
+    )
+    if len(v_lines) == 2:
+        top_im = _crop_tight_fg(
+            fg_tight.crop((0, v_lines[0][0], fw, v_lines[0][1])), thresh=crop_th
+        )
+        bot_im = _crop_tight_fg(
+            fg_tight.crop((0, v_lines[1][0], fw, v_lines[1][1])), thresh=crop_th
+        )
+        if top_im is not None and bot_im is not None and (
+            top_im.size[0] / max(1, top_im.size[1]) > 1.25
+        ):
+            ch, sc = recognize_board_encrypted_glyph(
+                bot_im, max_letters=max_letters, allow_all_digits=True
+            )
+            if ch and sc > 0.35:
+                if ch.isdigit():
+                    d = int(ch)
+                    if 1 <= d <= max_diff:
+                        return (d, None, "H")
+                else:
+                    return (None, ch, "H")
+    split_ths = sorted(
+        {min(st, max(line_th, int(peak * 0.45))) for st in (65, 95, 120)}
+        | {65, 95, 120}
+    )
+    for split_th in split_ths:
+        if split_th >= peak:
+            continue
+        boxes = segment_text_line(
+            fg_tight, thresh=line_th, do_strip=False, split_thresh=split_th
+        )
+        if len(boxes) == 2:
+            b0, b1 = boxes[0], boxes[1]
+            lw = b0[2] - b0[0]
+            lh = b0[3] - b0[1]
+            if lw / max(1, lh) >= 0.85:
+                continue
+            b1_im = _crop_tight_fg(fg_tight.crop(b1), thresh=crop_th)
+            if b1_im is None:
+                continue
+            ch, sc = recognize_board_encrypted_glyph(
+                b1_im, max_letters=max_letters, allow_all_digits=True
+            )
+            if ch and sc > 0.35:
+                if ch.isdigit():
+                    d = int(ch)
+                    if 1 <= d <= max_diff:
+                        return (d, None, "V")
+                else:
+                    return (None, ch, "V")
+    if len(v_lines) == 1:
+        ch, sc = recognize_board_encrypted_glyph(
+            fg_tight, max_letters=max_letters, allow_all_digits=False
+        )
+        if ch and sc > 0.40:
+            if ch == "0":
+                return (0, None, None)
+            if ch.isalpha():
+                return (None, ch, None)
+    return None
+
+
 def _is_unannotated_hash_wall_1111(fg_tight: Image.Image) -> bool:
     """Return True if a `[#]` cell foreground is an unannotated 2x2 `1 1 / 1 1` `[W]` clue."""
     fw, fh = fg_tight.size
@@ -2099,9 +2226,455 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
-    # Rule [2E] / [2E^] Encrypted (optionally combined with [2L] / [2L'] Liar and/or [2A] Area):
+    # MV1 Rule [#] / [#'] Hashtag (standalone or combined with [2E]/[2E^] or [2L]/[2L']):
+    # per-cell rule tag(s) in bottom-right corner
+    if is_hash:
+        # Special case: a 4-segment [W] Wall clue (`1 1` / `1 1`) fills the cell
+        # in a 2x2 layout and may omit its bottom-right `W` annotation.
+        if not is_2e and not is_2l and _is_unannotated_hash_wall_1111(fg_tight):
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.CLUE,
+                wall_lengths=(1, 1, 1, 1),
+                cell_rule=RuleId.W,
+                cell_rules=(RuleId.W,),
+                raw_text="1 1 1 1_W",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        # Special case: arrowed [E'] Eyesight' clues (`↔d` / `↕d`) omit their
+        # bottom-right `E'` annotation in `[#]` / `[#']` (and `[+#]` / `[+#']`).
+        if not is_2e and not is_2l:
+            ep_res = _parse_eyesight_prime_clue(
+                fg_tight, max_diff=max(grid.rows, grid.cols) * 2, require_arrow=True
+            )
+            if ep_res is not None:
+                val, cdir = ep_res
+                prefix = "↕" if cdir == "V" else "↔"
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=val,
+                    clue_dir=cdir,
+                    cell_rule=RuleId.E_PRIME,
+                    cell_rules=(RuleId.E_PRIME,),
+                    raw_text=f"{prefix}{val}_E'",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+        corner_x0, corner_y0 = int(cw * 0.65), int(ch * 0.75)
+        corner_px = sum(
+            1
+            for y in range(corner_y0, ch)
+            for x in range(corner_x0, cw)
+            if fg_bytes[y * cw + x] > 30
+        )
+        if corner_px < max(8, int(cw * ch * 0.005)):
+            ch_q, score_q = recognize_board_glyph(fg_tight, allow_question=True)
+            if ch_q == "?" and score_q > 0.35:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.HIDDEN_CLUE,
+                    raw_text="?",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text=ch_q,
+                colored=colored,
+                dimmed=dimmed,
+            )
+
+        sup_detected = ""
+        work_full = fg_full
+        if is_2l:
+            sup_crop, main_no_sup = _extract_2l_superscript_and_main(fg_full)
+            if sup_crop is not None and main_no_sup is not None:
+                cand_sup = _classify_2l_superscript(sup_crop)
+                if cand_sup in ("±", "?"):
+                    sup_detected = cand_sup
+                    sup_full_bytes = bytearray(fg_bytes)
+                    sx0_sup = int(cw * 0.68)
+                    sy1_sup = min(ch, max(int(ch * 0.22) + 2, int(ch * 0.35)))
+                    for gy in range(sy1_sup):
+                        roff = gy * cw
+                        for gx in range(sx0_sup, cw):
+                            sup_full_bytes[roff + gx] = 0
+                    work_full = Image.frombytes("L", (cw, ch), bytes(sup_full_bytes))
+
+        sub_crop, main_tight = _extract_hash_subscript_and_main(work_full)
+        if sub_crop is None or main_tight is None:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text="hash_split_fail",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        cell_rules, sub_label = _parse_hash_subscript_rules(sub_crop)
+        if not cell_rules:
+            return Cell(
+                row=r,
+                col=c,
+                state=CellState.UNKNOWN,
+                raw_text=f"sub:{sub_label}",
+                colored=colored,
+                dimmed=dimmed,
+            )
+        single_rule = cell_rules[0] if len(cell_rules) == 1 else None
+        rule_set = set(cell_rules)
+        liar_marked = sup_detected == "±"
+        if RuleId.W in rule_set:
+            if is_2e:
+                wtoks = _parse_encrypted_wall_clue(main_tight, max_letters=max_letters)
+                if wtoks is not None:
+                    wlen = (
+                        tuple(sorted(int(t) for t in wtoks))
+                        if all(t.isdigit() for t in wtoks)
+                        else None
+                    )
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        wall_lengths=wlen,
+                        wall_tokens=wtoks,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{' '.join(wtoks)}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+            else:
+                wt = _parse_wall_clue(main_tight)
+                if wt is not None:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        wall_lengths=wt,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{' '.join(str(d) for d in wt)}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+        elif RuleId.E_PRIME in rule_set:
+            if is_2e:
+                ep_e = _parse_encrypted_eyesight_prime_clue(
+                    main_tight,
+                    max_diff=max(grid.rows, grid.cols) * 2,
+                    max_letters=max_letters,
+                )
+                if ep_e is not None:
+                    ev, el, cdir = ep_e
+                    prefix = "↕" if cdir == "V" else ("↔" if cdir == "H" else "")
+                    tok_s = str(ev) if ev is not None else (el or "")
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_value=ev,
+                        clue_letter=el,
+                        clue_dir=cdir,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{prefix}{tok_s}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+            else:
+                res = _parse_eyesight_prime_clue(
+                    main_tight, max_diff=max(grid.rows, grid.cols) * 2
+                )
+                if res is not None:
+                    val, cdir = res
+                    prefix = "↕" if cdir == "V" else ("↔" if cdir == "H" else "")
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_value=val,
+                        clue_dir=cdir,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{prefix}{val}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+        elif is_2e:
+            allow_md = RuleId.E in rule_set or RuleId.M in rule_set
+            if is_2e_caret:
+                pipe_toks = _parse_2ecaret_pipe_clue(
+                    main_tight, max_letters=max_letters, allow_multi_digit=allow_md
+                )
+                if pipe_toks is not None:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_options=pipe_toks,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{pipe_toks[0]}|{pipe_toks[1]}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+            if allow_md:
+                val = _parse_multi_digit_clue(
+                    main_tight, max_val=20 if RuleId.M in rule_set else grid.rows + grid.cols
+                )
+                if val is not None and val >= 10:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_value=val,
+                        cell_rule=single_rule,
+                        cell_rules=cell_rules,
+                        raw_text=f"{val}{sup_detected}_{sub_label}",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+            ch_e, sc_e = recognize_board_encrypted_glyph(
+                main_tight, max_letters=max_letters, allow_all_digits=True
+            )
+            if ch_e and sc_e > 0.35:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=int(ch_e) if ch_e.isdigit() else None,
+                    clue_letter=None if ch_e.isdigit() else ch_e,
+                    cell_rule=single_rule,
+                    cell_rules=cell_rules,
+                    raw_text=f"{ch_e}{sup_detected}_{sub_label}",
+                    colored=colored,
+                    dimmed=dimmed,
+                    liar_marked=liar_marked,
+                )
+        elif RuleId.E in rule_set:
+            val = _parse_multi_digit_clue(main_tight, max_val=grid.rows + grid.cols)
+            if val is not None:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=val,
+                    cell_rule=single_rule,
+                    cell_rules=cell_rules,
+                    raw_text=f"{val}{sup_detected}_{sub_label}",
+                    colored=colored,
+                    dimmed=dimmed,
+                    liar_marked=liar_marked,
+                )
+        elif RuleId.M in rule_set:
+            val = _parse_multi_digit_clue(main_tight, max_val=20)
+            if val is not None:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=val,
+                    cell_rule=single_rule,
+                    cell_rules=cell_rules,
+                    raw_text=f"{val}{sup_detected}_{sub_label}",
+                    colored=colored,
+                    dimmed=dimmed,
+                    liar_marked=liar_marked,
+                )
+        else:
+            val = _parse_single_digit_clue(main_tight)
+            if val is not None:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=val,
+                    cell_rule=single_rule,
+                    cell_rules=cell_rules,
+                    raw_text=f"{val}{sup_detected}_{sub_label}",
+                    colored=colored,
+                    dimmed=dimmed,
+                    liar_marked=liar_marked,
+                )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text=f"main_{sub_label}",
+            colored=colored,
+            dimmed=dimmed,
+        )
+
+    # Combined MV1 [W] Wall with MV2 [2E]/[2E^] or [2L]/[2L']
+    if RuleId.W in rules and (is_2e or is_2l):
+        sup_detected = ""
+        work_tight = fg_tight
+        if is_2l:
+            sup_crop, main_no_sup = _extract_2l_superscript_and_main(fg_full)
+            if sup_crop is not None and main_no_sup is not None:
+                cand_sup = _classify_2l_superscript(sup_crop)
+                if cand_sup in ("±", "?"):
+                    sup_detected = cand_sup
+                    work_tight = main_no_sup
+        if not sup_detected:
+            ch_q, score_q = recognize_board_glyph(fg_tight, allow_question=True)
+            if ch_q == "?" and score_q > 0.35:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.HIDDEN_CLUE,
+                    raw_text="?",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+        if is_2e:
+            wtoks = _parse_encrypted_wall_clue(work_tight, max_letters=max_letters)
+            if wtoks is not None:
+                wlen = (
+                    tuple(sorted(int(t) for t in wtoks))
+                    if all(t.isdigit() for t in wtoks)
+                    else None
+                )
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    wall_lengths=wlen,
+                    wall_tokens=wtoks,
+                    raw_text=f"{' '.join(wtoks)}{sup_detected}",
+                    colored=colored,
+                    dimmed=dimmed,
+                    liar_marked=(sup_detected == "±"),
+                )
+        else:
+            wt = _parse_wall_clue(work_tight)
+            if wt is not None:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    wall_lengths=wt,
+                    raw_text=f"{' '.join(str(d) for d in wt)}{sup_detected}",
+                    colored=colored,
+                    dimmed=dimmed,
+                    liar_marked=(sup_detected == "±"),
+                )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text="",
+            colored=colored,
+            dimmed=dimmed,
+        )
+
+    # Combined MV1 [E'] Eyesight' with MV2 [2E]/[2E^] or [2L]/[2L']
+    if RuleId.E_PRIME in rules and (is_2e or is_2l):
+        sup_detected = ""
+        work_tight = fg_tight
+        if is_2l:
+            sup_crop, main_no_sup = _extract_2l_superscript_and_main(fg_full)
+            if sup_crop is not None and main_no_sup is not None:
+                cand_sup = _classify_2l_superscript(sup_crop)
+                if cand_sup in ("±", "?"):
+                    sup_detected = cand_sup
+                    work_tight = main_no_sup
+        if is_2e:
+            ep_e = _parse_encrypted_eyesight_prime_clue(
+                work_tight,
+                max_diff=max(grid.rows, grid.cols) * 2,
+                max_letters=max_letters,
+            )
+            if ep_e is not None:
+                ev, el, cdir = ep_e
+                prefix = "↕" if cdir == "V" else ("↔" if cdir == "H" else "")
+                tok_s = str(ev) if ev is not None else (el or "")
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=ev,
+                    clue_letter=el,
+                    clue_dir=cdir,
+                    raw_text=f"{prefix}{tok_s}{sup_detected}",
+                    colored=colored,
+                    dimmed=dimmed,
+                    liar_marked=(sup_detected == "±"),
+                )
+        else:
+            ep_l = _parse_eyesight_prime_clue(
+                work_tight, max_diff=max(grid.rows, grid.cols) * 2
+            )
+            if ep_l is not None:
+                ev, cdir = ep_l
+                prefix = "↕" if cdir == "V" else ("↔" if cdir == "H" else "")
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.CLUE,
+                    clue_value=ev,
+                    clue_dir=cdir,
+                    raw_text=f"{prefix}{ev}{sup_detected}",
+                    colored=colored,
+                    dimmed=dimmed,
+                    liar_marked=(sup_detected == "±"),
+                )
+        if not sup_detected:
+            ch_q, score_q = recognize_board_glyph(fg_tight, allow_question=True)
+            if ch_q == "?" and score_q > 0.35:
+                return Cell(
+                    row=r,
+                    col=c,
+                    state=CellState.HIDDEN_CLUE,
+                    raw_text="?",
+                    colored=colored,
+                    dimmed=dimmed,
+                )
+        return Cell(
+            row=r,
+            col=c,
+            state=CellState.UNKNOWN,
+            raw_text="",
+            colored=colored,
+            dimmed=dimmed,
+        )
+
+    # Rule [2E] / [2E^] Encrypted (optionally combined with [2L]/[2L'] Liar, [2A] Area, or MV1 clue rules):
     # single uppercase letter clue, decoded digit(s), or '?' (with optional upper-right `?` / `±` superscript)
     if is_2e:
+        allow_multi_digit_e = is_2a or RuleId.M in rules or RuleId.E in rules
+        max_multi_e = (
+            64
+            if is_2a
+            else (17 if RuleId.M in rules else grid.rows + grid.cols)
+        )
+        allow_all_digits_e = is_2a or any(
+            rid in rules
+            for rid in (
+                RuleId.M,
+                RuleId.E,
+                RuleId.K,
+                RuleId.X,
+                RuleId.W_PRIME,
+                RuleId.L,
+                RuleId.HASH,
+            )
+        )
         sup_detected = ""
         work_tight = fg_tight
         if is_2l:
@@ -2116,7 +2689,7 @@ def _classify_cell(
             # Check pipe-separated [2E^] clues (`1|D`, `2|B`, `0|1`, `3|4`) BEFORE `?`
             # because wide multi-glyph crops can otherwise false-match `?` at some scales.
             pipe_toks = _parse_2ecaret_pipe_clue(
-                work_tight, max_letters=max_letters, allow_multi_digit=is_2a
+                work_tight, max_letters=max_letters, allow_multi_digit=allow_multi_digit_e
             )
             if pipe_toks is not None:
                 return Cell(
@@ -2142,8 +2715,8 @@ def _classify_cell(
                     dimmed=dimmed,
                 )
 
-        if is_2a:
-            # Handle decoded 2-digit Area clues (>= 10) if segmented into 2 digits
+        if allow_multi_digit_e:
+            # Handle decoded/unencrypted 2-digit clues (>= 10) for [2A], [1M], [1E]
             for split_th in (80, 110, 135):
                 boxes = segment_text_line(work_tight, thresh=80, do_strip=False, split_thresh=split_th)
                 if len(boxes) == 2:
@@ -2151,7 +2724,7 @@ def _classify_cell(
                     d2, s2 = recognize_board_glyph(work_tight.crop(boxes[1]), allow_question=False)
                     if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
                         val = int(d1 + d2)
-                        if 10 <= val <= 64:
+                        if 10 <= val <= max_multi_e:
                             return Cell(
                                 row=r,
                                 col=c,
@@ -2173,7 +2746,9 @@ def _classify_cell(
                     b1_h = b1[3] - b1[1]
                     if b1[1] < b0[1] and b1_h <= b0_h * 0.68 and b1[3] <= b0[1] + b0_h * 0.50:
                         e_ch, e_sc = recognize_board_encrypted_glyph(
-                            fg_tight.crop(b0), max_letters=max_letters
+                            fg_tight.crop(b0),
+                            max_letters=max_letters,
+                            allow_all_digits=allow_all_digits_e,
                         )
                         if e_ch and e_sc > 0.35:
                             sup = _classify_2l_superscript(fg_tight.crop(b1))
@@ -2190,7 +2765,9 @@ def _classify_cell(
                                     liar_marked=(sup == "±"),
                                 )
 
-        ch_e, score_e = recognize_board_encrypted_glyph(work_tight, max_letters=max_letters)
+        ch_e, score_e = recognize_board_encrypted_glyph(
+            work_tight, max_letters=max_letters, allow_all_digits=allow_all_digits_e
+        )
         if ch_e and score_e > 0.35:
             if ch_e.isdigit():
                 return Cell(
@@ -2222,17 +2799,23 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
-    # Rule [2L] Liar: digit clue (1 or 2 digits for [2L][2A]) with optional upper-right
+    # Rule [2L] Liar: digit clue (1 or 2 digits for [2L][2A], [2L][1M], [2L][1E]) with optional upper-right
     # `±` (confirmed liar) or `?` (undecided liar status) superscript
     if is_2l:
+        allow_multi_digit_l = is_2a or RuleId.M in rules or RuleId.E in rules
+        max_multi_l = (
+            64
+            if is_2a
+            else (17 if RuleId.M in rules else grid.rows + grid.cols)
+        )
         sup_crop, main_tight = _extract_2l_superscript_and_main(fg_full)
         sup_detected = ""
         if sup_crop is not None and main_tight is not None:
             sup_detected = _classify_2l_superscript(sup_crop)
             if sup_detected in ("±", "?"):
                 val = (
-                    _parse_multi_digit_clue(main_tight, max_val=64)
-                    if is_2a
+                    _parse_multi_digit_clue(main_tight, max_val=max_multi_l)
+                    if allow_multi_digit_l
                     else _parse_single_digit_clue(main_tight)
                 )
                 if val is not None:
@@ -2258,7 +2841,7 @@ def _classify_cell(
             )
         for split_th in (70, 95, 120):
             boxes = segment_text_line(fg_tight, thresh=60, do_strip=False, split_thresh=split_th)
-            if is_2a and len(boxes) == 3:
+            if allow_multi_digit_l and len(boxes) == 3:
                 b0, b1, b2 = boxes
                 main_h = max(b0[3] - b0[1], b1[3] - b1[1])
                 main_top = min(b0[1], b1[1])
@@ -2268,7 +2851,7 @@ def _classify_cell(
                     d2, s2 = recognize_board_glyph(fg_tight.crop(b1), allow_question=False)
                     if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
                         val = int(d1 + d2)
-                        if 10 <= val <= 64:
+                        if 10 <= val <= max_multi_l:
                             sup = _classify_2l_superscript(fg_tight.crop(b2))
                             if sup == "±":
                                 return Cell(
@@ -2322,12 +2905,12 @@ def _classify_cell(
                                 dimmed=dimmed,
                                 liar_marked=False,
                             )
-                elif is_2a and not sup_detected:
+                elif allow_multi_digit_l and not sup_detected:
                     d1, s1 = recognize_board_glyph(fg_tight.crop(b0), allow_question=False)
                     d2, s2 = recognize_board_glyph(fg_tight.crop(b1), allow_question=False)
                     if d1.isdigit() and d2.isdigit() and s1 > 0.35 and s2 > 0.35:
                         val = int(d1 + d2)
-                        if 10 <= val <= 64:
+                        if 10 <= val <= max_multi_l:
                             return Cell(
                                 row=r,
                                 col=c,
@@ -2364,174 +2947,6 @@ def _classify_cell(
             col=c,
             state=CellState.UNKNOWN,
             raw_text=ch_d,
-            colored=colored,
-            dimmed=dimmed,
-        )
-
-    # MV1 Rule [#] / [#'] Hashtag: per-cell rule tag(s) in bottom-right corner
-    if is_hash:
-        # Special case: a 4-segment [W] Wall clue (`1 1` / `1 1`) fills the cell
-        # in a 2x2 layout and may omit its bottom-right `W` annotation.
-        if _is_unannotated_hash_wall_1111(fg_tight):
-            return Cell(
-                row=r,
-                col=c,
-                state=CellState.CLUE,
-                wall_lengths=(1, 1, 1, 1),
-                cell_rule=RuleId.W,
-                cell_rules=(RuleId.W,),
-                raw_text="1 1 1 1_W",
-                colored=colored,
-                dimmed=dimmed,
-            )
-        # Special case: arrowed [E'] Eyesight' clues (`↔d` / `↕d`) omit their
-        # bottom-right `E'` annotation in `[#]` / `[#']` (and `[+#]` / `[+#']`).
-        ep_res = _parse_eyesight_prime_clue(
-            fg_tight, max_diff=max(grid.rows, grid.cols) * 2, require_arrow=True
-        )
-        if ep_res is not None:
-            val, cdir = ep_res
-            prefix = "↕" if cdir == "V" else "↔"
-            return Cell(
-                row=r,
-                col=c,
-                state=CellState.CLUE,
-                clue_value=val,
-                clue_dir=cdir,
-                cell_rule=RuleId.E_PRIME,
-                cell_rules=(RuleId.E_PRIME,),
-                raw_text=f"{prefix}{val}_E'",
-                colored=colored,
-                dimmed=dimmed,
-            )
-        corner_x0, corner_y0 = int(cw * 0.65), int(ch * 0.75)
-        corner_px = sum(
-            1
-            for y in range(corner_y0, ch)
-            for x in range(corner_x0, cw)
-            if fg_bytes[y * cw + x] > 30
-        )
-        if corner_px < max(8, int(cw * ch * 0.005)):
-            ch_q, score_q = recognize_board_glyph(fg_tight, allow_question=True)
-            if ch_q == "?" and score_q > 0.35:
-                return Cell(
-                    row=r,
-                    col=c,
-                    state=CellState.HIDDEN_CLUE,
-                    raw_text="?",
-                    colored=colored,
-                    dimmed=dimmed,
-                )
-            return Cell(
-                row=r,
-                col=c,
-                state=CellState.UNKNOWN,
-                raw_text=ch_q,
-                colored=colored,
-                dimmed=dimmed,
-            )
-        sub_crop, main_tight = _extract_hash_subscript_and_main(fg_full)
-        if sub_crop is None or main_tight is None:
-            return Cell(
-                row=r,
-                col=c,
-                state=CellState.UNKNOWN,
-                raw_text="hash_split_fail",
-                colored=colored,
-                dimmed=dimmed,
-            )
-        cell_rules, sub_label = _parse_hash_subscript_rules(sub_crop)
-        if not cell_rules:
-            return Cell(
-                row=r,
-                col=c,
-                state=CellState.UNKNOWN,
-                raw_text=f"sub:{sub_label}",
-                colored=colored,
-                dimmed=dimmed,
-            )
-        single_rule = cell_rules[0] if len(cell_rules) == 1 else None
-        rule_set = set(cell_rules)
-        if RuleId.W in rule_set:
-            wt = _parse_wall_clue(main_tight)
-            if wt is not None:
-                return Cell(
-                    row=r,
-                    col=c,
-                    state=CellState.CLUE,
-                    wall_lengths=wt,
-                    cell_rule=single_rule,
-                    cell_rules=cell_rules,
-                    raw_text=f"{' '.join(str(d) for d in wt)}_{sub_label}",
-                    colored=colored,
-                    dimmed=dimmed,
-                )
-        elif RuleId.E_PRIME in rule_set:
-            res = _parse_eyesight_prime_clue(
-                main_tight, max_diff=max(grid.rows, grid.cols) * 2
-            )
-            if res is not None:
-                val, cdir = res
-                prefix = "↕" if cdir == "V" else ("↔" if cdir == "H" else "")
-                return Cell(
-                    row=r,
-                    col=c,
-                    state=CellState.CLUE,
-                    clue_value=val,
-                    clue_dir=cdir,
-                    cell_rule=single_rule,
-                    cell_rules=cell_rules,
-                    raw_text=f"{prefix}{val}_{sub_label}",
-                    colored=colored,
-                    dimmed=dimmed,
-                )
-        elif RuleId.E in rule_set:
-            val = _parse_multi_digit_clue(main_tight, max_val=grid.rows + grid.cols)
-            if val is not None:
-                return Cell(
-                    row=r,
-                    col=c,
-                    state=CellState.CLUE,
-                    clue_value=val,
-                    cell_rule=single_rule,
-                    cell_rules=cell_rules,
-                    raw_text=f"{val}_{sub_label}",
-                    colored=colored,
-                    dimmed=dimmed,
-                )
-        elif RuleId.M in rule_set:
-            val = _parse_multi_digit_clue(main_tight, max_val=20)
-            if val is not None:
-                return Cell(
-                    row=r,
-                    col=c,
-                    state=CellState.CLUE,
-                    clue_value=val,
-                    cell_rule=single_rule,
-                    cell_rules=cell_rules,
-                    raw_text=f"{val}_{sub_label}",
-                    colored=colored,
-                    dimmed=dimmed,
-                )
-        else:
-            val = _parse_single_digit_clue(main_tight)
-            if val is not None:
-                return Cell(
-                    row=r,
-                    col=c,
-                    state=CellState.CLUE,
-                    clue_value=val,
-                    cell_rule=single_rule,
-                    cell_rules=cell_rules,
-                    raw_text=f"{val}_{sub_label}",
-                    colored=colored,
-                    dimmed=dimmed,
-                )
-        return Cell(
-            row=r,
-            col=c,
-            state=CellState.UNKNOWN,
-            raw_text=f"main_{sub_label}",
             colored=colored,
             dimmed=dimmed,
         )

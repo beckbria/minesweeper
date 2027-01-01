@@ -1,0 +1,771 @@
+"""Unit, soundness/completeness fuzz, and vision tests for MV2 + MV1 '2+1&' crossover mode."""
+
+from __future__ import annotations
+
+import random
+import unittest
+
+from PIL import Image
+
+from mv_solver.models import (
+    Action,
+    Board,
+    Cell,
+    CellState,
+    DialogInfo,
+    GameState,
+    GameStatus,
+    GridGeometry,
+    HudInfo,
+    RuleId,
+)
+from mv_solver.solver.base import UnsupportedRuleError
+from mv_solver.solver.engine import SolverEngine
+from mv_solver.solver.rules.incompleteness_2i import CENTER_SEC_IDX, OUTER_INDICES, OUTER_OFFSETS
+from mv_solver.solver.rules.mv1_eyesight import _build_rays, _ray_sight
+from mv_solver.solver.rules.mv1_neighborhood_clues import _mv1_scope
+from mv_solver.solver.rules.mv1_ring_clues import (
+    RING_LONGEST,
+    RING_PARTITION,
+    RING_WALL,
+    _RING_OFFSETS,
+)
+from mv_solver.vision.cell_classifier import classify_board
+from mv_solver.vision.glyphs import get_glyph_bank
+
+
+def _checker_colored(r: int, c: int) -> bool:
+    return (r + c) % 2 == 1
+
+
+def _ring_mask(rows: int, cols: int, r: int, c: int, mines: list[int]) -> int:
+    mask = 0
+    for bit, (dr, dc) in enumerate(_RING_OFFSETS):
+        nr, nc = r + dr, c + dc
+        if 0 <= nr < rows and 0 <= nc < cols and mines[nr * cols + nc]:
+            mask |= 1 << bit
+    return mask
+
+
+def _compute_mv1_value(
+    rows: int,
+    cols: int,
+    idx: int,
+    mv1_rule: RuleId,
+    mines: list[int],
+    colored: list[bool],
+    excl_offset: int | None = None,
+) -> int | tuple[int, ...] | tuple[int, str | None]:
+    r, c = divmod(idx, cols)
+    if excl_offset is not None:
+        scope = [
+            (r + dr) * cols + (c + dc)
+            for sidx, dr, dc in OUTER_OFFSETS
+            if sidx != excl_offset and 0 <= r + dr < rows and 0 <= c + dc < cols
+        ]
+    elif mv1_rule in (RuleId.K, RuleId.X, RuleId.X_PRIME):
+        scope = _mv1_scope(rows, cols, idx, mv1_rule)
+    else:
+        scope = _mv1_scope(rows, cols, idx, None)
+
+    if mv1_rule in (RuleId.V, RuleId.K, RuleId.X, RuleId.X_PRIME):
+        return sum(mines[nb] for nb in scope)
+    if mv1_rule == RuleId.M:
+        return sum((2 if colored[nb] else 1) for nb in scope if mines[nb])
+    if mv1_rule == RuleId.N:
+        cm = sum(1 for nb in scope if mines[nb] and colored[nb])
+        um = sum(1 for nb in scope if mines[nb] and not colored[nb])
+        return abs(cm - um)
+    if mv1_rule == RuleId.L:
+        actual = sum(mines[nb] for nb in scope)
+        deg = len(scope)
+        if actual == 0:
+            return 1
+        if actual == deg:
+            return deg - 1
+        return actual + (1 if (idx % 2 == 0) else -1)
+    if mv1_rule == RuleId.P:
+        return RING_PARTITION[_ring_mask(rows, cols, r, c, mines)]
+    if mv1_rule == RuleId.W_PRIME:
+        return RING_LONGEST[_ring_mask(rows, cols, r, c, mines)]
+    if mv1_rule == RuleId.W:
+        return RING_WALL[_ring_mask(rows, cols, r, c, mines)]
+    if mv1_rule == RuleId.E:
+        rays = _build_rays(rows, cols, idx)
+        return 1 + sum(_ray_sight(mines, ray) for ray in rays)
+    if mv1_rule == RuleId.E_PRIME:
+        rays = _build_rays(rows, cols, idx)
+        v = _ray_sight(mines, rays[0]) + _ray_sight(mines, rays[1])
+        h = _ray_sight(mines, rays[2]) + _ray_sight(mines, rays[3])
+        if v > h:
+            return (v - h, "V")
+        if h > v:
+            return (h - v, "H")
+        return (0, None)
+    raise ValueError(mv1_rule)
+
+
+def _make_sec_board(
+    rows: int,
+    cols: int,
+    gt: list[int],
+    rng: random.Random,
+    reveal_prob: float = 0.25,
+    is_2i: bool = False,
+) -> Board:
+    cells: list[list[Cell]] = []
+    for r in range(rows):
+        row_cells: list[Cell] = []
+        for c in range(cols):
+            idx = r * cols + c
+            if is_2i and idx == CENTER_SEC_IDX:
+                st = CellState.SECONDARY_REJECTED
+            elif rng.random() < reveal_prob:
+                st = CellState.SECONDARY_LOCKED if gt[idx] else CellState.SECONDARY_REJECTED
+            else:
+                st = CellState.SECONDARY_UNDECIDED
+            row_cells.append(Cell(row=r, col=c, state=st))
+        cells.append(row_cells)
+    return Board(rows=rows, cols=cols, cells=cells)
+
+
+def _assert_moves_sound(
+    tc: unittest.TestCase,
+    moves: list,
+    gt_mines: list[int],
+    cols: int,
+    gt_sec: list[int] | None = None,
+    sec_cols: int = 0,
+    gt_tert: list[int] | None = None,
+    tert_cols: int = 0,
+    label: str = "",
+) -> None:
+    for m in moves:
+        if m.board_target == "primary":
+            idx = m.row * cols + m.col
+            if m.action == Action.FLAG:
+                tc.assertEqual(gt_mines[idx], 1, f"{label}: false FLAG at ({m.row},{m.col})")
+            elif m.action == Action.REVEAL:
+                tc.assertEqual(gt_mines[idx], 0, f"{label}: false REVEAL at ({m.row},{m.col})")
+        elif m.board_target == "secondary" and gt_sec is not None:
+            sidx = m.row * sec_cols + m.col
+            if m.action == Action.SECONDARY_LOCK:
+                tc.assertEqual(gt_sec[sidx], 1, f"{label}: false SEC_LOCK at ({m.row},{m.col})")
+            elif m.action == Action.SECONDARY_REJECT:
+                tc.assertEqual(gt_sec[sidx], 0, f"{label}: false SEC_REJECT at ({m.row},{m.col})")
+        elif m.board_target == "tertiary" and gt_tert is not None:
+            tidx = m.row * tert_cols + m.col
+            if m.action == Action.SECONDARY_LOCK:
+                tc.assertEqual(gt_tert[tidx], 1, f"{label}: false TERT_LOCK at ({m.row},{m.col})")
+            elif m.action == Action.SECONDARY_REJECT:
+                tc.assertEqual(gt_tert[tidx], 0, f"{label}: false TERT_REJECT at ({m.row},{m.col})")
+
+
+class TestCrossover2Plus1Ampersand(unittest.TestCase):
+    def setUp(self) -> None:
+        self.engine = SolverEngine(default_node_limit=50_000)
+
+    def test_2e_1m_5x10_10_332_failure_report_regression(self) -> None:
+        """Exact regression for `[2E][1M][@c]5x10-10-332` from the user's failure report."""
+        cells: list[list[Cell]] = []
+        for r in range(5):
+            row: list[Cell] = []
+            for c in range(5):
+                col_flag = _checker_colored(r, c)
+                if (r, c) in ((0, 0), (1, 0)):
+                    cell = Cell(row=r, col=c, state=CellState.CLUE, clue_letter="B", raw_text="B", colored=col_flag)
+                elif (r, c) == (4, 0):
+                    cell = Cell(row=r, col=c, state=CellState.CLUE, clue_letter="D", raw_text="D", colored=col_flag)
+                elif (r, c) == (4, 4):
+                    cell = Cell(row=r, col=c, state=CellState.HIDDEN_CLUE, raw_text="?", colored=col_flag)
+                else:
+                    cell = Cell(row=r, col=c, state=CellState.UNREVEALED, colored=col_flag)
+                row.append(cell)
+            cells.append(row)
+        board = Board(rows=5, cols=5, cells=cells, is_checkerboard=True)
+
+        sec_cells = [
+            [
+                Cell(
+                    row=r,
+                    col=c,
+                    state=(
+                        CellState.SECONDARY_REJECTED
+                        if (r, c) == (0, 3)
+                        else CellState.SECONDARY_UNDECIDED
+                    ),
+                )
+                for c in range(5)
+            ]
+            for r in range(5)
+        ]
+        sec_board = Board(rows=5, cols=5, cells=sec_cells)
+
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.M, RuleId.R2E],
+                has_coloring=True,
+                total_mines=10,
+                remaining_mines=10,
+                remaining_cells=21,
+                puzzle_id="[2E][1M][@c]5x10-10-332",
+                grid_spec=(5, 10),
+            ),
+            board=board,
+            secondary_board=sec_board,
+        )
+
+        moves = self.engine.find_forced_moves(gs)
+        got = {(m.board_target, m.action, m.row, m.col) for m in moves}
+        self.assertIn(("primary", Action.REVEAL, 2, 0), got)
+        self.assertIn(("primary", Action.REVEAL, 2, 1), got)
+        self.assertIn(("secondary", Action.SECONDARY_REJECT, 4, 1), got)
+        # All 3 must be proven by root propagation (weighted same-letter cancellation + upper bound)
+        for m in moves:
+            if (m.board_target, m.row, m.col) in (("primary", 2, 0), ("primary", 2, 1), ("secondary", 4, 1)):
+                self.assertIn("propagation", m.reason.lower())
+
+    def test_fuzz_2e_and_2ecaret_with_all_mv1_clue_rules(self) -> None:
+        """Soundness fuzz across `[2E]` and `[2E^]` paired with every MV1 clue rule."""
+        rng = random.Random(20270101)
+        mv1_rules = [
+            RuleId.K,
+            RuleId.X,
+            RuleId.X_PRIME,
+            RuleId.M,
+            RuleId.N,
+            RuleId.L,
+            RuleId.P,
+            RuleId.W_PRIME,
+            RuleId.W,
+            RuleId.E,
+            RuleId.E_PRIME,
+        ]
+        for mv2_rule in (RuleId.R2E, RuleId.R2E_CARET):
+            caret = mv2_rule == RuleId.R2E_CARET
+            for mv1_rule in mv1_rules:
+                for trial in range(4):
+                    n_side = 5
+                    total_m = rng.randint(6, 10)
+                    gt_mines = [0] * (n_side * n_side)
+                    for pos in rng.sample(range(n_side * n_side), total_m):
+                        gt_mines[pos] = 1
+                    colored = [_checker_colored(r, c) for r in range(n_side) for c in range(n_side)]
+
+                    k = n_side
+                    # Build ground-truth cipher matrix (1-to-1 permutation or 2-regular biregular)
+                    gt_sec = [0] * (k * k)
+                    digit_to_letters: dict[int, list[int]] = {d: [] for d in range(k)}
+                    if not caret:
+                        perm = list(range(k))
+                        rng.shuffle(perm)
+                        for l_col, d in enumerate(perm):
+                            gt_sec[d * k + l_col] = 1
+                            digit_to_letters[d].append(l_col)
+                    else:
+                        p1 = list(range(k))
+                        rng.shuffle(p1)
+                        p2 = [(d + 1) % k for d in p1]
+                        for l_col in range(k):
+                            for d in (p1[l_col], p2[l_col]):
+                                gt_sec[d * k + l_col] = 1
+                                digit_to_letters[d].append(l_col)
+
+                    cells: list[list[Cell]] = []
+                    for r in range(n_side):
+                        row_cells: list[Cell] = []
+                        for c in range(n_side):
+                            idx = r * n_side + c
+                            col_flag = colored[idx]
+                            if gt_mines[idx] == 1:
+                                st = CellState.FLAG if rng.random() < 0.2 else CellState.UNREVEALED
+                                row_cells.append(Cell(row=r, col=c, state=st, colored=col_flag))
+                                continue
+                            if rng.random() < 0.45:
+                                row_cells.append(
+                                    Cell(row=r, col=c, state=CellState.UNREVEALED, colored=col_flag)
+                                )
+                                continue
+                            val = _compute_mv1_value(n_side, n_side, idx, mv1_rule, gt_mines, colored)
+                            if mv1_rule == RuleId.W:
+                                assert isinstance(val, tuple)
+                                wtoks: list[str] = []
+                                for d in val:
+                                    if 0 <= d < k and rng.random() < 0.8:
+                                        l_col = rng.choice(digit_to_letters[d])
+                                        wtoks.append(chr(ord("A") + l_col))
+                                    else:
+                                        wtoks.append(str(d))
+                                wlen = (
+                                    tuple(sorted(int(t) for t in wtoks))
+                                    if all(t.isdigit() for t in wtoks)
+                                    else None
+                                )
+                                row_cells.append(
+                                    Cell(
+                                        row=r,
+                                        col=c,
+                                        state=CellState.CLUE,
+                                        wall_lengths=wlen,
+                                        wall_tokens=tuple(wtoks),
+                                        colored=col_flag,
+                                    )
+                                )
+                            elif mv1_rule == RuleId.E_PRIME:
+                                assert isinstance(val, tuple)
+                                mag, cdir = val
+                                if 0 <= mag < k and rng.random() < 0.8:
+                                    l_col = rng.choice(digit_to_letters[mag])
+                                    row_cells.append(
+                                        Cell(
+                                            row=r,
+                                            col=c,
+                                            state=CellState.CLUE,
+                                            clue_letter=chr(ord("A") + l_col),
+                                            clue_dir=cdir,
+                                            colored=col_flag,
+                                        )
+                                    )
+                                else:
+                                    row_cells.append(
+                                        Cell(
+                                            row=r,
+                                            col=c,
+                                            state=CellState.CLUE,
+                                            clue_value=mag,
+                                            clue_dir=cdir,
+                                            colored=col_flag,
+                                        )
+                                    )
+                            else:
+                                assert isinstance(val, int)
+                                if 0 <= val < k and rng.random() < 0.85:
+                                    l_col = rng.choice(digit_to_letters[val])
+                                    if caret and rng.random() < 0.25:
+                                        # Pipe clue: e.g. `val|L` or `d1|d2`
+                                        other_ds = [d for d in range(k) if gt_sec[d * k + l_col] == 1]
+                                        if rng.random() < 0.5:
+                                            opts = (str(other_ds[0]), chr(ord("A") + l_col))
+                                        else:
+                                            opts = (str(other_ds[0]), str(other_ds[1]))
+                                        row_cells.append(
+                                            Cell(
+                                                row=r,
+                                                col=c,
+                                                state=CellState.CLUE,
+                                                clue_options=opts,
+                                                colored=col_flag,
+                                            )
+                                        )
+                                    else:
+                                        row_cells.append(
+                                            Cell(
+                                                row=r,
+                                                col=c,
+                                                state=CellState.CLUE,
+                                                clue_letter=chr(ord("A") + l_col),
+                                                colored=col_flag,
+                                            )
+                                        )
+                                else:
+                                    row_cells.append(
+                                        Cell(
+                                            row=r,
+                                            col=c,
+                                            state=CellState.CLUE,
+                                            clue_value=val,
+                                            colored=col_flag,
+                                        )
+                                    )
+                        cells.append(row_cells)
+
+                    board = Board(
+                        rows=n_side,
+                        cols=n_side,
+                        cells=cells,
+                        is_checkerboard=(mv1_rule in (RuleId.M, RuleId.N)),
+                    )
+                    sec_board = _make_sec_board(k, k, gt_sec, rng, reveal_prob=0.25)
+                    gs = GameState(
+                        status=GameStatus.PLAYING,
+                        dialog=DialogInfo(),
+                        hud=HudInfo(
+                            rules=[mv2_rule, mv1_rule],
+                            has_coloring=(mv1_rule in (RuleId.M, RuleId.N)),
+                            total_mines=total_m,
+                        ),
+                        board=board,
+                        secondary_board=sec_board,
+                    )
+                    moves = self.engine.find_forced_moves(gs)
+                    _assert_moves_sound(
+                        self,
+                        moves,
+                        gt_mines,
+                        n_side,
+                        gt_sec=gt_sec,
+                        sec_cols=k,
+                        label=f"[{mv2_rule.value}][1{mv1_rule.value}] trial={trial}",
+                    )
+
+    def test_fuzz_2l_and_2lprime_with_all_mv1_clue_rules(self) -> None:
+        """Soundness fuzz across `[2L]` and `[2L']` paired with compatible MV1 clue rules."""
+        rng = random.Random(20270102)
+        mv1_rules = [
+            RuleId.K,
+            RuleId.X,
+            RuleId.X_PRIME,
+            RuleId.M,
+            RuleId.N,
+            RuleId.P,
+            RuleId.W_PRIME,
+            RuleId.W,
+            RuleId.E,
+            RuleId.E_PRIME,
+        ]
+        for mv2_rule in (RuleId.R2L, RuleId.R2L_PRIME):
+            liar_prime = mv2_rule == RuleId.R2L_PRIME
+            for mv1_rule in mv1_rules:
+                for trial in range(4):
+                    n_side = 5
+                    # Pick 1 special (liar or non-liar) per row & col; all special cells are SAFE
+                    perm = list(range(n_side))
+                    rng.shuffle(perm)
+                    gt_sec = [0] * (n_side * n_side)
+                    special_set: set[int] = set()
+                    for r, c in enumerate(perm):
+                        gt_sec[r * n_side + c] = 1
+                        special_set.add(r * n_side + c)
+
+                    non_special = [i for i in range(n_side * n_side) if i not in special_set]
+                    total_m = rng.randint(6, 9)
+                    gt_mines = [0] * (n_side * n_side)
+                    for pos in rng.sample(non_special, total_m):
+                        gt_mines[pos] = 1
+                    colored = [_checker_colored(r, c) for r in range(n_side) for c in range(n_side)]
+
+                    cells: list[list[Cell]] = []
+                    for r in range(n_side):
+                        row_cells: list[Cell] = []
+                        for c in range(n_side):
+                            idx = r * n_side + c
+                            col_flag = colored[idx]
+                            if gt_mines[idx] == 1:
+                                st = CellState.FLAG if rng.random() < 0.2 else CellState.UNREVEALED
+                                row_cells.append(Cell(row=r, col=c, state=st, colored=col_flag))
+                                continue
+                            if rng.random() < 0.45:
+                                row_cells.append(
+                                    Cell(row=r, col=c, state=CellState.UNREVEALED, colored=col_flag)
+                                )
+                                continue
+                            is_liar = (idx not in special_set) if liar_prime else (idx in special_set)
+                            val = _compute_mv1_value(n_side, n_side, idx, mv1_rule, gt_mines, colored)
+                            if mv1_rule == RuleId.W:
+                                assert isinstance(val, tuple)
+                                wt = list(val)
+                                if is_liar:
+                                    pos_w = rng.randrange(len(wt))
+                                    delta = 1 if wt[pos_w] == 0 else rng.choice([-1, 1])
+                                    wt[pos_w] = max(0, wt[pos_w] + delta)
+                                row_cells.append(
+                                    Cell(
+                                        row=r,
+                                        col=c,
+                                        state=CellState.CLUE,
+                                        wall_lengths=tuple(sorted(wt)),
+                                        colored=col_flag,
+                                    )
+                                )
+                            elif mv1_rule == RuleId.E_PRIME:
+                                assert isinstance(val, tuple)
+                                mag, cdir = val
+                                signed = mag if cdir == "V" else (-mag if cdir == "H" else 0)
+                                if is_liar:
+                                    signed += rng.choice([-1, 1])
+                                new_dir = "V" if signed > 0 else ("H" if signed < 0 else None)
+                                row_cells.append(
+                                    Cell(
+                                        row=r,
+                                        col=c,
+                                        state=CellState.CLUE,
+                                        clue_value=abs(signed),
+                                        clue_dir=new_dir,
+                                        colored=col_flag,
+                                    )
+                                )
+                            else:
+                                assert isinstance(val, int)
+                                disp = val
+                                if is_liar:
+                                    max_v = 16 if mv1_rule == RuleId.M else (8 if mv1_rule != RuleId.P else 4)
+                                    if mv1_rule == RuleId.E:
+                                        max_v = 2 * n_side - 1
+                                    cands = [x for x in (val - 1, val + 1) if 0 <= x <= max_v]
+                                    if mv1_rule == RuleId.E:
+                                        cands = [x for x in (val - 1, val + 1) if 1 <= x <= max_v]
+                                    disp = rng.choice(cands)
+                                row_cells.append(
+                                    Cell(
+                                        row=r,
+                                        col=c,
+                                        state=CellState.CLUE,
+                                        clue_value=disp,
+                                        colored=col_flag,
+                                    )
+                                )
+                        cells.append(row_cells)
+
+                    board = Board(
+                        rows=n_side,
+                        cols=n_side,
+                        cells=cells,
+                        is_checkerboard=(mv1_rule in (RuleId.M, RuleId.N)),
+                    )
+                    sec_board = _make_sec_board(n_side, n_side, gt_sec, rng, reveal_prob=0.25)
+                    gs = GameState(
+                        status=GameStatus.PLAYING,
+                        dialog=DialogInfo(),
+                        hud=HudInfo(
+                            rules=[mv2_rule, mv1_rule],
+                            has_coloring=(mv1_rule in (RuleId.M, RuleId.N)),
+                            total_mines=total_m,
+                        ),
+                        board=board,
+                        secondary_board=sec_board,
+                    )
+                    moves = self.engine.find_forced_moves(gs)
+                    _assert_moves_sound(
+                        self,
+                        moves,
+                        gt_mines,
+                        n_side,
+                        gt_sec=gt_sec,
+                        sec_cols=n_side,
+                        label=f"[{mv2_rule.value}][1{mv1_rule.value}] trial={trial}",
+                    )
+
+    def test_fuzz_2i_with_mv1_m_n_l(self) -> None:
+        """Soundness fuzz for `[2I]` Incompleteness paired with `[1M]`, `[1N]`, and `[1L]`."""
+        rng = random.Random(20270103)
+        for mv1_rule in (RuleId.M, RuleId.N, RuleId.L):
+            for trial in range(5):
+                n_side = 5
+                total_m = rng.randint(6, 10)
+                gt_mines = [0] * (n_side * n_side)
+                for pos in rng.sample(range(n_side * n_side), total_m):
+                    gt_mines[pos] = 1
+                colored = [_checker_colored(r, c) for r in range(n_side) for c in range(n_side)]
+                excl = rng.choice(OUTER_INDICES)
+                gt_sec = [0 if i in (CENTER_SEC_IDX, excl) else 1 for i in range(9)]
+
+                cells: list[list[Cell]] = []
+                for r in range(n_side):
+                    row_cells: list[Cell] = []
+                    for c in range(n_side):
+                        idx = r * n_side + c
+                        col_flag = colored[idx]
+                        if gt_mines[idx] == 1:
+                            st = CellState.FLAG if rng.random() < 0.2 else CellState.UNREVEALED
+                            row_cells.append(Cell(row=r, col=c, state=st, colored=col_flag))
+                            continue
+                        if rng.random() < 0.4:
+                            row_cells.append(
+                                Cell(row=r, col=c, state=CellState.UNREVEALED, colored=col_flag)
+                            )
+                            continue
+                        val = _compute_mv1_value(
+                            n_side, n_side, idx, mv1_rule, gt_mines, colored, excl_offset=excl
+                        )
+                        assert isinstance(val, int)
+                        row_cells.append(
+                            Cell(
+                                row=r,
+                                col=c,
+                                state=CellState.CLUE,
+                                clue_value=val,
+                                colored=col_flag,
+                            )
+                        )
+                    cells.append(row_cells)
+
+                board = Board(
+                    rows=n_side,
+                    cols=n_side,
+                    cells=cells,
+                    is_checkerboard=(mv1_rule in (RuleId.M, RuleId.N)),
+                )
+                sec_board = _make_sec_board(3, 3, gt_sec, rng, reveal_prob=0.25, is_2i=True)
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(
+                        rules=[RuleId.R2I, mv1_rule],
+                        has_coloring=(mv1_rule in (RuleId.M, RuleId.N)),
+                        total_mines=total_m,
+                    ),
+                    board=board,
+                    secondary_board=sec_board,
+                )
+                moves = self.engine.find_forced_moves(gs)
+                _assert_moves_sound(
+                    self,
+                    moves,
+                    gt_mines,
+                    n_side,
+                    gt_sec=gt_sec,
+                    sec_cols=3,
+                    label=f"[2I][1{mv1_rule.value}] trial={trial}",
+                )
+
+    def test_2e_and_2l_with_mv1_hashtag_and_unsupported_combos(self) -> None:
+        """Verify `[2E][1#]` and `[2L][1#]` dispatch cleanly, and invalid combos raise UnsupportedRuleError."""
+        # 4x4 [2E][1#] mixing V, M, X', P clues
+        n_side = 4
+        gt_mines = [
+            1, 0, 0, 1,
+            0, 1, 0, 0,
+            0, 0, 1, 0,
+            1, 0, 0, 0,
+        ]
+        colored = [_checker_colored(r, c) for r in range(n_side) for c in range(n_side)]
+        perm = [2, 0, 3, 1]  # A=2, B=0, C=3, D=1
+        d2l = {d: chr(ord("A") + l_col) for l_col, d in enumerate(perm)}
+        gt_sec = [0] * 16
+        for l_col, d in enumerate(perm):
+            gt_sec[d * 4 + l_col] = 1
+
+        cell_rule_map = {
+            (0, 1): RuleId.M,
+            (0, 2): RuleId.V,
+            (1, 0): RuleId.X_PRIME,
+            (1, 2): RuleId.P,
+            (2, 1): RuleId.M,
+            (3, 1): RuleId.V,
+        }
+        cells: list[list[Cell]] = []
+        for r in range(n_side):
+            row: list[Cell] = []
+            for c in range(n_side):
+                idx = r * n_side + c
+                if (r, c) in cell_rule_map:
+                    cr = cell_rule_map[(r, c)]
+                    val = _compute_mv1_value(n_side, n_side, idx, cr, gt_mines, colored)
+                    assert isinstance(val, int)
+                    if val < 4:
+                        row.append(
+                            Cell(
+                                row=r,
+                                col=c,
+                                state=CellState.CLUE,
+                                clue_letter=d2l[val],
+                                cell_rule=cr,
+                                cell_rules=(cr,),
+                                colored=colored[idx],
+                            )
+                        )
+                    else:
+                        row.append(
+                            Cell(
+                                row=r,
+                                col=c,
+                                state=CellState.CLUE,
+                                clue_value=val,
+                                cell_rule=cr,
+                                cell_rules=(cr,),
+                                colored=colored[idx],
+                            )
+                        )
+                else:
+                    row.append(Cell(row=r, col=c, state=CellState.UNREVEALED, colored=colored[idx]))
+            cells.append(row)
+
+        board = Board(rows=4, cols=4, cells=cells, is_checkerboard=True)
+        sec_board = Board(
+            rows=4,
+            cols=4,
+            cells=[[Cell(row=r, col=c, state=CellState.SECONDARY_UNDECIDED) for c in range(4)] for r in range(4)],
+        )
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E, RuleId.HASH], has_coloring=True, total_mines=5),
+            board=board,
+            secondary_board=sec_board,
+        )
+        moves = self.engine.find_forced_moves(gs)
+        _assert_moves_sound(self, moves, gt_mines, 4, gt_sec=gt_sec, sec_cols=4, label="[2E][1#]")
+
+        # Unsupported combination: [2L] + [1L] (two incompatible liar rules)
+        bad_gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2L, RuleId.L], total_mines=5),
+            board=board,
+            secondary_board=sec_board,
+        )
+        with self.assertRaises(UnsupportedRuleError):
+            self.engine.find_forced_moves(bad_gs)
+
+    def test_vision_2e_1m_out_of_cipher_digits_and_2e_1w_tokens(self) -> None:
+        """Verify cell_classifier reads out-of-cipher `6`/`12` in `[2E][1M]` and `A B` in `[2E][1W]`."""
+        bank = get_glyph_bank()
+        by_char = {t.char: t for t in bank.board}
+        by_let = {t.char: t for t in bank.board_letters}
+
+        def _render_glyph(tmpl, w: int, h: int) -> Image.Image:
+            raw = bytes(min(255, max(0, int(round(v * 255)))) for v in tmpl.norm_vec)
+            return Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+
+        # Build a 1x4 synthetic 80x80-cell board: 'B', '6', '12', '?'
+        cell_sz = 80
+        im = Image.new("RGB", (cell_sz * 4 + 2, cell_sz + 2), (0, 0, 0))
+
+        def _paste_gray(g: Image.Image, x0: int, y0: int) -> None:
+            gw, gh = g.size
+            raw = g.tobytes()
+            for yy in range(gh):
+                for xx in range(gw):
+                    v = raw[yy * gw + xx]
+                    if v > 20:
+                        im.putpixel((x0 + xx, y0 + yy), (v, v, v))
+
+        # Cell 0: 'B'
+        _paste_gray(_render_glyph(by_let["B"], 28, 42), 26, 19)
+        # Cell 1: '6' (digit >= max_letters=5!)
+        _paste_gray(_render_glyph(by_char["6"], 28, 42), cell_sz + 26, 19)
+        # Cell 2: '12' (two-digit out-of-cipher value)
+        _paste_gray(_render_glyph(by_char["1"], 18, 36), cell_sz * 2 + 18, 22)
+        _paste_gray(_render_glyph(by_char["2"], 22, 36), cell_sz * 2 + 40, 22)
+        # Cell 3: 'A B' (for [2E][1W])
+        _paste_gray(_render_glyph(by_let["A"], 20, 32), cell_sz * 3 + 14, 24)
+        _paste_gray(_render_glyph(by_let["B"], 20, 32), cell_sz * 3 + 46, 24)
+
+        geom = GridGeometry(
+            rows=1,
+            cols=4,
+            x_lines=[1, 1 + cell_sz, 1 + 2 * cell_sz, 1 + 3 * cell_sz, 1 + 4 * cell_sz],
+            y_lines=[1, 1 + cell_sz],
+        )
+
+        # Classify cells 0..2 under [2E][1M] with max_letters=5
+        b_em = classify_board(im, geom, has_coloring=True, rules=[RuleId.R2E, RuleId.M], max_letters=5)
+        self.assertEqual(b_em.cell(0, 0).clue_letter, "B")
+        self.assertEqual(b_em.cell(0, 1).clue_value, 6)
+        self.assertEqual(b_em.cell(0, 2).clue_value, 12)
+
+        # Classify cell 3 under [2E][1W] with max_letters=5
+        b_ew = classify_board(im, geom, has_coloring=False, rules=[RuleId.R2E, RuleId.W], max_letters=5)
+        self.assertEqual(b_ew.cell(0, 0).wall_tokens, ("B",))
+        self.assertEqual(b_ew.cell(0, 1).wall_tokens, ("6",))
+        self.assertEqual(b_ew.cell(0, 1).wall_lengths, (6,))
+        self.assertEqual(b_ew.cell(0, 3).wall_tokens, ("A", "B"))
+        self.assertIsNone(b_ew.cell(0, 3).wall_lengths)
+
+
+if __name__ == "__main__":
+    unittest.main()

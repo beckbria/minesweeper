@@ -18,6 +18,15 @@ from mv_solver.solver.rules.area_2a import (
 )
 from mv_solver.solver.rules.bridge_2b import Bridge2BConstraint, BridgePrime2BConstraint
 from mv_solver.solver.rules.connected_2c import Connected2CConstraint
+from mv_solver.solver.rules.crossover_2_1 import (
+    EncryptedMV1EyesightConstraint,
+    EncryptedMV1LinearConstraint,
+    EncryptedMV1RingConstraint,
+    IncompletenessMV1Constraint,
+    LiarMV1EyesightConstraint,
+    LiarMV1LinearConstraint,
+    LiarMV1RingConstraint,
+)
 from mv_solver.solver.rules.cross_2x import (
     Cross2XConstraint,
     CrossPrime2XConstraint,
@@ -890,6 +899,213 @@ def _build_mv2_combined_clue_constraint(
     )
 
 
+def _build_single_crossover_2_1_constraint(
+    game_state: GameState,
+    mv2_sec: RuleId,
+    mv1_set: frozenset[RuleId],
+    *,
+    use_modulo: bool = False,
+) -> RuleConstraint | None:
+    """Build a single constraint pairing one MV2 secondary clue rule with MV1 clue rule(s)."""
+    is_e = mv2_sec in (RuleId.R2E, RuleId.R2E_CARET)
+    is_l = mv2_sec in (RuleId.R2L, RuleId.R2L_PRIME)
+    is_i = mv2_sec == RuleId.R2I
+    caret = mv2_sec == RuleId.R2E_CARET
+    liar_prime = mv2_sec == RuleId.R2L_PRIME
+
+    # Pure Vanilla (used inside [2E][1#] / [2L][1#] / [2I][1#])
+    if mv1_set == frozenset({RuleId.V}):
+        if is_e:
+            cls = EncryptedCaret2ECaretConstraint if caret else Encrypted2EConstraint
+            return cls(game_state, use_modulo=use_modulo)
+        if is_l:
+            return Liar2LConstraint(game_state, liar_prime=liar_prime, use_modulo=use_modulo)
+        if is_i:
+            return Incompleteness2IConstraint(game_state, use_modulo=use_modulo)
+        return None
+
+    shape_set = frozenset({RuleId.K, RuleId.X, RuleId.X_PRIME})
+    shapes = mv1_set & shape_set
+    non_shapes = mv1_set - shape_set
+    if len(shapes) > 1:
+        return None
+    shape_rule = next(iter(shapes)) if shapes else None
+
+    # Pure MV1 neighborhood-scope clue ([1K], [1X], [1X'])
+    if not non_shapes and shape_rule is not None:
+        if is_e:
+            cls = EncryptedCaret2ECaretConstraint if caret else Encrypted2EConstraint
+            return cls(game_state, use_modulo=use_modulo, shape_rule=shape_rule)
+        if is_l:
+            return Liar2LConstraint(
+                game_state, liar_prime=liar_prime, use_modulo=use_modulo, shape_rule=shape_rule
+            )
+        return None
+
+    if use_modulo:
+        return None
+
+    # Linear weighted/signed/liar MV1 clues ([1M], [1N], [1L]), optionally with a shape rule
+    if len(non_shapes) == 1:
+        base = next(iter(non_shapes))
+        if base in (RuleId.M, RuleId.N, RuleId.L):
+            if is_e:
+                return EncryptedMV1LinearConstraint(
+                    game_state, base, caret=caret, shape_rule=shape_rule
+                )
+            if is_l and base in (RuleId.M, RuleId.N):
+                return LiarMV1LinearConstraint(
+                    game_state, base, liar_prime=liar_prime, shape_rule=shape_rule
+                )
+            if is_i and shape_rule is None:
+                return IncompletenessMV1Constraint(game_state, base)
+            return None
+        if shape_rule is not None:
+            return None
+        if base in (RuleId.P, RuleId.W_PRIME, RuleId.W):
+            if is_e:
+                return EncryptedMV1RingConstraint(game_state, base, caret=caret)
+            if is_l:
+                return LiarMV1RingConstraint(game_state, base, liar_prime=liar_prime)
+            return None
+        if base in (RuleId.E, RuleId.E_PRIME):
+            if is_e:
+                return EncryptedMV1EyesightConstraint(game_state, base, caret=caret)
+            if is_l:
+                return LiarMV1EyesightConstraint(game_state, base, liar_prime=liar_prime)
+            return None
+    return None
+
+
+def _build_crossover_2_1_clue_constraints(
+    game_state: GameState,
+    active_clue_rules: list[RuleId],
+) -> list[RuleConstraint]:
+    """Build constraint(s) for MV2 + MV1 '2+1&' clue-rule combinations."""
+    names = ", ".join(f"[{r.value}]" for r in active_clue_rules)
+    mv2_rules = [r for r in active_clue_rules if r in MV2_CLUE_RULES]
+    mv1_rules = [r for r in active_clue_rules if r not in MV2_CLUE_RULES]
+    if not mv2_rules or not mv1_rules:
+        raise UnsupportedRuleError(
+            f"Combining multiple clue-interpretation rules ({names}) is not supported."
+        )
+
+    mv2_set = frozenset(mv2_rules)
+    mv1_set = frozenset(mv1_rules)
+    has_2m = RuleId.R2M in mv2_set
+    mv2_non_mod = mv2_set - {RuleId.R2M}
+
+    # [2E]/[2E^] + [2L]/[2L'] + MV1 shape rule ([1K]/[1X]/[1X'])
+    has_2e = RuleId.R2E in mv2_non_mod
+    has_2e_caret = RuleId.R2E_CARET in mv2_non_mod
+    has_2l = RuleId.R2L in mv2_non_mod
+    has_2l_prime = RuleId.R2L_PRIME in mv2_non_mod
+    if (
+        (has_2e or has_2e_caret)
+        and (has_2l or has_2l_prime)
+        and not (has_2e and has_2e_caret)
+        and not (has_2l and has_2l_prime)
+        and len(mv2_non_mod) == 2
+        and len(mv1_set) == 1
+        and next(iter(mv1_set)) in (RuleId.K, RuleId.X, RuleId.X_PRIME)
+    ):
+        shape = next(iter(mv1_set))
+        shared_2el = (not has_2e_caret) and encrypted_liar_uses_shared_secondary(
+            game_state, set(game_state.hud.rules) | mv2_set
+        )
+        return [
+            EncryptedLiar2E2LConstraint(
+                game_state,
+                caret=has_2e_caret,
+                liar_prime=has_2l_prime,
+                use_modulo=has_2m,
+                shared_secondary=shared_2el,
+                shape_rule=shape,
+            )
+        ]
+
+    # Single MV2 secondary-board clue rule (+ optional [2M]) paired with MV1 clue rule(s)
+    sec_mv2_allowed = frozenset(
+        {RuleId.R2E, RuleId.R2E_CARET, RuleId.R2L, RuleId.R2L_PRIME, RuleId.R2I}
+    )
+    if len(mv2_non_mod) != 1 or not mv2_non_mod.issubset(sec_mv2_allowed):
+        raise UnsupportedRuleError(
+            f"Combining multiple clue-interpretation rules ({names}) is not supported."
+        )
+    mv2_sec = next(iter(mv2_non_mod))
+
+    # MV1 [1#] Hashtag combined with an MV2 secondary-board clue rule
+    if RuleId.HASH in mv1_set:
+        if len(mv1_set) > 1 or has_2m:
+            raise UnsupportedRuleError(
+                f"Combining multiple clue-interpretation rules ({names}) is not supported."
+            )
+        board = game_state.board
+        if board is None:
+            return []
+        by_rset: dict[frozenset[RuleId], set[tuple[int, int]]] = defaultdict(set)
+        linear_e_coords: set[tuple[int, int]] = set()
+        is_e = mv2_sec in (RuleId.R2E, RuleId.R2E_CARET)
+        linear_e_rsets = frozenset(
+            {
+                frozenset({RuleId.V}),
+                frozenset({RuleId.K}),
+                frozenset({RuleId.X}),
+                frozenset({RuleId.X_PRIME}),
+            }
+        )
+        for r in range(board.rows):
+            for c in range(board.cols):
+                cell = board.cell(r, c)
+                if cell.state != CellState.CLUE:
+                    continue
+                eff = cell.effective_cell_rules
+                if not eff:
+                    raise UnsatisfiableBoardError(
+                        f"Crossover [{mv2_sec.value}][1#] clue at ({r}, {c}) missing cell_rule (raw_text={cell.raw_text!r})"
+                    )
+                rset = frozenset(eff)
+                if len(rset) > 1 and RuleId.V in rset:
+                    rset = rset - {RuleId.V}
+                if is_e and rset in linear_e_rsets:
+                    linear_e_coords.add((r, c))
+                else:
+                    by_rset[rset].add((r, c))
+
+        out: list[RuleConstraint] = []
+        if linear_e_coords:
+            cls = (
+                EncryptedCaret2ECaretConstraint
+                if mv2_sec == RuleId.R2E_CARET
+                else Encrypted2EConstraint
+            )
+            out.append(cls(_filter_board_clues(game_state, linear_e_coords), use_cell_rules=True))
+        for rset, coords in sorted(
+            by_rset.items(), key=lambda kv: tuple(sorted(r.value for r in kv[0]))
+        ):
+            sub_gs = _filter_board_clues(game_state, coords)
+            cons = _build_single_crossover_2_1_constraint(sub_gs, mv2_sec, rset)
+            if cons is None:
+                bad = "".join(sorted(r.value for r in rset))
+                raise UnsupportedRuleError(
+                    f"Unsupported crossover [{mv2_sec.value}][1#] per-cell rule [{bad}]."
+                )
+            out.append(cons)
+        if not out:
+            empty_gs = _filter_board_clues(game_state, set())
+            out.append(_build_single_mv2_clue_constraint(empty_gs, mv2_sec))
+        return out
+
+    cons = _build_single_crossover_2_1_constraint(
+        game_state, mv2_sec, mv1_set, use_modulo=has_2m
+    )
+    if cons is None:
+        raise UnsupportedRuleError(
+            f"Combining multiple clue-interpretation rules ({names}) is not supported."
+        )
+    return [cons]
+
+
 def build_constraints(game_state: GameState) -> list[RuleConstraint]:
     """Build the full constraint stack for a parsed GameState.
 
@@ -948,8 +1164,10 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
                     f"Combining multiple clue-interpretation rules ({names}) is not supported."
                 )
             constraints.append(cons)
-        else:
+        elif clue_set.issubset(MV2_CLUE_RULES):
             constraints.append(_build_mv2_combined_clue_constraint(game_state, active_clue_rules))
+        else:
+            constraints.extend(_build_crossover_2_1_clue_constraints(game_state, active_clue_rules))
     else:
         clue_rule = active_clue_rules[0]
         if clue_rule == RuleId.HASH:

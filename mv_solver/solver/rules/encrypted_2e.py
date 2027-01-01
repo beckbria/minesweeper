@@ -20,6 +20,7 @@ from mv_solver.solver.rules.bijection import (
     propagate_bijection,
     propagate_biregular2,
 )
+from mv_solver.solver.rules.mv1_neighborhood_clues import _mv1_scope
 
 
 def _clue_scope(
@@ -29,7 +30,10 @@ def _clue_scope(
     c: int,
     use_deviation: bool = False,
     use_deviation_prime: bool = False,
+    shape_rule: RuleId | None = None,
 ) -> list[int]:
+    if shape_rule is not None:
+        return _mv1_scope(rows, cols, r * cols + c, shape_rule)
     if use_deviation:
         cr = r - 1
         return [
@@ -77,6 +81,7 @@ class Encrypted2EConstraint(RuleConstraint):
         use_deviation_prime: bool = False,
         use_modulo: bool = False,
         use_cell_rules: bool = False,
+        shape_rule: RuleId | None = None,
     ) -> None:
         board = game_state.board
         if board is None:
@@ -85,6 +90,7 @@ class Encrypted2EConstraint(RuleConstraint):
         self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
         self.use_cell_rules = use_cell_rules
+        self.shape_rule = shape_rule
         if use_modulo:
             self.branch_priority_penalty = 3
         sec = game_state.secondary_board
@@ -111,6 +117,10 @@ class Encrypted2EConstraint(RuleConstraint):
                 idx = r * cols + c
                 if use_cell_rules:
                     eff = cell.effective_cell_rules
+                    c_shape = next(
+                        (sr for sr in (RuleId.K, RuleId.X, RuleId.X_PRIME) if sr in eff),
+                        None,
+                    )
                     scope = _clue_scope(
                         rows,
                         cols,
@@ -118,9 +128,12 @@ class Encrypted2EConstraint(RuleConstraint):
                         c,
                         RuleId.R2D in eff,
                         RuleId.R2D_PRIME in eff,
+                        shape_rule=c_shape,
                     )
                 else:
-                    scope = _clue_scope(rows, cols, r, c, use_deviation, use_deviation_prime)
+                    scope = _clue_scope(
+                        rows, cols, r, c, use_deviation, use_deviation_prime, shape_rule=shape_rule
+                    )
                 if cell.clue_letter:
                     if len(cell.clue_letter) != 1:
                         raise UnsatisfiableBoardError(
@@ -523,6 +536,7 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
         use_deviation_prime: bool = False,
         use_modulo: bool = False,
         use_cell_rules: bool = False,
+        shape_rule: RuleId | None = None,
     ) -> None:
         board = game_state.board
         if board is None:
@@ -531,6 +545,7 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
         self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
         self.use_cell_rules = use_cell_rules
+        self.shape_rule = shape_rule
         if use_modulo:
             self.branch_priority_penalty = 3
         sec = game_state.secondary_board
@@ -560,6 +575,10 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
                 idx = r * cols + c
                 if use_cell_rules:
                     eff = cell.effective_cell_rules
+                    c_shape = next(
+                        (sr for sr in (RuleId.K, RuleId.X, RuleId.X_PRIME) if sr in eff),
+                        None,
+                    )
                     scope = _clue_scope(
                         rows,
                         cols,
@@ -567,9 +586,12 @@ class EncryptedCaret2ECaretConstraint(RuleConstraint):
                         c,
                         RuleId.R2D in eff,
                         RuleId.R2D_PRIME in eff,
+                        shape_rule=c_shape,
                     )
                 else:
-                    scope = _clue_scope(rows, cols, r, c, use_deviation, use_deviation_prime)
+                    scope = _clue_scope(
+                        rows, cols, r, c, use_deviation, use_deviation_prime, shape_rule=shape_rule
+                    )
                 smask = sum(1 << nb for nb in scope)
                 if cell.clue_options is not None:
                     digits: list[int] = []

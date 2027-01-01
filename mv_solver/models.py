@@ -173,6 +173,7 @@ class Cell:
     clue_options: tuple[str, ...] | None = None
     liar_marked: bool = False
     wall_lengths: tuple[int, ...] | None = None
+    wall_tokens: tuple[str, ...] | None = None
     clue_dir: str | None = None
     cell_rule: RuleId | None = None
     cell_rules: tuple[RuleId, ...] = ()
@@ -220,8 +221,22 @@ class Board:
                 elif cell.state == CellState.SECONDARY_LOCKED:
                     sym = "O"
                 elif cell.state == CellState.CLUE:
-                    if cell.wall_lengths is not None:
-                        base = "/".join(str(x) for x in cell.wall_lengths)
+                    if cell.wall_tokens is not None:
+                        w_str = "/".join(cell.wall_tokens)
+                        if cell.liar_marked:
+                            base = f"{w_str}±"
+                        elif cell.raw_text.endswith("?"):
+                            base = f"{w_str}?"
+                        else:
+                            base = w_str
+                    elif cell.wall_lengths is not None:
+                        w_str = "/".join(str(x) for x in cell.wall_lengths)
+                        if cell.liar_marked:
+                            base = f"{w_str}±"
+                        elif cell.raw_text.endswith("?"):
+                            base = f"{w_str}?"
+                        else:
+                            base = w_str
                     elif cell.clue_dir == "V" and cell.clue_value is not None:
                         base = f"↕{cell.clue_value}"
                     elif cell.clue_dir == "H" and cell.clue_value is not None:

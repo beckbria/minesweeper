@@ -1,4 +1,10 @@
-"""Combined 3-grid Encrypted + Liar constraint (`[2E]`/`[2E^]` + `[2L]`/`[2L']`, composable with `[2D]`, `[2D']`, `[2M]`)."""
+"""Combined Encrypted + Liar constraint (`[2E]`/`[2E^]` + `[2L]`/`[2L']`, composable with `[2D]`, `[2D']`, `[2M]`).
+
+Supports both:
+- 3-grid `[&&]` layouts (`secondary` = `[2E]`/`[2E^]` cipher matrix, `tertiary` = `[2L]`/`[2L']` liar matrix)
+- 2-grid shared layouts (`[2E][2L]`/`[2E][2L']` without `[&&]`, where the single `k x k` `secondary` matrix
+  simultaneously encodes letter-to-digit assignments `(d, l_col)` AND primary liar/non-liar coordinates `(r, c)`).
+"""
 
 from __future__ import annotations
 
@@ -21,13 +27,50 @@ from mv_solver.solver.rules.bijection import (
     propagate_2hitting_set_col,
     propagate_bijection,
     propagate_biregular2,
-    propagate_tert_bijection,
+    propagate_liar_exclusivity_and_slots,
 )
 from mv_solver.solver.rules.encrypted_2e import _clue_scope, _matching_counts
+from mv_solver.solver.rules.mv1_connectivity import _assign_mask
+
+
+def encrypted_liar_uses_shared_secondary(
+    game_state: GameState,
+    rules: set[RuleId] | list[RuleId] | None = None,
+) -> bool:
+    """Return True when `[2E]` and `[2L]`/`[2L']` share a single `k x k` secondary tracking board.
+
+    In Minesweeper Variants 2, `[2E][2L]` without `[&&]` displays a single `k x k` secondary grid
+    whose locked cells `'O'` at `(r, c)` simultaneously specify both:
+    - `[2E]` cipher assignment: letter `chr('A' + c)` equals digit `r`, AND
+    - `[2L]`/`[2L']` position: primary cell `(r, c)` is the unique liar (or non-liar) in row `r` and column `c`.
+
+    Returns False for 3-grid `[&&]` layouts (`tertiary_board is not None` or `[&&]` puzzle tag),
+    for 2-to-2 `[2E^]` (incompatible with 1-to-1 `[2L]`), for `[2I]`, or when board/cipher dimensions
+    do not match `k x k`.
+    """
+    rset = set(rules) if rules is not None else set(game_state.hud.rules)
+    if RuleId.R2E not in rset:
+        return False
+    if RuleId.R2L not in rset and RuleId.R2L_PRIME not in rset:
+        return False
+    if RuleId.R2E_CARET in rset or RuleId.R2I in rset:
+        return False
+    if game_state.tertiary_board is not None:
+        return False
+    if game_state.hud.puzzle_id and "[&&]" in game_state.hud.puzzle_id:
+        return False
+    board = game_state.board
+    if board is None or board.rows != board.cols:
+        return False
+    sec = game_state.secondary_board
+    if sec is not None:
+        return sec.rows == board.rows and sec.cols == board.cols
+    k_e = 3 if RuleId.R2M in rset else (5 if RuleId.R2X in rset else board.rows)
+    return k_e == board.rows
 
 
 class EncryptedLiar2E2LConstraint(RuleConstraint):
-    """Unified 3-grid constraint coupling primary mines, secondary cipher (`sec_vals`), and tertiary liar matrix (`tert_vals`)."""
+    """Unified constraint coupling primary mines, cipher matrix, and liar matrix (2-grid shared or 3-grid)."""
 
     is_clue_rule = True
 
@@ -40,6 +83,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
         use_deviation: bool = False,
         use_deviation_prime: bool = False,
         use_modulo: bool = False,
+        shared_secondary: bool = False,
     ) -> None:
         self.rule_id = RuleId.R2E_CARET if caret else RuleId.R2E
         self.caret = caret
@@ -47,6 +91,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
         self.use_deviation = use_deviation
         self.use_deviation_prime = use_deviation_prime
         self.use_modulo = use_modulo
+        self.shared_secondary = shared_secondary
         if use_modulo:
             self.branch_priority_penalty = 3
 
@@ -59,21 +104,33 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
             )
         self.k_l = board.rows
 
-        sec = game_state.secondary_board
-        if sec is not None:
-            if sec.rows != sec.cols or (caret and sec.cols < 2):
+        if shared_secondary:
+            if caret:
                 raise UnsatisfiableBoardError(
-                    f"Encrypted secondary board must be square, got {sec.rows}x{sec.cols}"
+                    "Shared secondary Encrypted+Liar is incompatible with 2-to-2 [2E^]"
                 )
-            self.k_e = sec.cols
+            sec = game_state.secondary_board
+            if sec is not None and (sec.rows != self.k_l or sec.cols != self.k_l):
+                raise UnsatisfiableBoardError(
+                    f"Shared [2E][2L] secondary board must be {self.k_l}x{self.k_l}, got {sec.rows}x{sec.cols}"
+                )
+            self.k_e = self.k_l
         else:
-            self.k_e = 3 if use_modulo else board.rows
+            sec = game_state.secondary_board
+            if sec is not None:
+                if sec.rows != sec.cols or (caret and sec.cols < 2):
+                    raise UnsatisfiableBoardError(
+                        f"Encrypted secondary board must be square, got {sec.rows}x{sec.cols}"
+                    )
+                self.k_e = sec.cols
+            else:
+                self.k_e = 3 if use_modulo else board.rows
 
-        tert = game_state.tertiary_board
-        if tert is not None and (tert.rows != self.k_l or tert.cols != self.k_l):
-            raise UnsatisfiableBoardError(
-                f"Liar tertiary board must be {self.k_l}x{self.k_l}, got {tert.rows}x{tert.cols}"
-            )
+            tert = game_state.tertiary_board
+            if tert is not None and (tert.rows != self.k_l or tert.cols != self.k_l):
+                raise UnsatisfiableBoardError(
+                    f"Liar tertiary board must be {self.k_l}x{self.k_l}, got {tert.rows}x{tert.cols}"
+                )
 
         # Each clue: (idx, l_col, fixed_digits_tuple, scope, scope_mask)
         self.clues: list[tuple[int, int, tuple[int, ...], list[int], int]] = []
@@ -172,44 +229,41 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
     def propagate(self, state: SolverState) -> bool:
         k_e = self.k_e
         k_l = self.k_l
-        n = state.n
-        vals = state.vals
         sec = state.sec_vals
-        tert = state.tert_vals
+        shared = self.shared_secondary
+        liar_vals = sec if shared else state.tert_vals
+        assign_liar = state.assign_sec if shared else state.assign_tert
 
-        # 1. Exclusivity on tertiary liar/non-liar board: a mine can never have 'O' (MINE)
-        for i in range(n):
-            if vals[i] == MINE:
-                if tert[i] == MINE:
-                    return False
-                if tert[i] == UNKNOWN and not state.assign_tert(i, SAFE):
-                    return False
-            elif tert[i] == MINE:
-                if vals[i] == MINE:
-                    return False
-                if vals[i] == UNKNOWN and not state.assign(i, SAFE):
-                    return False
-
-        # 2. Propagate secondary cipher matrix and tertiary liar bijection
+        # 1-2. Liar exclusivity/bijection/safe-slots + cipher matrix
         prev_mark = state.mark()
-        for d_lock, l_col in self.locked_hints:
-            sidx = d_lock * k_e + l_col
-            if sec[sidx] == SAFE:
+        if shared:
+            if not propagate_liar_exclusivity_and_slots(state, k_l, target="sec"):
                 return False
-            if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, MINE):
-                return False
-        if self.caret:
-            if not propagate_biregular2(state, k_e):
-                return False
+            for d_lock, l_col in self.locked_hints:
+                sidx = d_lock * k_e + l_col
+                if sec[sidx] == SAFE:
+                    return False
+                if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, MINE):
+                    return False
         else:
-            if not propagate_bijection(state, k_e):
+            if not propagate_liar_exclusivity_and_slots(state, k_l, target="tert"):
                 return False
-        if not propagate_tert_bijection(state, k_l):
-            return False
+            for d_lock, l_col in self.locked_hints:
+                sidx = d_lock * k_e + l_col
+                if sec[sidx] == SAFE:
+                    return False
+                if sec[sidx] == UNKNOWN and not state.assign_sec(sidx, MINE):
+                    return False
+            if self.caret:
+                if not propagate_biregular2(state, k_e):
+                    return False
+            else:
+                if not propagate_bijection(state, k_e):
+                    return False
         if state.mark() > prev_mark:
             return True
 
-        # 3. Coupled 3-way clue propagation
+        # 3. Coupled clue propagation (2-grid shared or 3-grid)
         truth_tval = MINE if self.liar_prime else SAFE
         liar_tval = SAFE if self.liar_prime else MINE
         use_modulo = self.use_modulo
@@ -221,6 +275,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
         hi_rems: list[int] = []
         mm = state.mine_mask
         um = state.all_mask ^ mm ^ state.safe_mask
+        mark_before = state.mark()
 
         for idx, l_col, fixed_digits, scope, smask in self.clues:
             deg = len(scope)
@@ -237,9 +292,10 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
             if not dom_d:
                 return False
 
-            tv = tert[idx]
+            tv = liar_vals[idx]
             allow_truth = tv != liar_tval
             allow_liar = tv != truth_tval
+            cr, cc = divmod(idx, k_l)
 
             can_be_truth = False
             can_be_liar = False
@@ -248,8 +304,31 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
             hi_c = -1
 
             for d in dom_d:
+                if shared and l_col >= 0:
+                    # On a shared 2-grid [2E][2L]/[2E][2L'] board, locking sec[d, l_col] = O
+                    # simultaneously sets sec[cr, cc]:
+                    # - same cell (d == cr and l_col == cc) => sec[idx] MUST be MINE
+                    # - same row or same col (d == cr xor l_col == cc) => sec[idx] MUST be SAFE
+                    # - disjoint row and col => sec[idx] stays governed by current tv
+                    if d == cr and l_col == cc:
+                        if tv == SAFE:
+                            continue
+                        d_allow_truth = truth_tval == MINE
+                        d_allow_liar = liar_tval == MINE
+                    elif d == cr or l_col == cc:
+                        if tv == MINE:
+                            continue
+                        d_allow_truth = truth_tval == SAFE
+                        d_allow_liar = liar_tval == SAFE
+                    else:
+                        d_allow_truth = allow_truth
+                        d_allow_liar = allow_liar
+                else:
+                    d_allow_truth = allow_truth
+                    d_allow_liar = allow_liar
+
                 d_ok = False
-                if allow_truth:
+                if d_allow_truth:
                     t_cnts = _matching_counts(m, u, d, use_modulo)
                     if t_cnts:
                         can_be_truth = True
@@ -258,7 +337,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
                             lo_c = t_cnts[0]
                         if t_cnts[-1] > hi_c:
                             hi_c = t_cnts[-1]
-                if allow_liar:
+                if d_allow_liar:
                     for tc in (d - 1, d + 1):
                         if 0 <= tc <= max_domain:
                             l_cnts = _matching_counts(m, u, tc, use_modulo)
@@ -277,11 +356,11 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
 
             if tv == UNKNOWN:
                 if not can_be_truth:
-                    if not state.assign_tert(idx, liar_tval):
+                    if not assign_liar(idx, liar_tval):
                         return False
                     return True
                 if not can_be_liar:
-                    if not state.assign_tert(idx, truth_tval):
+                    if not assign_liar(idx, truth_tval):
                         return False
                     return True
 
@@ -301,15 +380,13 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
                 return False
             if u > 0:
                 if m == hi_c:
-                    for nb in scope:
-                        if vals[nb] == UNKNOWN and not state.assign(nb, SAFE):
-                            return False
+                    if not _assign_mask(state, u_m, SAFE):
+                        return False
                     u_m = 0
                     u = 0
                 elif m + u == lo_c:
-                    for nb in scope:
-                        if vals[nb] == UNKNOWN and not state.assign(nb, MINE):
-                            return False
+                    if not _assign_mask(state, u_m, MINE):
+                        return False
                     m += u
                     u_m = 0
                     u = 0
@@ -323,6 +400,9 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
             for l_col, masks in by_letter_masks.items():
                 if not propagate_2hitting_set_col(state, k_e, l_col, masks):
                     return False
+
+        if state.mark() > mark_before:
+            return True
 
         # 4. Pairwise subset/difference bounds across overlapping clues (non-modulo)
         if not use_modulo:
@@ -340,51 +420,36 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
                 if lo_i - hi_j > c_ij or lo_j - hi_i > c_ji:
                     return False
                 if lo_i - hi_j == c_ij:
-                    bits = diff_ij
-                    while bits:
-                        lsb = bits & -bits
-                        if not state.assign(lsb.bit_length() - 1, MINE):
-                            return False
-                        bits ^= lsb
-                    bits = diff_ji
-                    while bits:
-                        lsb = bits & -bits
-                        if not state.assign(lsb.bit_length() - 1, SAFE):
-                            return False
-                        bits ^= lsb
+                    if diff_ij and not _assign_mask(state, diff_ij, MINE):
+                        return False
+                    if diff_ji and not _assign_mask(state, diff_ji, SAFE):
+                        return False
                 elif lo_j - hi_i == c_ji:
-                    bits = diff_ji
-                    while bits:
-                        lsb = bits & -bits
-                        if not state.assign(lsb.bit_length() - 1, MINE):
-                            return False
-                        bits ^= lsb
-                    bits = diff_ij
-                    while bits:
-                        lsb = bits & -bits
-                        if not state.assign(lsb.bit_length() - 1, SAFE):
-                            return False
-                        bits ^= lsb
+                    if diff_ji and not _assign_mask(state, diff_ji, MINE):
+                        return False
+                    if diff_ij and not _assign_mask(state, diff_ij, SAFE):
+                        return False
 
         return True
 
     def check_complete(self, state: SolverState) -> bool:
         k_e = self.k_e
         k_l = self.k_l
+        shared = self.shared_secondary
         if self.caret:
             if not check_biregular2_complete(state, k_e):
                 return False
         else:
             if not check_bijection_complete(state, k_e):
                 return False
-        if not check_tert_bijection_complete(state, k_l):
+        if not shared and not check_tert_bijection_complete(state, k_l):
             return False
 
         vals = state.vals
         sec = state.sec_vals
-        tert = state.tert_vals
+        liar_vals = sec if shared else state.tert_vals
         for i in range(state.n):
-            if vals[i] == MINE and tert[i] == MINE:
+            if vals[i] == MINE and liar_vals[i] == MINE:
                 return False
 
         truth_tval = MINE if self.liar_prime else SAFE
@@ -393,7 +458,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
             actual = sum(1 for nb in scope if vals[nb] == MINE)
             if use_modulo:
                 actual %= 3
-            is_truth = tert[idx] == truth_tval
+            is_truth = liar_vals[idx] == truth_tval
             if l_col < 0:
                 d_cands = list(fixed_digits)
             else:
@@ -414,14 +479,31 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
                 priority_cols=self.present_letters,
                 priority_only=state.unknown_count > 0,
             )
-        return choose_bijection_branch(
+        c_let = choose_bijection_branch(
             state,
             self.k_e,
             priority_cols=self.present_letters,
             priority_only=state.unknown_count > 0,
         )
+        if not self.shared_secondary:
+            return c_let
+        c_liar = choose_liar_clue_branch(
+            state,
+            self.k_l,
+            self._clue_indices,
+            priority_cols=self.clue_cols,
+            priority_rows=self.clue_rows,
+            target="sec",
+        )
+        if not c_let:
+            return c_liar
+        if not c_liar:
+            return c_let
+        return c_let if len(c_let) <= len(c_liar) else c_liar
 
     def priority_tert_branch_candidates(self, state: SolverState) -> list[int]:
+        if self.shared_secondary:
+            return []
         return choose_liar_clue_branch(
             state,
             self.k_l,
@@ -434,7 +516,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         vals = state.vals
         sec = state.sec_vals
-        tert = state.tert_vals
+        liar_vals = sec if self.shared_secondary else state.tert_vals
         k_e = self.k_e
         best_score = 10_000
         best_unks: list[int] = []
@@ -443,7 +525,7 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
             if not unks:
                 continue
             allowed = 1 if l_col < 0 else sum(1 for d in range(k_e) if sec[d * k_e + l_col] != SAFE)
-            liar_pen = 0 if tert[idx] != UNKNOWN else 5
+            liar_pen = 0 if liar_vals[idx] != UNKNOWN else 5
             score = allowed * 10 + liar_pen + len(unks)
             if score < best_score:
                 best_score = score

@@ -22,6 +22,7 @@ from mv_solver.solver.rules.bijection import (
     propagate_2hitting_set_col,
     propagate_bijection,
     propagate_biregular2,
+    propagate_liar_exclusivity_and_slots,
 )
 
 
@@ -1447,24 +1448,11 @@ class LiarArea2L2AConstraint(RuleConstraint):
 
     def propagate(self, state: SolverState) -> bool:
         k = self.k
-        n = state.n
         vals = state.vals
         sec = state.sec_vals
 
-        for i in range(n):
-            if vals[i] == MINE:
-                if sec[i] == MINE:
-                    return False
-                if sec[i] == UNKNOWN and not state.assign_sec(i, SAFE):
-                    return False
-            elif sec[i] == MINE:
-                if vals[i] == MINE:
-                    return False
-                if vals[i] == UNKNOWN and not state.assign(i, SAFE):
-                    return False
-
         prev_mark = state.mark()
-        if not propagate_bijection(state, k):
+        if not propagate_liar_exclusivity_and_slots(state, k, target="sec"):
             return False
         if state.mark() > prev_mark:
             return True

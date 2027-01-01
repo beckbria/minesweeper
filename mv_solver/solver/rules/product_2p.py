@@ -22,6 +22,7 @@ from mv_solver.solver.rules.bijection import (
     propagate_2hitting_set_col,
     propagate_bijection,
     propagate_biregular2,
+    propagate_liar_exclusivity_and_slots,
 )
 
 
@@ -369,22 +370,9 @@ class LiarProduct2L2PConstraint(RuleConstraint):
         vals = state.vals
         sec = state.sec_vals
 
-        # 1. Exclusivity: a mine can never be a liar, and a liar must be safe
-        for i in range(n):
-            if vals[i] == MINE:
-                if sec[i] == MINE:
-                    return False
-                if sec[i] == UNKNOWN and not state.assign_sec(i, SAFE):
-                    return False
-            elif sec[i] == MINE:
-                if vals[i] == MINE:
-                    return False
-                if vals[i] == UNKNOWN and not state.assign(i, SAFE):
-                    return False
-
-        # 2. Exact 1 liar per row and column
+        # 1-2. Bitmask exclusivity, bijection, and global safe-slot bound
         prev_mark = state.mark()
-        if not propagate_bijection(state, k):
+        if not propagate_liar_exclusivity_and_slots(state, k, target="sec"):
             return False
         if state.mark() > prev_mark:
             return True

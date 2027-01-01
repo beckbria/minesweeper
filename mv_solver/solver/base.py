@@ -71,6 +71,9 @@ class SolverState:
         self.sec_vals: list[int] = [UNKNOWN] * self.sec_n
         self.sec_locked_count = 0
         self.sec_rejected_count = 0
+        self.sec_mine_mask = 0
+        self.sec_safe_mask = 0
+        self.sec_all_mask = (1 << self.sec_n) - 1
         self.sec_change_seq: int = 0
         self._sec_bij_clean_seq: int = -1
         self._sec_bij_clean_k: int = 0
@@ -83,6 +86,9 @@ class SolverState:
         self.tert_vals: list[int] = [UNKNOWN] * self.tert_n
         self.tert_locked_count = 0
         self.tert_rejected_count = 0
+        self.tert_mine_mask = 0
+        self.tert_safe_mask = 0
+        self.tert_all_mask = (1 << self.tert_n) - 1
         self.tert_change_seq: int = 0
         self._tert_bij_clean_seq: int = -1
         self._tert_bij_clean_k: int = 0
@@ -149,8 +155,10 @@ class SolverState:
                     sec_vals[raw] = UNKNOWN
                     if sv == MINE:
                         self.sec_locked_count -= 1
+                        self.sec_mine_mask ^= 1 << raw
                     elif sv == SAFE:
                         self.sec_rejected_count -= 1
+                        self.sec_safe_mask ^= 1 << raw
                     self.sec_change_seq += 1
                 else:
                     tidx = raw - TERT_TRAIL_OFFSET
@@ -158,8 +166,10 @@ class SolverState:
                     tert_vals[tidx] = UNKNOWN
                     if tv == MINE:
                         self.tert_locked_count -= 1
+                        self.tert_mine_mask ^= 1 << tidx
                     elif tv == SAFE:
                         self.tert_rejected_count -= 1
+                        self.tert_safe_mask ^= 1 << tidx
                     self.tert_change_seq += 1
 
     def assign(self, idx: int, val: int) -> bool:
@@ -244,10 +254,13 @@ class SolverState:
         self.trail.append(~sidx)
         self.changed = True
         self.sec_change_seq += 1
+        bit = 1 << sidx
         if val == MINE:
             self.sec_locked_count += 1
+            self.sec_mine_mask |= bit
         else:
             self.sec_rejected_count += 1
+            self.sec_safe_mask |= bit
         return True
 
     def assign_tert(self, tidx: int, val: int) -> bool:
@@ -261,10 +274,13 @@ class SolverState:
         self.trail.append(~(TERT_TRAIL_OFFSET + tidx))
         self.changed = True
         self.tert_change_seq += 1
+        bit = 1 << tidx
         if val == MINE:
             self.tert_locked_count += 1
+            self.tert_mine_mask |= bit
         else:
             self.tert_rejected_count += 1
+            self.tert_safe_mask |= bit
         return True
 
     def snapshot(self) -> list[int]:

@@ -22,7 +22,11 @@ from mv_solver.solver.base import MINE, SAFE, UNKNOWN, SolverState, Unsatisfiabl
 from mv_solver.solver.engine import SolverEngine
 from mv_solver.solver.symmetry import compute_coupled_symmetries
 from mv_solver.solver.rules import build_constraints
-from mv_solver.solver.rules.bijection import choose_liar_clue_branch
+from mv_solver.solver.rules.bijection import (
+    _max_matching,
+    choose_liar_clue_branch,
+    propagate_bijection,
+)
 from mv_solver.solver.rules.connected_2c import Connected2CConstraint
 from mv_solver.solver.rules.cross_2x import CrossPrime2XConstraint
 from mv_solver.solver.rules.group_2g import DualDConstraint, Group2GConstraint, GroupPrime2GConstraint
@@ -881,6 +885,221 @@ class TestFinding7DualSymmetry2IPruneAndTieredBudget(unittest.TestCase):
         far_calls = [lim for idx, lim in seen_limits if max(divmod(idx, 6)) >= 3]
         if far_calls:
             self.assertTrue(all(lim == 1_000 for lim in far_calls))
+
+
+class TestUnbalancedLiarAndBijectionOptimizations(unittest.TestCase):
+    def test_2u_2l_8x24_28_593_regression_instant_root_deduction(self) -> None:
+        """Regression for [2U][2L][&&]8x24-28-593: F!=7, H!=7 -> A=7, col A mines, and (4,1) SAFE at root."""
+        pri_rows = [
+            ".  .  . 2?  .  .  .  .",
+            ".  .  .  .  ?  .  .  .",
+            ".  .  .  .  .  .  .  .",
+            ". 3?  .  .  .  .  .  .",
+            "3? . 2?  . 1?  .  .  .",
+            ".  ?  . 1?  .  .  .  .",
+            ".  .  .  .  ?  ? 3?  .",
+            ".  . 1?  .  .  . 1?  ?",
+        ]
+        sec_rows = [
+            ". . . . . . . .",
+            ". . . . X . . .",
+            ". . . . . . . .",
+            ". . . . . . . .",
+            ". . . . . . . .",
+            ". X . . . . . .",
+            ". . . . X X . .",
+            ". . . . . . . X",
+        ]
+        tert_rows = [
+            ". . . . . . . .",
+            ". . . . . . . .",
+            ". . . . . . . .",
+            ". . . . . . . .",
+            ". . . . . . . .",
+            ". . . . . . . .",
+            ". . . . X . . .",
+            ". X X X X . X .",
+        ]
+        pcells = []
+        for r, line in enumerate(pri_rows):
+            row = []
+            for c, tok in enumerate(line.split()):
+                if tok == ".":
+                    row.append(Cell(r, c, CellState.UNREVEALED))
+                elif tok == "?":
+                    row.append(Cell(r, c, CellState.HIDDEN_CLUE))
+                else:
+                    row.append(Cell(r, c, CellState.CLUE, clue_value=int(tok.rstrip("?"))))
+            pcells.append(row)
+        scells = [
+            [
+                Cell(r, c, CellState.SECONDARY_REJECTED if tok == "X" else CellState.SECONDARY_UNDECIDED)
+                for c, tok in enumerate(line.split())
+            ]
+            for r, line in enumerate(sec_rows)
+        ]
+        tcells = [
+            [
+                Cell(r, c, CellState.SECONDARY_REJECTED if tok == "X" else CellState.SECONDARY_UNDECIDED)
+                for c, tok in enumerate(line.split())
+            ]
+            for r, line in enumerate(tert_rows)
+        ]
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2U, RuleId.R2L],
+                total_mines=28,
+                remaining_mines=28,
+                remaining_cells=50,
+            ),
+            board=Board(8, 8, pcells),
+            secondary_board=Board(8, 8, scells),
+            tertiary_board=Board(8, 8, tcells),
+        )
+        solver = SolverEngine()
+        # Verify key deductions happen purely at root propagation (0 DFS nodes)
+        st, _cons = solver._init_state(gs)
+        self.assertEqual(st.tert_vals[7 * 8 + 5], SAFE)  # F != 7 (hidden ? can't be liar)
+        self.assertEqual(st.tert_vals[7 * 8 + 7], SAFE)  # H != 7 (hidden ? can't be liar)
+        self.assertEqual(st.tert_vals[7 * 8 + 0], MINE)  # A = 7 locked!
+        for r in (0, 1, 2, 3, 5, 6, 7):
+            self.assertEqual(st.vals[r * 8 + 0], MINE)
+        self.assertEqual(st.sec_vals[4 * 8 + 0], MINE)  # (4,0) locked as liar in col A / row 4
+        self.assertEqual(st.vals[4 * 8 + 1], SAFE)  # (4,1) forced SAFE!
+        self.assertEqual(st.tert_vals[5 * 8 + 4], SAFE)  # E != 5 (all 3 safes in E rejected on [2L])
+        self.assertEqual(st.tert_vals[6 * 8 + 3], SAFE)  # D != 6 (clue (4,4)=1 overlap)
+        self.assertEqual(st.tert_vals[6 * 8 + 5], SAFE)  # F != 6 (clue (4,4)=1 overlap)
+
+        # Full find_forced_moves with default 200k node limit should return all 38 moves cleanly
+        moves = solver.find_forced_moves(gs)
+        self.assertEqual(len(moves), 38)
+        self.assertIn(Move(4, 1, Action.REVEAL, board_target="primary", reason="Unit/structural propagation"), moves)
+        self.assertIn(Move(7, 0, Action.SECONDARY_LOCK, board_target="tertiary", reason="Unit/bijection propagation"), moves)
+
+    def test_2u_2uprime_with_2l_exact_slack_and_clue_overlap_bounds(self) -> None:
+        """Verify [2U]/[2U']+[2L] safe-slot slack forcing and clue<->line overlap tightening."""
+        solver = SolverEngine()
+        # 1. Exact-slack forcing: 4x4 [2U'][2L] where row 0 is locked to 3 mines on [2U'],
+        #    (0, 0) is rejected on [2L] (unknown primary), and no known SAFE cell is in row 0.
+        #    Row 0 has 4 unknowns and needs 3 mines + 1 safe liar -> (0, 0) cannot be the safe
+        #    liar, so (0, 0) MUST be MINE at root!
+        sec_2l = _make_sec_board(4, 4, rejects={(0, 0)})
+        tert_2up = _make_sec_board(4, 4, locks={(0, 3)})
+        gs_slack = _make_game_state(
+            4,
+            4,
+            [RuleId.R2U_PRIME, RuleId.R2L],
+            total_mines=6,
+            secondary_board=sec_2l,
+            tertiary_board=tert_2up,
+        )
+        st_slack, _ = solver._init_state(gs_slack)
+        self.assertEqual(st_slack.vals[0], MINE)
+
+        # 2. Clue <-> column overlap: 5x5 [2U][V] with clue (2, 3) = 7 overlapping 3 cells
+        #    of col 4 and 5 cells outside col 4 -> col 4 must have >= 7 - 5 = 2 mines ->
+        #    col 4 cannot have 0 or 1 mines at root!
+        gs_ov = _make_game_state(
+            5,
+            5,
+            [RuleId.R2U, RuleId.V],
+            total_mines=10,
+            clues={(2, 3): 7},
+            secondary_board=_make_sec_board(5, 5),
+        )
+        st_ov, _ = solver._init_state(gs_ov)
+        self.assertEqual(st_ov.sec_vals[0 * 5 + 4], SAFE)
+        self.assertEqual(st_ov.sec_vals[1 * 5 + 4], SAFE)
+
+        # 3. Single omitted-count rejection when t_rows == cols + 1 with total_mines:
+        #    5x5 [2U] with total_mines=11 (t_rows=6, sum 0..5 = 15 -> omitted = 4).
+        gs_om = _make_game_state(
+            5,
+            5,
+            [RuleId.R2U, RuleId.V],
+            total_mines=11,
+            secondary_board=_make_sec_board(6, 5),
+        )
+        st_om, _ = solver._init_state(gs_om)
+        for c in range(5):
+            self.assertEqual(st_om.sec_vals[4 * 5 + c], SAFE)
+
+    def test_global_2l_safe_slot_lower_bound(self) -> None:
+        """[2L]+[R] detects insufficient safe slots and forces mines when rem_safe == rows_need."""
+        solver = SolverEngine()
+        # 4x4 [2L] with total_mines=12 -> rem_safe=4; all 4 rows have no known SAFE cells yet
+        # (rows_need=4 == rem_safe). Marking (0, 0) X on [2L] leaves it unable to be row 0's
+        # lone safe liar -> (0, 0) is forced MINE at root!
+        gs = _make_game_state(
+            4,
+            4,
+            [RuleId.R2L],
+            total_mines=12,
+            secondary_board=_make_sec_board(4, 4, rejects={(0, 0)}),
+        )
+        st, _ = solver._init_state(gs)
+        self.assertEqual(st.vals[0], MINE)
+
+        # 4x4 [2L] with total_mines=13 -> only 3 safe cells total, impossible to place 4 liars!
+        gs_bad = _make_game_state(
+            4,
+            4,
+            [RuleId.R2L],
+            total_mines=13,
+            secondary_board=_make_sec_board(4, 4),
+        )
+        with self.assertRaises(UnsatisfiableBoardError):
+            solver._init_state(gs_bad)
+
+    def test_bitmask_bijection_matches_reference_fuzz(self) -> None:
+        """Fuzz bitmask Régin AllDifferent (`propagate_bijection`) vs brute-force matching."""
+        rng = random.Random(2026)
+        for k in (3, 4, 5, 6, 7):
+            for trial in range(25):
+                st = SolverState(k, k, sec_rows=k, sec_cols=k)
+                perm = list(range(k))
+                rng.shuffle(perm)
+                for r in range(k):
+                    for c in range(k):
+                        if c != perm[r] and rng.random() < 0.55:
+                            st.assign_sec(r * k + c, SAFE)
+                if trial % 5 == 0:
+                    st.assign_sec(rng.randrange(k * k), SAFE)
+                if trial % 4 == 0:
+                    r0 = rng.randrange(k)
+                    if st.sec_vals[r0 * k + perm[r0]] == UNKNOWN:
+                        st.assign_sec(r0 * k + perm[r0], MINE)
+                snap = list(st.sec_vals)
+                ok = propagate_bijection(st, k)
+                ref = list(snap)
+                for r in range(k):
+                    for c in range(k):
+                        if ref[r * k + c] == MINE:
+                            for cc in range(k):
+                                if cc != c:
+                                    ref[r * k + cc] = SAFE
+                            for rr in range(k):
+                                if rr != r:
+                                    ref[rr * k + c] = SAFE
+                m_ref, _ = _max_matching(k, ref)
+                if m_ref < k:
+                    self.assertFalse(ok)
+                    continue
+                self.assertTrue(ok)
+                for r in range(k):
+                    for c in range(k):
+                        if ref[r * k + c] == UNKNOWN:
+                            m_with, _ = _max_matching(k, ref, skip_row=r, skip_col=c)
+                            m_without, _ = _max_matching(k, ref, forbid_edge=(r, c))
+                            v = st.sec_vals[r * k + c]
+                            if m_with < k - 1:
+                                self.assertEqual(v, SAFE)
+                            elif m_without < k:
+                                self.assertEqual(v, MINE)
+                            else:
+                                self.assertEqual(v, UNKNOWN)
 
 
 if __name__ == "__main__":

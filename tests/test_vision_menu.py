@@ -60,13 +60,11 @@ class TestVisionMenu(unittest.TestCase):
                         sum(1 for e in ms.entries if e.bright_border),
                         bright_total,
                     )
-                    # Bright-bordered entries must be sorted before dimmed ones
-                    seen_dim = False
-                    for e in ms.entries:
-                        if not e.bright_border:
-                            seen_dim = True
-                        else:
-                            self.assertFalse(seen_dim)
+                    # Entries must remain in natural row-major order (darker-grey levels are not deferred)
+                    if fname == "mv2-levels2.png":
+                        first_dim_idx = next(i for i, e in enumerate(ms.entries) if not e.bright_border)
+                        last_bright_idx = max(i for i, e in enumerate(ms.entries) if e.bright_border)
+                        self.assertLess(first_dim_idx, last_bright_idx)
                     # Right sidebar (x >= 0.80 * w) must always be excluded
                     for e in ms.entries:
                         self.assertLess(e.rect.center[0], im.width * 0.80)
@@ -210,20 +208,24 @@ class TestVisionMenu(unittest.TestCase):
                     [s.is_grid_nav for s in shifted.nav_sections],
                     [s.is_grid_nav for s in native.nav_sections],
                 )
+                self.assertEqual(
+                    [s.has_optional_levels for s in shifted.nav_sections],
+                    [s.has_optional_levels for s in native.nav_sections],
+                )
 
     def test_section_navigation_sidebar_detection(self) -> None:
         cases = [
-            ("level-list-full.png", 14, 5, 2, 7, 0, [6, 7, 8, 9, 10, 12], 2),
-            ("level-list-unsolved.png", 9, 0, 7, 2, 0, [], 2),
-            ("extra-levels.png", 14, 5, 2, 7, 4, [6, 7, 8, 9, 10, 12], 2),
-            ("grid-unsolved.png", 14, 5, 2, 7, 7, [6, 7, 8, 9, 10, 12], 2),
-            ("grid-solved.png", 14, 5, 2, 7, 6, [6, 7, 8, 9, 10, 12], 2),
-            ("mv2-levels0.png", 14, 0, 1, 13, 0, [8, 9, 10, 12, 13], 3),
-            ("mv2-levels1.png", 18, 0, 4, 14, 1, [9, 10, 12, 14, 16], 4),
-            ("mv2-levels2.png", 14, 0, 1, 13, 5, [8, 9, 10, 12, 13], 3),
-            ("mv2-grid.png", 14, 0, 1, 13, 8, [8, 9, 10, 12, 13], 3),
+            ("level-list-full.png", 14, 5, 2, 7, 0, [6, 7, 8, 9, 10, 12], [], 2),
+            ("level-list-unsolved.png", 9, 0, 7, 2, 0, [], [], 2),
+            ("extra-levels.png", 14, 5, 2, 7, 4, [6, 7, 8, 9, 10, 12], [], 2),
+            ("grid-unsolved.png", 14, 5, 2, 7, 7, [6, 7, 8, 9, 10, 12], [], 2),
+            ("grid-solved.png", 14, 5, 2, 7, 6, [6, 7, 8, 9, 10, 12], [], 2),
+            ("mv2-levels0.png", 14, 0, 1, 13, 0, [8, 9, 10, 12, 13], [5, 6], 3),
+            ("mv2-levels1.png", 18, 0, 4, 14, 1, [9, 10, 12, 14, 16], [6, 7], 4),
+            ("mv2-levels2.png", 14, 0, 1, 13, 5, [8, 9, 10, 12, 13], [5, 6], 3),
+            ("mv2-grid.png", 14, 0, 1, 13, 8, [8, 9, 10, 12, 13], [5, 6], 3),
         ]
-        for fname, total, comp, locked, elig, sel_idx, grid_nav_idxs, exp_cols in cases:
+        for fname, total, comp, locked, elig, sel_idx, grid_nav_idxs, opt_nav_idxs, exp_cols in cases:
             base = Image.open(UX / fname).convert("RGB")
             for sz in [None, (1920, 1080), (1280, 720), (908, 511)]:
                 im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
@@ -238,6 +240,8 @@ class TestVisionMenu(unittest.TestCase):
                     self.assertEqual(selected_indices, [sel_idx])
                     actual_grid_nav = [i for i, s in enumerate(ms.nav_sections) if s.is_grid_nav]
                     self.assertEqual(actual_grid_nav, grid_nav_idxs)
+                    actual_opt_nav = [i for i, s in enumerate(ms.nav_sections) if s.has_optional_levels]
+                    self.assertEqual(actual_opt_nav, opt_nav_idxs)
                     # Verify distinct sidebar x-columns are all detected
                     col_centers: list[float] = []
                     for s in ms.nav_sections:

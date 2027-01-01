@@ -2440,7 +2440,9 @@ class SolverController:
             grid_verify_nav = sum(
                 1
                 for s in menu.nav_sections
-                if s.is_grid_nav and s.status == MenuEntryStatus.COMPLETED and not s.selected
+                if (s.is_grid_nav or s.has_optional_levels)
+                and s.status == MenuEntryStatus.COMPLETED
+                and not s.selected
             )
             extra = (
                 f" and {grid_verify_nav} completed grid section(s) to verify"
@@ -2552,7 +2554,7 @@ class SolverController:
                     next_nav_candidates = [
                         s
                         for s in menu.nav_sections
-                        if s.is_grid_nav
+                        if (s.is_grid_nav or s.has_optional_levels)
                         and s.status == MenuEntryStatus.COMPLETED
                         and not s.selected
                         and not any(entries_match(s, v) for v in visited_nav)

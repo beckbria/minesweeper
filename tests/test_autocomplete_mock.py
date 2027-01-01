@@ -1306,16 +1306,16 @@ class TestFullautoMock(unittest.TestCase):
                             px[x, y] = (0, 0, 0)
             return out
 
-        # Pick 1 eligible entry on mv2-levels0, 1 bright + 1 dimmed on mv2-levels2,
+        # Pick 1 eligible entry on mv2-levels0, an earlier dimmed entry (EM5) + a later white entry (UEL&5) on mv2-levels2,
         # and 1 primary-rectangle + 1 right-rectangle entry on mv2-grid.
         l0_idx = next(i for i, e in enumerate(m_l0.entries) if e.status == MenuEntryStatus.ELIGIBLE)
-        l2_bright_idx = next(
-            i for i, e in enumerate(m_l2.entries)
-            if e.status == MenuEntryStatus.ELIGIBLE and e.bright_border
-        )
         l2_dim_idx = next(
             i for i, e in enumerate(m_l2.entries)
             if e.status == MenuEntryStatus.ELIGIBLE and not e.bright_border
+        )
+        l2_bright_after_dim_idx = next(
+            i for i, e in enumerate(m_l2.entries)
+            if i > l2_dim_idx and e.status == MenuEntryStatus.ELIGIBLE and e.bright_border
         )
         grid_pri_idx = next(
             i for i, e in enumerate(m_grid.entries)
@@ -1327,12 +1327,14 @@ class TestFullautoMock(unittest.TestCase):
         )
 
         # In sidebar: mark all non-locked sections yellow EXCEPT idx 5 (&') and idx 8 (5);
-        # idx 9 (5+) is yellow + is_grid_nav so Phase 2 must visit it too.
+        # idx 6 (&'!) is yellow + has_optional_levels and idx 9 (5+) is yellow + is_grid_nav
+        # so Phase 2 must verify BOTH of them (catching leftover darker-grey levels even when yellow).
         yellow_nav = {0, 1, 2, 3, 4, 6, 7, 9, 10, 12, 13}
 
         pages_base = {
             0: (mv2_l0, m_l0.entries, m_l0.nav_sections, {l0_idx}),
-            5: (mv2_l2, m_l2.entries, m_l2.nav_sections, {l2_bright_idx, l2_dim_idx}),
+            5: (mv2_l2, m_l2.entries, m_l2.nav_sections, {l2_dim_idx, l2_bright_after_dim_idx}),
+            6: (mv2_l2, m_l2.entries, m_l2.nav_sections, {l2_dim_idx}),
             8: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_pri_idx, grid_sec_idx}),
             9: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_sec_idx}),
             10: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
@@ -1407,25 +1409,27 @@ class TestFullautoMock(unittest.TestCase):
             )
 
         self.assertEqual(res.outcome, "FULLAUTO_DONE")
-        # Visited: start (0) -> eligible (&'=5, 5=8) -> completed grid_nav verification (5+=9, 6=10, 7=12, 8=13)
-        self.assertEqual(backend.nav_visited, [0, 5, 8, 9, 10, 12, 13])
+        # Visited: start (0) -> eligible (&'=5, 5=8) -> Phase 2 verification (&'!=6, 5+=9, 6=10, 7=12, 8=13)
+        self.assertEqual(backend.nav_visited, [0, 5, 8, 6, 9, 10, 12, 13])
         # Solved entries in expected order:
         # - mv2-levels0 entry
-        # - mv2-levels2 bright entry before dimmed entry
+        # - mv2-levels2 earlier darker-grey entry before lower white entry (row-major, not skipped!)
         # - mv2-grid primary rectangle entry before right-rectangle entry
+        # - &'! verified yellow page darker-grey entry
         # - 5+ verified grid right-rectangle entry
         self.assertEqual(
             backend.clicked_entries,
             [
                 (0, l0_idx),
-                (5, l2_bright_idx),
                 (5, l2_dim_idx),
+                (5, l2_bright_after_dim_idx),
                 (8, grid_pri_idx),
                 (8, grid_sec_idx),
+                (6, l2_dim_idx),
                 (9, grid_sec_idx),
             ],
         )
-        self.assertEqual(res.sections_completed, 6)
+        self.assertEqual(res.sections_completed, 7)
         self.assertEqual(res.sections_failed, 0)
 
     def test_real_screenshot_mv2_four_column_sidebar_navigation(self) -> None:
@@ -1507,7 +1511,7 @@ class TestFullautoMock(unittest.TestCase):
 
         # Leave one eligible section in each of the 4 columns:
         # start at idx 1 (col 2: Flag_1) -> idx 2 (col 3: Flag_1!) -> idx 7 (col 1: &'!) -> idx 9 (col 0: 5)
-        # Plus Phase 2 verifies yellow grid navs: idx 10 (col 2: 5+), 12 (6), 14 (7), 16 (8)
+        # Plus Phase 2 verifies yellow optional/grid navs: idx 6 (&'), 10 (col 2: 5+), 12 (6), 14 (7), 16 (8)
         yellow_nav = {0, 1, 3, 4, 5, 6, 8, 10, 12, 14, 16}
 
         l2_4c = _with_4col_sidebar(mv2_l2)
@@ -1515,6 +1519,7 @@ class TestFullautoMock(unittest.TestCase):
         pages = {
             1: (mv2_l1, m_l1.entries, {l1_elig}),
             2: (mv2_l1, m_l1.entries, {l1_elig}),
+            6: (l2_4c, m_l2.entries, set()),
             7: (l2_4c, m_l2.entries, {l2_elig}),
             9: (grid_4c, m_grid.entries, {grid_elig}),
             10: (grid_4c, m_grid.entries, set()),
@@ -1588,8 +1593,8 @@ class TestFullautoMock(unittest.TestCase):
             )
 
         self.assertEqual(res.outcome, "FULLAUTO_DONE")
-        # Navigated across all 4 columns: col 2 (1) -> col 3 (2) -> col 1 (7) -> col 0 (9) -> Phase 2 grid_nav (10, 12, 14, 16)
-        self.assertEqual(backend.nav_visited, [1, 2, 7, 9, 10, 12, 14, 16])
+        # Navigated across all 4 columns: col 2 (1) -> col 3 (2) -> col 1 (7) -> col 0 (9) -> Phase 2 verification (6, 10, 12, 14, 16)
+        self.assertEqual(backend.nav_visited, [1, 2, 7, 9, 6, 10, 12, 14, 16])
         self.assertEqual(
             backend.clicked_entries,
             [(1, l1_elig), (2, l1_elig), (7, l2_elig), (9, grid_elig)],

@@ -486,6 +486,63 @@ def _is_grid_nav_box(rgb: Image.Image, rect: Rect, status: MenuEntryStatus) -> b
     return True
 
 
+def _is_ampersand_nav_box(rgb: Image.Image, rect: Rect, status: MenuEntryStatus) -> bool:
+    """Return True if a sidebar navigation box displays MV2's `&'` or `&'!` label.
+
+    These MV2 level-list pages contain darker-grey optional rows (such as `EM`, `EP`,
+    `LA`, `EL`, `UL`, `UEL`) that can remain unsolved even after the sidebar tab turns
+    yellow, so `--fullauto` verifies them in Phase 2 alongside numeric grid tabs.
+    """
+    if status == MenuEntryStatus.LOCKED:
+        return False
+    pad = max(2, int(min(rect.w, rect.h) * 0.08))
+    x0 = rect.x + pad
+    y0 = rect.y + pad
+    x1 = rect.x + rect.w - pad
+    y1 = rect.y + rect.h - pad
+    if x1 <= x0 or y1 <= y0:
+        return False
+    crop_rgb = rgb.crop((x0, y0, x1, y1))
+    cw, ch = crop_rgb.size
+    raw = crop_rgb.tobytes()
+    fg_bytes = bytearray(cw * ch)
+    for idx in range(cw * ch):
+        pr, pg, pb = raw[idx * 3], raw[idx * 3 + 1], raw[idx * 3 + 2]
+        if max(pr, pg, pb) > 155:
+            fg_bytes[idx] = int(0.299 * pr + 0.587 * pg + 0.114 * pb)
+    fg_im = Image.frombytes("L", (cw, ch), bytes(fg_bytes))
+    boxes = segment_text_line(fg_im, thresh=100, do_strip=False, split_thresh=140)
+    if not (2 <= len(boxes) <= 3):
+        return False
+    work = list(boxes)
+    if len(work) == 3:
+        lx0, ly0, lx1, ly1 = work[-1]
+        lw, lh = lx1 - lx0, ly1 - ly0
+        if lw / max(1, lh) < 0.45 and lh >= ch * 0.35:
+            work.pop()
+        else:
+            return False
+    if len(work) != 2:
+        return False
+    # Second box must be a small superscript prime in the upper half
+    _px0, py0, _px1, py1 = work[1]
+    ph = py1 - py0
+    if not (ph <= ch * 0.35 and (py0 + py1) / 2 < ch * 0.50):
+        return False
+    # First box must be ampersand (roughly square, tall, neither `+` nor a digit)
+    ax0, ay0, ax1, ay1 = work[0]
+    aw, ah = ax1 - ax0, ay1 - ay0
+    if ah < ch * 0.35 or not (0.70 <= aw / max(1, ah) <= 1.35):
+        return False
+    ag = fg_im.crop((ax0, ay0, ax1, ay1))
+    if _is_plus_glyph(ag, ch):
+        return False
+    ch_pred, score = recognize_board_glyph(ag, allow_radical=False, allow_question=True)
+    if ch_pred.isdigit() and score >= 0.55:
+        return False
+    return True
+
+
 def _has_selected_background(rgb: Image.Image, rect: Rect, pad_frac: float = 0.14) -> bool:
     """Return True if a box interior has the olive-yellow active-section highlight background."""
     pad = max(3, int(min(rect.w, rect.h) * pad_frac))
@@ -519,7 +576,7 @@ def _detect_atomic_boxes(
     rgb = canvas.convert("RGB")
     gray = canvas.convert("L")
     data = gray.tobytes()
-    border_thresh = 110
+    border_thresh = 80
     y_lo, y_hi = int(h * 0.02), int(h * 0.97)
     max_gap = max(2, int(round(h / 350)))
     min_seg = max(10, int(h * 0.035))
@@ -647,7 +704,7 @@ def _detect_atomic_boxes(
         row_boxes.sort(key=lambda b: b.center[0])
         for rect in row_boxes:
             bright_frac, yellow_frac, cw, ch, mask = _extract_interior_features(
-                rgb, rect, pad_frac=0.14, bright_thresh=90
+                rgb, rect, pad_frac=0.14, bright_thresh=90 if detect_selected else 75
             )
             bright_count = int(round(bright_frac * cw * ch))
             if yellow_frac > 0.015:
@@ -661,6 +718,7 @@ def _detect_atomic_boxes(
             fp = _compute_glyph_fingerprint(mask, cw, ch)
             is_selected = _has_selected_background(rgb, rect, pad_frac=0.14) if detect_selected else False
             is_grid_nav = _is_grid_nav_box(rgb, rect, status) if detect_selected else False
+            has_optional = _is_ampersand_nav_box(rgb, rect, status) if detect_selected else False
             rx0, ry0 = rect.x, rect.y
             rx1, ry1 = rect.x + rect.w, rect.y + rect.h
             mid_x, mid_y = (rx0 + rx1) // 2, (ry0 + ry1) // 2
@@ -681,6 +739,7 @@ def _detect_atomic_boxes(
                     fingerprint=fp,
                     selected=is_selected,
                     is_grid_nav=is_grid_nav,
+                    has_optional_levels=has_optional,
                 )
             )
     return entries
@@ -689,10 +748,7 @@ def _detect_atomic_boxes(
 def _detect_level_list_boxes(canvas: Image.Image) -> list[MenuEntry]:
     """Detect closed atomic square boxes in the main area of Level List screens."""
     w, _h = canvas.size
-    entries = _detect_atomic_boxes(canvas, int(w * 0.05), int(w * 0.81), detect_selected=False)
-    # Solve bright-bordered primary levels before dimmed secondary levels, preserving row-major order
-    entries.sort(key=lambda e: not e.bright_border)
-    return entries
+    return _detect_atomic_boxes(canvas, int(w * 0.05), int(w * 0.81), detect_selected=False)
 
 
 def _detect_section_nav_boxes(canvas: Image.Image) -> list[MenuEntry]:
@@ -715,6 +771,7 @@ def _offset_entry(entry: MenuEntry, dx: int, dy: int) -> MenuEntry:
         selected=entry.selected,
         is_hashtag=entry.is_hashtag,
         is_grid_nav=entry.is_grid_nav,
+        has_optional_levels=entry.has_optional_levels,
     )
 
 

@@ -710,7 +710,7 @@ class EncryptedMV1LinearConstraint(RuleConstraint):
 
 
 class LiarMV1LinearConstraint(RuleConstraint):
-    """Combined `[2L]`/`[2L']` + MV1 `[1M]` Multiple or `[1N]` Negation."""
+    """Combined `[2L]`/`[2L']` + MV1 `[1M]` Multiple, `[1N]` Negation, or `[1L]` Liar."""
 
     is_clue_rule = True
 
@@ -722,7 +722,7 @@ class LiarMV1LinearConstraint(RuleConstraint):
         liar_prime: bool = False,
         shape_rule: RuleId | None = None,
     ) -> None:
-        if mv1_rule not in (RuleId.M, RuleId.N):
+        if mv1_rule not in (RuleId.M, RuleId.N, RuleId.L):
             raise UnsatisfiableBoardError(
                 f"LiarMV1LinearConstraint does not support [{mv1_rule.value}]"
             )
@@ -738,11 +738,12 @@ class LiarMV1LinearConstraint(RuleConstraint):
         self.mv1_rule = mv1_rule
         self.shape_rule = shape_rule
         self.k = board.rows
-        if mv1_rule == RuleId.N:
+        if mv1_rule in (RuleId.N, RuleId.L):
             self.branch_priority_penalty = 2
 
-        max_clue = 17 if mv1_rule == RuleId.M else 9
+        max_clue = 17 if mv1_rule == RuleId.M else (10 if mv1_rule == RuleId.L else 9)
         # Each clue: (idx, target, c_mask, u_mask)
+        # For RuleId.L, c_mask holds the full scope bitmask and u_mask is 0.
         self.clues: list[tuple[int, int, int, int]] = []
         clue_rows: set[int] = set()
         clue_cols: set[int] = set()
@@ -756,20 +757,33 @@ class LiarMV1LinearConstraint(RuleConstraint):
                         f"[{self.rule_id.value}][1{mv1_rule.value}] clue at ({r}, {c}) invalid value {cell.clue_value!r}"
                     )
                 idx = r * self.k + c
-                c_mask = 0
-                u_mask = 0
-                for nb in _mv1_scope(self.k, self.k, idx, shape_rule):
-                    nr, nc = divmod(nb, self.k)
-                    if board.cell(nr, nc).colored:
-                        c_mask |= 1 << nb
-                    else:
-                        u_mask |= 1 << nb
+                scope = _mv1_scope(self.k, self.k, idx, shape_rule)
+                if mv1_rule == RuleId.L:
+                    c_mask = sum(1 << nb for nb in scope)
+                    u_mask = 0
+                else:
+                    c_mask = 0
+                    u_mask = 0
+                    for nb in scope:
+                        nr, nc = divmod(nb, self.k)
+                        if board.cell(nr, nc).colored:
+                            c_mask |= 1 << nb
+                        else:
+                            u_mask |= 1 << nb
                 self.clues.append((idx, cell.clue_value, c_mask, u_mask))
                 clue_rows.add(r)
                 clue_cols.add(c)
         self.clue_rows = sorted(clue_rows)
         self.clue_cols = sorted(clue_cols)
         self._clue_indices = [idx for idx, *_rest in self.clues]
+        self._overlap_pairs: list[tuple[int, int]] = []
+        if mv1_rule == RuleId.L:
+            n_cl = len(self.clues)
+            for i in range(n_cl):
+                mi = self.clues[i][2]
+                for j in range(i + 1, n_cl):
+                    if mi & self.clues[j][2]:
+                        self._overlap_pairs.append((i, j))
 
     def propagate(self, state: SolverState) -> bool:
         k = self.k
@@ -782,12 +796,180 @@ class LiarMV1LinearConstraint(RuleConstraint):
 
         truth_val = MINE if self.liar_prime else SAFE
         liar_val = SAFE if self.liar_prime else MINE
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
+
+        if self.mv1_rule == RuleId.L:
+            mark_before = state.mark()
+            u_masks: list[int] = []
+            mines_arr: list[int] = []
+            lo_rems: list[int] = []
+            hi_rems: list[int] = []
+
+            for idx, target, smask, _unused in self.clues:
+                m = (smask & mm).bit_count()
+                u_m = smask & um
+                u = u_m.bit_count()
+                hi_m = m + u
+
+                # [1L] produces v1 = actual ± 1; [2L] truth displays v1 (actual ∈ {t-1, t+1}),
+                # while [2L] liar shifts v1 by ±1 again (actual ∈ {t-2, t, t+2}).
+                # Note: 0 <= m <= hi_m <= deg, so m <= x <= hi_m guarantees 0 <= x <= deg.
+                t1 = target - 1
+                t2 = target + 1
+                t1_ok = m <= t1 <= hi_m
+                t2_ok = m <= t2 <= hi_m
+                truth_ok = t1_ok or t2_ok
+
+                l0 = target - 2
+                l1 = target
+                l2 = target + 2
+                l0_ok = m <= l0 <= hi_m
+                l1_ok = m <= l1 <= hi_m
+                l2_ok = m <= l2 <= hi_m
+                liar_ok = l0_ok or l1_ok or l2_ok
+
+                sv = sec[idx]
+                if sv == truth_val:
+                    if not truth_ok:
+                        return False
+                    if u == 1:
+                        # t1 and t2 share parity, so exactly one of m, m+1 matches
+                        can_m = (t1_ok and hi_m == t1) or (t2_ok and hi_m == t2)
+                        if not _assign_mask(state, u_m, MINE if can_m else SAFE):
+                            return False
+                        return True
+                    lo = t1 if t1_ok else t2
+                    hi = t2 if t2_ok else t1
+                elif sv == liar_val:
+                    if not liar_ok:
+                        return False
+                    if u == 1:
+                        # l0, l1, l2 share parity, so exactly one of m, m+1 matches
+                        can_m = (
+                            (l0_ok and hi_m == l0)
+                            or (l1_ok and hi_m == l1)
+                            or (l2_ok and hi_m == l2)
+                        )
+                        if not _assign_mask(state, u_m, MINE if can_m else SAFE):
+                            return False
+                        return True
+                    lo = l0 if l0_ok else (l1 if l1_ok else l2)
+                    hi = l2 if l2_ok else (l1 if l1_ok else l0)
+                else:
+                    if not truth_ok and not liar_ok:
+                        return False
+                    if not truth_ok:
+                        if not state.assign_sec(idx, liar_val):
+                            return False
+                        return True
+                    if not liar_ok:
+                        if not state.assign_sec(idx, truth_val):
+                            return False
+                        return True
+                    t_lo = t1 if t1_ok else t2
+                    t_hi = t2 if t2_ok else t1
+                    l_lo = l0 if l0_ok else (l1 if l1_ok else l2)
+                    l_hi = l2 if l2_ok else (l1 if l1_ok else l0)
+                    lo = t_lo if t_lo < l_lo else l_lo
+                    hi = t_hi if t_hi > l_hi else l_hi
+
+                if u > 0:
+                    if m == hi:
+                        if not _assign_mask(state, u_m, SAFE):
+                            return False
+                    elif hi_m == lo:
+                        if not _assign_mask(state, u_m, MINE):
+                            return False
+
+                u_masks.append(u_m)
+                mines_arr.append(m)
+                lo_rems.append(lo - m)
+                hi_rems.append(hi - m)
+
+            if state.mark() > mark_before:
+                return True
+
+            if self._overlap_pairs:
+                clues = self.clues
+                for i, j in self._overlap_pairs:
+                    mi = u_masks[i]
+                    mj = u_masks[j]
+                    if mi == 0 or mj == 0 or (mi & mj) == 0:
+                        continue
+                    diff_ij = mi & ~mj
+                    diff_ji = mj & ~mi
+                    c_ij = diff_ij.bit_count()
+                    c_ji = diff_ji.bit_count()
+                    lo_i, hi_i = lo_rems[i], hi_rems[i]
+                    lo_j, hi_j = lo_rems[j], hi_rems[j]
+                    if lo_i - hi_j > c_ij or lo_j - hi_i > c_ji:
+                        return False
+                    if lo_i - hi_j == c_ij:
+                        if not _assign_mask(state, diff_ij, MINE):
+                            return False
+                        if not _assign_mask(state, diff_ji, SAFE):
+                            return False
+                    elif lo_j - hi_i == c_ji:
+                        if not _assign_mask(state, diff_ji, MINE):
+                            return False
+                        if not _assign_mask(state, diff_ij, SAFE):
+                            return False
+
+                    idx_i, target_i, _, _ = clues[i]
+                    if sec[idx_i] == UNKNOWN:
+                        mi_cnt = mi.bit_count()
+                        m_i = mines_arr[i]
+                        min_ai = m_i + (lo_j - c_ji if lo_j > c_ji else 0)
+                        max_ai = m_i + (hi_j + c_ij if hi_j + c_ij < mi_cnt else mi_cnt)
+                        t_ok = (min_ai <= target_i - 1 <= max_ai) or (
+                            min_ai <= target_i + 1 <= max_ai
+                        )
+                        l_ok = (
+                            (min_ai <= target_i - 2 <= max_ai)
+                            or (min_ai <= target_i <= max_ai)
+                            or (min_ai <= target_i + 2 <= max_ai)
+                        )
+                        if not t_ok and not l_ok:
+                            return False
+                        if not t_ok:
+                            if not state.assign_sec(idx_i, liar_val):
+                                return False
+                        elif not l_ok:
+                            if not state.assign_sec(idx_i, truth_val):
+                                return False
+
+                    idx_j, target_j, _, _ = clues[j]
+                    if sec[idx_j] == UNKNOWN:
+                        mj_cnt = mj.bit_count()
+                        m_j = mines_arr[j]
+                        min_aj = m_j + (lo_i - c_ij if lo_i > c_ij else 0)
+                        max_aj = m_j + (hi_i + c_ji if hi_i + c_ji < mj_cnt else mj_cnt)
+                        t_ok = (min_aj <= target_j - 1 <= max_aj) or (
+                            min_aj <= target_j + 1 <= max_aj
+                        )
+                        l_ok = (
+                            (min_aj <= target_j - 2 <= max_aj)
+                            or (min_aj <= target_j <= max_aj)
+                            or (min_aj <= target_j + 2 <= max_aj)
+                        )
+                        if not t_ok and not l_ok:
+                            return False
+                        if not t_ok:
+                            if not state.assign_sec(idx_j, liar_val):
+                                return False
+                        elif not l_ok:
+                            if not state.assign_sec(idx_j, truth_val):
+                                return False
+
+                    if state.mark() > mark_before:
+                        return True
+            return True
+
         bounds_fn = (
             _multiple_target_bounds if self.mv1_rule == RuleId.M else _negation_target_bounds
         )
         is_neg = self.mv1_rule == RuleId.N
-        mm = state.mine_mask
-        um = state.all_mask ^ mm ^ state.safe_mask
 
         for idx, target, c_mask, u_mask in self.clues:
             cm = (c_mask & mm).bit_count()
@@ -876,7 +1058,18 @@ class LiarMV1LinearConstraint(RuleConstraint):
                 return False
         truth_val = MINE if self.liar_prime else SAFE
         mm = state.mine_mask
-        is_m = self.mv1_rule == RuleId.M
+        mv1 = self.mv1_rule
+        if mv1 == RuleId.L:
+            for idx, target, smask, _unused in self.clues:
+                actual = (smask & mm).bit_count()
+                if sec[idx] == truth_val:
+                    if abs(actual - target) != 1:
+                        return False
+                else:
+                    if actual != target and abs(actual - target) != 2:
+                        return False
+            return True
+        is_m = mv1 == RuleId.M
         for idx, target, c_mask, u_mask in self.clues:
             cm = (c_mask & mm).bit_count()
             um_cnt = (u_mask & mm).bit_count()

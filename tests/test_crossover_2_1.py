@@ -419,6 +419,7 @@ class TestCrossover2Plus1Ampersand(unittest.TestCase):
             RuleId.X_PRIME,
             RuleId.M,
             RuleId.N,
+            RuleId.L,
             RuleId.P,
             RuleId.W_PRIME,
             RuleId.W,
@@ -500,7 +501,15 @@ class TestCrossover2Plus1Ampersand(unittest.TestCase):
                                 assert isinstance(val, int)
                                 disp = val
                                 if is_liar:
-                                    max_v = 16 if mv1_rule == RuleId.M else (8 if mv1_rule != RuleId.P else 4)
+                                    max_v = (
+                                        16
+                                        if mv1_rule == RuleId.M
+                                        else (
+                                            10
+                                            if mv1_rule == RuleId.L
+                                            else (8 if mv1_rule != RuleId.P else 4)
+                                        )
+                                    )
                                     if mv1_rule == RuleId.E:
                                         max_v = 2 * n_side - 1
                                     cands = [x for x in (val - 1, val + 1) if 0 <= x <= max_v]
@@ -698,13 +707,68 @@ class TestCrossover2Plus1Ampersand(unittest.TestCase):
         moves = self.engine.find_forced_moves(gs)
         _assert_moves_sound(self, moves, gt_mines, 4, gt_sec=gt_sec, sec_cols=4, label="[2E][1#]")
 
-        # Unsupported combination: [2L] + [1L] (two incompatible liar rules)
+        # 4x4 [2L][1#] mixing V, 1M, 1L (including a [2L]-liar 1L cell), and 1P
+        gt_sec_2l = [0] * 16
+        liar_perm = [1, 3, 0, 2]  # liars at (0,1), (1,3), (2,0), (3,2) — all safe in gt_mines
+        for rr, cc in enumerate(liar_perm):
+            gt_sec_2l[rr * 4 + cc] = 1
+        cell_rule_map_2l = {
+            (0, 1): RuleId.L,  # [2L] liar + [1L]: double shift
+            (0, 2): RuleId.V,
+            (1, 0): RuleId.M,
+            (1, 2): RuleId.L,  # [2L] truth + [1L]: single ±1 shift
+            (2, 1): RuleId.P,
+            (3, 1): RuleId.V,
+        }
+        cells_2l: list[list[Cell]] = []
+        for r in range(n_side):
+            row_2l: list[Cell] = []
+            for c in range(n_side):
+                idx = r * n_side + c
+                if (r, c) in cell_rule_map_2l:
+                    cr = cell_rule_map_2l[(r, c)]
+                    val = _compute_mv1_value(n_side, n_side, idx, cr, gt_mines, colored)
+                    assert isinstance(val, int)
+                    if gt_sec_2l[idx]:
+                        # Double shift on (0,1): +1 on top of [1L]
+                        val = val + 1
+                    row_2l.append(
+                        Cell(
+                            row=r,
+                            col=c,
+                            state=CellState.CLUE,
+                            clue_value=val,
+                            cell_rule=cr,
+                            cell_rules=(cr,),
+                            colored=colored[idx],
+                        )
+                    )
+                else:
+                    row_2l.append(Cell(row=r, col=c, state=CellState.UNREVEALED, colored=colored[idx]))
+            cells_2l.append(row_2l)
+        gs_2l_hash = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2L, RuleId.HASH], has_coloring=True, total_mines=5),
+            board=Board(rows=4, cols=4, cells=cells_2l, is_checkerboard=True),
+            secondary_board=sec_board,
+        )
+        moves_2l_hash = self.engine.find_forced_moves(gs_2l_hash)
+        _assert_moves_sound(
+            self, moves_2l_hash, gt_mines, 4, gt_sec=gt_sec_2l, sec_cols=4, label="[2L][1#] with 1L"
+        )
+
+        # Unsupported combination: [2I] + [1E] (incompatible 7-of-8 window + eyesight)
         bad_gs = GameState(
             status=GameStatus.PLAYING,
             dialog=DialogInfo(),
-            hud=HudInfo(rules=[RuleId.R2L, RuleId.L], total_mines=5),
+            hud=HudInfo(rules=[RuleId.R2I, RuleId.E], total_mines=5),
             board=board,
-            secondary_board=sec_board,
+            secondary_board=Board(
+                rows=3,
+                cols=3,
+                cells=[[Cell(row=r, col=c, state=CellState.SECONDARY_UNDECIDED) for c in range(3)] for r in range(3)],
+            ),
         )
         with self.assertRaises(UnsupportedRuleError):
             self.engine.find_forced_moves(bad_gs)
@@ -1130,6 +1194,128 @@ class TestCrossover2Plus1Ampersand(unittest.TestCase):
         )
         moves_em = self.engine.find_forced_moves(gs_em)
         _assert_moves_sound(self, moves_em, gt_mines, cols, gt_sec=gt_sec, sec_cols=4, label="[2E][1#][2#]")
+
+    def test_2l_1l_user_board_191_and_double_shift_semantics(self) -> None:
+        """Exact regression for `[2L][1#][2#][@c]6x12-14-191` and `[2L]`/`[2L']` + `[1L]` double-shift rules."""
+        # 1. Exact board from user failure report `[2L][1#][2#][@c]6x12-14-191`:
+        #    (0,2)=? (sec X), (0,5)=0_V, (1,3)=2_2M, (2,3)=4_1M, (2,4)=5_1L,
+        #    (3,0)=2√2_2P (psq=8), (3,3)=3_V, (3,4)=4_V, (5,3)=4_V.
+        #    (2,4) has only 4 unknown neighbors and (0,5)=0_V caps {(1,4),(1,5)} <= 1,
+        #    so actual(2,4) <= 3 -> (2,4) MUST be a [2L] liar with actual=3 (5 - 2 = 3),
+        #    forcing (2,5)=MINE, (3,5)=MINE, (0,5)=liar, (0,4)=SAFE, and (2,4)=liar!
+        cells: list[list[Cell]] = []
+        clue_specs: dict[tuple[int, int], Cell] = {
+            (0, 2): Cell(row=0, col=2, state=CellState.HIDDEN_CLUE, raw_text="?", colored=_checker_colored(0, 2)),
+            (0, 5): Cell(row=0, col=5, state=CellState.CLUE, clue_value=0, cell_rule=RuleId.V, cell_rules=(RuleId.V,), raw_text="0?_V", colored=_checker_colored(0, 5)),
+            (1, 3): Cell(row=1, col=3, state=CellState.CLUE, clue_value=2, cell_rule=RuleId.R2M, cell_rules=(RuleId.R2M,), raw_text="2?_2M", colored=_checker_colored(1, 3)),
+            (2, 3): Cell(row=2, col=3, state=CellState.CLUE, clue_value=4, cell_rule=RuleId.M, cell_rules=(RuleId.M,), raw_text="4?_M", colored=_checker_colored(2, 3)),
+            (2, 4): Cell(row=2, col=4, state=CellState.CLUE, clue_value=5, cell_rule=RuleId.L, cell_rules=(RuleId.L,), raw_text="5?_L", colored=_checker_colored(2, 4)),
+            (3, 0): Cell(row=3, col=0, state=CellState.CLUE, product_sq=8, cell_rule=RuleId.R2P, cell_rules=(RuleId.R2P,), raw_text="2√2?_2P", colored=_checker_colored(3, 0)),
+            (3, 3): Cell(row=3, col=3, state=CellState.CLUE, clue_value=3, cell_rule=RuleId.V, cell_rules=(RuleId.V,), raw_text="3?_V", colored=_checker_colored(3, 3)),
+            (3, 4): Cell(row=3, col=4, state=CellState.CLUE, clue_value=4, cell_rule=RuleId.V, cell_rules=(RuleId.V,), raw_text="4?_V", colored=_checker_colored(3, 4)),
+            (5, 3): Cell(row=5, col=3, state=CellState.CLUE, clue_value=4, cell_rule=RuleId.V, cell_rules=(RuleId.V,), raw_text="4?_V", colored=_checker_colored(5, 3)),
+        }
+        for r in range(6):
+            row_c: list[Cell] = []
+            for c in range(6):
+                row_c.append(
+                    clue_specs.get(
+                        (r, c),
+                        Cell(row=r, col=c, state=CellState.UNREVEALED, colored=_checker_colored(r, c)),
+                    )
+                )
+            cells.append(row_c)
+        sec_cells = [
+            [
+                Cell(
+                    row=r,
+                    col=c,
+                    state=(
+                        CellState.SECONDARY_REJECTED
+                        if (r, c) == (0, 2)
+                        else CellState.SECONDARY_UNDECIDED
+                    ),
+                )
+                for c in range(6)
+            ]
+            for r in range(6)
+        ]
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2L, RuleId.R2HASH, RuleId.HASH],
+                has_coloring=True,
+                total_mines=14,
+                remaining_mines=14,
+                remaining_cells=27,
+                puzzle_id="[2L][1#][2#][@c]6x12-14-191",
+                grid_spec=(6, 12),
+            ),
+            board=Board(rows=6, cols=6, cells=cells, is_checkerboard=True),
+            secondary_board=Board(rows=6, cols=6, cells=sec_cells),
+        )
+        moves = self.engine.find_forced_moves(gs)
+        got = {(m.board_target, m.action, m.row, m.col) for m in moves}
+        self.assertIn(("primary", Action.REVEAL, 0, 4), got)
+        self.assertIn(("primary", Action.FLAG, 2, 5), got)
+        self.assertIn(("primary", Action.FLAG, 3, 5), got)
+        self.assertIn(("secondary", Action.SECONDARY_LOCK, 0, 5), got)
+        self.assertIn(("secondary", Action.SECONDARY_LOCK, 2, 4), got)
+        self.assertIn(("secondary", Action.SECONDARY_REJECT, 3, 0), got)
+
+        # 2. Verify double-shift cancellation (actual == target when [2L] liar + [1L])
+        #    and parity forcing when u == 1:
+        #    3x3 board with 2 mines at (0,1) and (2,0); liar bijection at (0,0), (1,2), (2,1).
+        #    Cell (0,0) has actual=1 mine ((0,1)), [1L] shifts +1 -> 2, [2L] liar shifts -1 -> 1 (== actual!).
+        #    Cell (1,1) is [2L] truth with actual=2 mines, [1L] shifts +1 -> 3.
+        gt_m3 = [
+            0, 1, 0,
+            0, 0, 0,
+            1, 0, 0,
+        ]
+        gt_s3 = [
+            1, 0, 0,
+            0, 0, 1,
+            0, 1, 0,
+        ]
+        b3_cells = [
+            [
+                Cell(row=0, col=0, state=CellState.CLUE, clue_value=1),
+                Cell(row=0, col=1, state=CellState.UNREVEALED),
+                Cell(row=0, col=2, state=CellState.CLUE, clue_value=0),  # actual=1, truth 1L -> 0
+            ],
+            [
+                Cell(row=1, col=0, state=CellState.CLUE, clue_value=3),  # actual=2, truth 1L -> 3
+                Cell(row=1, col=1, state=CellState.CLUE, clue_value=3),  # actual=2, truth 1L -> 3
+                Cell(row=1, col=2, state=CellState.CLUE, clue_value=1),  # actual=1, liar 1L -> 1 (cancel)
+            ],
+            [
+                Cell(row=2, col=0, state=CellState.UNREVEALED),
+                Cell(row=2, col=1, state=CellState.CLUE, clue_value=3),  # actual=1, liar 1L -> 3 (+2)
+                Cell(row=2, col=2, state=CellState.CLUE, clue_value=1),  # actual=0, truth 1L -> 1
+            ],
+        ]
+        sec3 = Board(
+            rows=3,
+            cols=3,
+            cells=[[Cell(row=r, col=c, state=CellState.SECONDARY_UNDECIDED) for c in range(3)] for r in range(3)],
+        )
+        gs3 = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2L, RuleId.L], total_mines=2),
+            board=Board(rows=3, cols=3, cells=b3_cells),
+            secondary_board=sec3,
+        )
+        moves3 = self.engine.find_forced_moves(gs3)
+        _assert_moves_sound(self, moves3, gt_m3, 3, gt_sec=gt_s3, sec_cols=3, label="[2L][1L] double-shift")
+        got3 = {(m.board_target, m.action, m.row, m.col) for m in moves3}
+        self.assertIn(("primary", Action.FLAG, 0, 1), got3)
+        self.assertIn(("primary", Action.FLAG, 2, 0), got3)
+        self.assertIn(("secondary", Action.SECONDARY_LOCK, 0, 0), got3)
+        self.assertIn(("secondary", Action.SECONDARY_LOCK, 1, 2), got3)
+        self.assertIn(("secondary", Action.SECONDARY_LOCK, 2, 1), got3)
 
 
 if __name__ == "__main__":

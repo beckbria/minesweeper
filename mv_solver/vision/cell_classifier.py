@@ -2245,6 +2245,8 @@ def _classify_cell(
                 )
         else:
             val = _parse_single_digit_clue(main_tight)
+            if val is None and is_2l and RuleId.L in rule_set:
+                val = _parse_multi_digit_clue(main_tight, max_val=10)
             if val is not None:
                 return Cell(
                     row=r,
@@ -2905,14 +2907,20 @@ def _classify_cell(
             dimmed=dimmed,
         )
 
-    # Rule [2L] Liar: digit clue (1 or 2 digits for [2L][2A], [2L][1M], [2L][1E]) with optional upper-right
+    # Rule [2L] Liar: digit clue (1 or 2 digits for [2L][2A], [2L][1M], [2L][1E], [2L][1L]) with optional upper-right
     # `±` (confirmed liar) or `?` (undecided liar status) superscript
     if is_2l:
-        allow_multi_digit_l = is_2a or RuleId.M in rules or RuleId.E in rules
+        allow_multi_digit_l = (
+            is_2a or RuleId.M in rules or RuleId.E in rules or RuleId.L in rules
+        )
         max_multi_l = (
             64
             if is_2a
-            else (17 if RuleId.M in rules else grid.rows + grid.cols)
+            else (
+                17
+                if RuleId.M in rules
+                else (10 if RuleId.L in rules else grid.rows + grid.cols)
+            )
         )
         sup_crop, main_tight = _extract_2l_superscript_and_main(fg_full)
         sup_detected = ""

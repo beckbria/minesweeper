@@ -1276,7 +1276,7 @@ def _build_single_crossover_2_1_constraint(
                 return EncryptedMV1LinearConstraint(
                     game_state, base, caret=caret, shape_rule=shape_rule
                 )
-            if is_l and base in (RuleId.M, RuleId.N):
+            if is_l:
                 return LiarMV1LinearConstraint(
                     game_state, base, liar_prime=liar_prime, shape_rule=shape_rule
                 )

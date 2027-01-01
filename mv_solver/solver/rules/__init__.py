@@ -32,7 +32,10 @@ from mv_solver.solver.rules.encrypted_2e import (
     Encrypted2EConstraint,
     EncryptedCaret2ECaretConstraint,
 )
-from mv_solver.solver.rules.encrypted_liar_2el import EncryptedLiar2E2LConstraint
+from mv_solver.solver.rules.encrypted_liar_2el import (
+    EncryptedLiar2E2LConstraint,
+    encrypted_liar_uses_shared_secondary,
+)
 from mv_solver.solver.rules.flowers_2f import Flowers2FConstraint
 from mv_solver.solver.rules.group_2g import (
     GROUP_PRIME_SIZE,
@@ -86,6 +89,7 @@ from mv_solver.solver.rules.triplet_2t import Triplet2TConstraint
 from mv_solver.solver.rules.unbalanced_2u import (
     Unbalanced2UConstraint,
     UnbalancedPrime2UConstraint,
+    unbalanced_prime_uses_shared_secondary,
     unbalanced_uses_shared_secondary,
 )
 from mv_solver.solver.rules.vanilla import GlobalMineCountConstraint, VanillaClueConstraint
@@ -726,12 +730,16 @@ def _build_mv2_combined_clue_constraint(
             f"Combining multiple clue-interpretation rules ({names}) is not supported."
         )
 
-    # 3-grid Encrypted + Liar ([2E]/[2E^] + [2L]/[2L'], optionally with [2D]/[2D']/[2M])
+    # Encrypted + Liar ([2E]/[2E^] + [2L]/[2L'], optionally with [2D]/[2D']/[2M])
+    # Supports both 2-grid shared secondary ([2E][2L] without [&&]) and 3-grid ([2EL&]).
     if has_any_2e and has_any_2l:
         if has_2p or has_2a or has_2x or has_2x_prime or has_2e_prime or has_2i:
             raise UnsupportedRuleError(
                 f"Combining multiple clue-interpretation rules ({names}) is not supported."
             )
+        shared_2el = (not has_2e_caret) and encrypted_liar_uses_shared_secondary(
+            game_state, set(game_state.hud.rules) | clue_set
+        )
         return EncryptedLiar2E2LConstraint(
             game_state,
             caret=has_2e_caret,
@@ -739,6 +747,7 @@ def _build_mv2_combined_clue_constraint(
             use_deviation=has_2d,
             use_deviation_prime=has_2d_prime,
             use_modulo=has_2m,
+            shared_secondary=shared_2el,
         )
 
     # Product [2P] composes with Liar [2L]/[2L'] or Encrypted [2E]/[2E^]
@@ -1117,6 +1126,10 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
         has_2u_prime = RuleId.R2U_PRIME in active_rules
         if has_2u or has_2u_prime:
             shared_2u = has_2u and unbalanced_uses_shared_secondary(game_state, active_rules)
+            shared_2u_prime = has_2u_prime and unbalanced_prime_uses_shared_secondary(
+                game_state, active_rules
+            )
+            shared_2el = encrypted_liar_uses_shared_secondary(game_state, active_rules)
             clue_sec_count = sum(
                 1
                 for grp in (
@@ -1125,8 +1138,10 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
                 )
                 if any(r in active_rules for r in grp)
             )
+            if shared_2el:
+                clue_sec_count -= 1
             dedicated_unbal = (1 if (has_2u and not shared_2u) else 0) + (
-                1 if has_2u_prime else 0
+                1 if (has_2u_prime and not shared_2u_prime) else 0
             )
             if clue_sec_count + dedicated_unbal > 2:
                 raise UnsupportedRuleError(
@@ -1140,10 +1155,15 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
                         Unbalanced2UConstraint(game_state, use_tertiary=(clue_sec_count == 1))
                     )
             if has_2u_prime:
-                constraints.append(
-                    UnbalancedPrime2UConstraint(
-                        game_state, use_tertiary=(has_2u or clue_sec_count == 1)
+                if shared_2u_prime:
+                    constraints.append(
+                        UnbalancedPrime2UConstraint(game_state, use_tertiary=False)
                     )
-                )
+                else:
+                    constraints.append(
+                        UnbalancedPrime2UConstraint(
+                            game_state, use_tertiary=(has_2u or clue_sec_count == 1)
+                        )
+                    )
 
     return constraints

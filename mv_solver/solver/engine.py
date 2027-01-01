@@ -17,7 +17,11 @@ from mv_solver.solver.base import (
     UnsatisfiableBoardError,
 )
 from mv_solver.solver.rules import build_constraints
-from mv_solver.solver.rules.unbalanced_2u import unbalanced_uses_shared_secondary
+from mv_solver.solver.rules.encrypted_liar_2el import encrypted_liar_uses_shared_secondary
+from mv_solver.solver.rules.unbalanced_2u import (
+    unbalanced_prime_uses_shared_secondary,
+    unbalanced_uses_shared_secondary,
+)
 from mv_solver.solver.symmetry import compute_coupled_symmetries
 
 
@@ -44,11 +48,15 @@ class SolverEngine:
         has_2u = RuleId.R2U in rset
         has_2u_prime = RuleId.R2U_PRIME in rset
         if (e_rule is not None or has_2i) and l_rule is not None:
+            if e_rule == RuleId.R2E and encrypted_liar_uses_shared_secondary(game_state, rset):
+                return (RuleId.R2E, RuleId.R2U_PRIME if has_2u_prime else None)
             return (e_rule or RuleId.R2I, l_rule)
         clue_sec = e_rule or l_rule or (RuleId.R2I if has_2i else None)
         if clue_sec is not None:
             if has_2u and unbalanced_uses_shared_secondary(game_state, rset):
                 return (clue_sec, RuleId.R2U_PRIME if has_2u_prime else None)
+            if has_2u_prime and unbalanced_prime_uses_shared_secondary(game_state, rset):
+                return (clue_sec, None)
             if has_2u and has_2u_prime:
                 return (clue_sec, None)
             if has_2u:
@@ -152,6 +160,11 @@ class SolverEngine:
             liar_assign = state.assign_sec
             liar_is_prime = sec_rule == RuleId.R2L_PRIME
             liar_label = _track_label("secondary", sec_rule, sec_board)
+        elif encrypted_liar_uses_shared_secondary(game_state) and state.sec_n == state.n:
+            liar_assign = state.assign_sec
+            liar_is_prime = RuleId.R2L_PRIME in game_state.hud.rules
+            l_rid = RuleId.R2L_PRIME if liar_is_prime else RuleId.R2L
+            liar_label = _track_label("secondary", l_rid, sec_board)
 
         for r in range(board.rows):
             for c in range(board.cols):

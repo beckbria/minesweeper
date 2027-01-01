@@ -2404,5 +2404,734 @@ class TestUnbalancedPrimeAnd2W(unittest.TestCase):
                 )
 
 
+class TestSharedTwoGridLiarVariants(unittest.TestCase):
+    """Comprehensive tests for 2-grid (no [&&]) shared [2E][2L] and [2U][2L]/[2U'][2L] variations."""
+
+    def test_2el_5x10_10_681_regression_and_full_playthrough(self) -> None:
+        """Exact failure report & solved ground truth for 2-grid [2E][2L]5x10-10-681."""
+        from mv_solver.solver.base import UnsatisfiableBoardError
+        from mv_solver.solver.rules.encrypted_liar_2el import encrypted_liar_uses_shared_secondary
+
+        # Solved ground truth from user's screenshot of [2E][2L]5x10-10-681:
+        # Mines (10): (0,0), (0,4), (1,0), (1,1), (2,1), (3,0), (3,1), (4,0), (4,2), (4,4)
+        # Shared secondary 'O' (cipher & liars):
+        #   (0, 2) C=0, (1, 3) D=1, (2, 0) A=2, (3, 4) E=3, (4, 1) B=4
+        mines = {
+            (0, 0),
+            (0, 4),
+            (1, 0),
+            (1, 1),
+            (2, 1),
+            (3, 0),
+            (3, 1),
+            (4, 0),
+            (4, 2),
+            (4, 4),
+        }
+        shared_locks = {(0, 2), (1, 3), (2, 0), (3, 4), (4, 1)}
+        digit_to_letter = {0: "C", 1: "D", 2: "A", 3: "E", 4: "B"}
+        # Liar displayed values from the solved screenshot
+        liar_disp = {(0, 2): 0, (1, 3): 0, (2, 0): 4, (3, 4): 2, (4, 1): 3}
+        hidden = {(0, 1), (2, 4), (4, 3)}
+
+        # Initial clues from failure report
+        pcells = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]
+        for (r, c), let in {
+            (0, 2): "C",
+            (0, 3): "D",
+            (1, 2): "A",
+            (1, 3): "C",
+            (1, 4): "D",
+        }.items():
+            pcells[r][c] = Cell(r, c, CellState.CLUE, clue_letter=let, raw_text=f"{let}?")
+
+        # Mid-game stuck state (after the 6 rejections reported in failure log)
+        stuck_rejs = {(0, 0), (1, 0), (2, 3), (3, 3), (4, 2), (4, 3)}
+        gs_stuck = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2E, RuleId.R2L],
+                total_mines=10,
+                remaining_mines=10,
+                remaining_cells=20,
+                puzzle_id="[2E][2L]5x10-10-681",
+                grid_spec=(5, 10),
+            ),
+            board=Board(5, 5, pcells),
+            secondary_board=_make_sec_board(5, 5, rejected=stuck_rejs),
+        )
+
+        # Verify shared layout detection (2-grid vs 3-grid)
+        self.assertTrue(encrypted_liar_uses_shared_secondary(gs_stuck))
+        self.assertEqual(SolverEngine._tracking_layout(gs_stuck), (RuleId.R2E, None))
+        cons = build_constraints(gs_stuck)
+        el_cons = [c for c in cons if isinstance(c, EncryptedLiar2E2LConstraint)]
+        self.assertEqual(len(el_cons), 1)
+        self.assertTrue(el_cons[0].shared_secondary)
+
+        # Adding a tertiary board switches back to 3-grid [&&] layout
+        gs_3grid = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E, RuleId.R2L], total_mines=10),
+            board=Board(5, 5, pcells),
+            secondary_board=_make_sec_board(5, 5),
+            tertiary_board=_make_sec_board(5, 5),
+        )
+        self.assertFalse(encrypted_liar_uses_shared_secondary(gs_3grid))
+        self.assertEqual(SolverEngine._tracking_layout(gs_3grid), (RuleId.R2E, RuleId.R2L))
+
+        solver = SolverEngine()
+        moves = solver.find_forced_moves(gs_stuck, find_all=True)
+
+        # MV2's exact hint: C cannot be 3 -> (3, 2) SECONDARY_REJECT proven at root propagation!
+        self.assertIn(
+            Move(3, 2, Action.SECONDARY_REJECT, "secondary", "Unit/bijection propagation"),
+            moves,
+        )
+        # Every forced move must be 100% consistent with the solved screenshot AND strictly refuted
+        sstate, scons = solver._init_state(gs_stuck)
+        for mv in moves:
+            self.assertIn(mv.board_target, ("primary", "secondary"))
+            if mv.board_target == "primary":
+                if mv.action == Action.FLAG:
+                    self.assertIn((mv.row, mv.col), mines)
+                else:
+                    self.assertNotIn((mv.row, mv.col), mines)
+                alt = SAFE if mv.action == Action.FLAG else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, scons, assumptions=[(mv.row * 5 + mv.col, alt)]
+                )
+            else:
+                if mv.action == Action.SECONDARY_LOCK:
+                    self.assertIn((mv.row, mv.col), shared_locks)
+                else:
+                    self.assertNotIn((mv.row, mv.col), shared_locks)
+                alt = SAFE if mv.action == Action.SECONDARY_LOCK else MINE
+                w, to = solver.solve_feasibility_full(
+                    sstate, scons, sec_assumptions=[(mv.row * 5 + mv.col, alt)]
+                )
+            self.assertFalse(to)
+            self.assertIsNone(w)
+
+        # Verify liar_marked ('0±') and HIDDEN_CLUE ('?') initialize onto the shared secondary board
+        pcells_mark = [[Cell(r, c, CellState.UNREVEALED) for c in range(5)] for r in range(5)]
+        pcells_mark[0][2] = Cell(
+            0, 2, CellState.CLUE, clue_value=0, liar_marked=True, raw_text="0±"
+        )
+        pcells_mark[0][1] = Cell(0, 1, CellState.HIDDEN_CLUE, raw_text="?")
+        gs_mark_conflict = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(rules=[RuleId.R2E, RuleId.R2L], total_mines=10),
+            board=Board(5, 5, pcells_mark),
+            secondary_board=_make_sec_board(5, 5, rejected={(0, 2)}),
+        )
+        with self.assertRaises(UnsatisfiableBoardError):
+            solver.find_forced_moves(gs_mark_conflict, find_all=True)
+
+        # Full end-to-end SolverController playthrough from initial state to PERFECT_CLEAR
+        pri_geom = GridGeometry(5, 5, [100 + c * 80 for c in range(6)], [100 + r * 80 for r in range(6)])
+        sec_geom = GridGeometry(5, 5, [600 + c * 80 for c in range(6)], [100 + r * 80 for r in range(6)])
+
+        class _Shared2ELBackend:
+            def __init__(self) -> None:
+                self.rev = {(0, 2), (0, 3), (1, 2), (1, 3), (1, 4)}
+                self.flg: set[tuple[int, int]] = set()
+                self.sec_lck: set[tuple[int, int]] = set()
+                self.sec_rej: set[tuple[int, int]] = set()
+                self.wrong_clicks = 0
+                self.redundant_clicks = 0
+
+            def should_abort(self) -> bool:
+                return False
+
+            def capture(self) -> Image.Image:
+                h = hash(
+                    (
+                        frozenset(self.rev),
+                        frozenset(self.flg),
+                        frozenset(self.sec_lck),
+                        frozenset(self.sec_rej),
+                    )
+                ) & 0xFFFFFF
+                return Image.new("RGB", (1100, 600), (h & 0xFF, (h >> 8) & 0xFF, (h >> 16) & 0xFF))
+
+            def read(self, _im: Image.Image) -> GameState:
+                if len(self.rev) + len(self.flg) == 25 and len(self.sec_lck) == 5:
+                    return GameState(
+                        status=GameStatus.PERFECT_CLEAR,
+                        dialog=DialogInfo(kind=DialogKind.PERFECT_CLEAR),
+                        hud=HudInfo(
+                            rules=[RuleId.R2E, RuleId.R2L],
+                            total_mines=10,
+                            remaining_mines=0,
+                            remaining_cells=0,
+                        ),
+                    )
+                locked_digits = {r for r, _c in self.sec_lck}
+                cells: list[list[Cell]] = []
+                for r in range(5):
+                    row: list[Cell] = []
+                    for c in range(5):
+                        if (r, c) in self.flg:
+                            row.append(Cell(r, c, CellState.FLAG))
+                        elif (r, c) in self.rev:
+                            if (r, c) in hidden:
+                                row.append(Cell(r, c, CellState.HIDDEN_CLUE, raw_text="?"))
+                            else:
+                                actual = _count8(mines, 5, 5, r, c)
+                                dv = liar_disp[(r, c)] if (r, c) in shared_locks else actual
+                                marked = (r, c) in self.sec_lck
+                                decided = marked or ((r, c) in self.sec_rej)
+                                sup = "±" if marked else ("" if decided else "?")
+                                if dv in locked_digits:
+                                    row.append(
+                                        Cell(
+                                            r,
+                                            c,
+                                            CellState.CLUE,
+                                            clue_value=dv,
+                                            liar_marked=marked,
+                                            raw_text=f"{dv}{sup}",
+                                        )
+                                    )
+                                else:
+                                    let = digit_to_letter[dv]
+                                    row.append(
+                                        Cell(
+                                            r,
+                                            c,
+                                            CellState.CLUE,
+                                            clue_letter=let,
+                                            liar_marked=marked,
+                                            raw_text=f"{let}{sup}",
+                                        )
+                                    )
+                        else:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                    cells.append(row)
+                return GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(
+                        rules=[RuleId.R2E, RuleId.R2L],
+                        total_mines=10,
+                        remaining_mines=10 - len(self.flg),
+                        remaining_cells=25 - len(self.rev) - len(self.flg),
+                        puzzle_id="[2E][2L]5x10-10-681",
+                        grid_spec=(5, 10),
+                    ),
+                    board=Board(5, 5, cells, geometry=pri_geom),
+                    secondary_board=_make_sec_board(5, 5, self.sec_lck, self.sec_rej, geom=sec_geom),
+                )
+
+            def click(self, x: int, y: int, button: str) -> None:
+                r = (y - 100) // 80
+                if x < 550:
+                    c = (x - 100) // 80
+                    if button == "right":
+                        if (r, c) not in mines:
+                            self.wrong_clicks += 1
+                        self.flg.add((r, c))
+                        if (r, c) not in self.sec_lck:
+                            self.sec_rej.add((r, c))
+                    else:
+                        if (r, c) in mines:
+                            self.wrong_clicks += 1
+                        self.rev.add((r, c))
+                        if (r, c) in hidden:
+                            self.sec_rej.add((r, c))
+                else:
+                    c = (x - 600) // 80
+                    if (r, c) in self.sec_lck or (r, c) in self.sec_rej:
+                        self.redundant_clicks += 1
+                        return
+                    if button == "right":
+                        if (r, c) not in shared_locks:
+                            self.wrong_clicks += 1
+                        self.sec_lck.add((r, c))
+                        for k_i in range(5):
+                            if k_i != c:
+                                self.sec_rej.add((r, k_i))
+                            if k_i != r:
+                                self.sec_rej.add((k_i, c))
+                    else:
+                        if (r, c) in shared_locks:
+                            self.wrong_clicks += 1
+                        self.sec_rej.add((r, c))
+
+        backend = _Shared2ELBackend()
+        ctrl = SolverController(backend=backend, reader=backend)  # type: ignore[arg-type]
+        res = ctrl.run(mode="batch", click_delay=0.0, frame_wait_timeout=0.0)
+        self.assertEqual(res.outcome, "PERFECT_CLEAR")
+        self.assertEqual(backend.wrong_clicks, 0)
+        self.assertEqual(backend.redundant_clicks, 0)
+
+    def test_shared_2u_2l_and_2uprime_2l_direct_deductions(self) -> None:
+        """Verify shared 2-grid [2U][2L] and [2U'][2L] deductions impossible in 3-grid [&&] mode."""
+        from mv_solver.solver.rules.unbalanced_2u import (
+            UnbalancedPrime2UConstraint,
+            unbalanced_prime_uses_shared_secondary,
+            unbalanced_uses_shared_secondary,
+        )
+
+        # 1. Shared 2-grid [2U][2L] (4x4, total_mines=6):
+        #    Column 0 has 1 FLAG at (2, 0) and 2 UNREVEALED at (0, 0), (3, 0), and 1 SAFE at (1, 0).
+        #    - Flag at (2, 0) rejects sec[2, 0] (liar exclusivity -> col 0 CANNOT have 2 mines!).
+        #    - Max mines in col 0 is m + u = 1 + 2 = 3, and (3, 0) is UNKNOWN -> if col 0 had 3 mines,
+        #      sec[3, 0] = O would force primary (3, 0) SAFE, leaving max 2 mines < 3 -> sec[3, 0] REJECTED!
+        #    - Row 0 col 0 has m=1 already -> sec[0, 0] REJECTED!
+        #    - Therefore sec[1, 0] MUST BE LOCKED ('O') in 0 DFS nodes!
+        #      Which immediately forces: col 0 has exact 1 mine -> (0, 0) and (3, 0) are SAFE,
+        #      AND (1, 0) is the liar!
+        pcells = [[Cell(r, c, CellState.UNREVEALED) for c in range(4)] for r in range(4)]
+        pcells[2][0] = Cell(2, 0, CellState.FLAG)
+        pcells[1][0] = Cell(1, 0, CellState.CLUE, clue_value=1, raw_text="1?")
+
+        gs_2ul = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2U, RuleId.R2L],
+                total_mines=6,
+                puzzle_id="[2U][2L]4x8-6-1",
+            ),
+            board=Board(4, 4, pcells),
+            secondary_board=_make_sec_board(4, 4),
+        )
+        self.assertTrue(unbalanced_uses_shared_secondary(gs_2ul))
+        self.assertEqual(SolverEngine._tracking_layout(gs_2ul), (RuleId.R2L, None))
+        cons = build_constraints(gs_2ul)
+        u_cons = [c for c in cons if isinstance(c, Unbalanced2UConstraint)]
+        self.assertEqual(len(u_cons), 1)
+        self.assertFalse(u_cons[0].use_tertiary)
+        self.assertTrue(u_cons[0].shared_with_liar)
+
+        solver = SolverEngine()
+        # Verify root propagation alone (0 DFS nodes) proves sec[1, 0] = MINE and (0, 0), (3, 0) = SAFE!
+        st, scons = solver._init_state(gs_2ul)
+        self.assertEqual(st.sec_vals[1 * 4 + 0], MINE)
+        self.assertEqual(st.sec_vals[2 * 4 + 0], SAFE)
+        self.assertEqual(st.sec_vals[3 * 4 + 0], SAFE)
+        self.assertEqual(st.vals[0 * 4 + 0], SAFE)
+        self.assertEqual(st.vals[3 * 4 + 0], SAFE)
+
+        # Compare with 3-grid [2U][2L][&&]: col 0 CAN still have 2 or 3 mines when boards are separate!
+        gs_3grid = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2U, RuleId.R2L],
+                total_mines=6,
+                puzzle_id="[2U][2L][&&]4x12-6-1",
+            ),
+            board=Board(4, 4, pcells),
+            secondary_board=_make_sec_board(4, 4),
+            tertiary_board=_make_sec_board(4, 4),
+        )
+        self.assertFalse(unbalanced_uses_shared_secondary(gs_3grid))
+        self.assertEqual(SolverEngine._tracking_layout(gs_3grid), (RuleId.R2L, RuleId.R2U))
+        st3, _ = solver._init_state(gs_3grid)
+        self.assertEqual(st3.tert_vals[1 * 4 + 0], UNKNOWN)
+        self.assertEqual(st3.tert_vals[2 * 4 + 0], UNKNOWN)
+
+        # 2. Symmetric shared 2-grid [2U'][2L] (4x4, row counts + liars):
+        pcells_p = [[Cell(r, c, CellState.UNREVEALED) for c in range(4)] for r in range(4)]
+        pcells_p[0][2] = Cell(0, 2, CellState.FLAG)
+        pcells_p[0][1] = Cell(0, 1, CellState.CLUE, clue_value=1, raw_text="1?")
+        gs_2upl = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                rules=[RuleId.R2U_PRIME, RuleId.R2L],
+                total_mines=6,
+                puzzle_id="[2U'][2L]4x8-6-1",
+            ),
+            board=Board(4, 4, pcells_p),
+            secondary_board=_make_sec_board(4, 4),
+        )
+        self.assertTrue(unbalanced_prime_uses_shared_secondary(gs_2upl))
+        self.assertEqual(SolverEngine._tracking_layout(gs_2upl), (RuleId.R2L, None))
+        cons_p = build_constraints(gs_2upl)
+        up_cons = [c for c in cons_p if isinstance(c, UnbalancedPrime2UConstraint)]
+        self.assertEqual(len(up_cons), 1)
+        self.assertFalse(up_cons[0].use_tertiary)
+        self.assertTrue(up_cons[0].shared_with_liar)
+        stp, _ = solver._init_state(gs_2upl)
+        self.assertEqual(stp.sec_vals[0 * 4 + 1], MINE)
+        self.assertEqual(stp.sec_vals[0 * 4 + 2], SAFE)
+        self.assertEqual(stp.sec_vals[0 * 4 + 3], SAFE)
+        self.assertEqual(stp.vals[0 * 4 + 0], SAFE)
+        self.assertEqual(stp.vals[0 * 4 + 3], SAFE)
+
+    def test_fuzz_shared_2grid_2el_and_2ul_exact_soundness_and_completeness(self) -> None:
+        """Exhaustive ground-truth soundness + 4x4 brute-force completeness for shared [2E][2L] & [2U][2L]."""
+        import itertools
+
+        rng = random.Random(20261231)
+        solver = SolverEngine()
+
+        # Part A: Exact brute-force soundness & completeness on 4x4 boards
+        k = 4
+        all_perms = list(itertools.permutations(range(k)))
+
+        def _enum_shared_2el(
+            pcells: list[list[Cell]],
+            total_mines: int,
+            liar_prime: bool,
+            sec_locks: set[tuple[int, int]],
+            sec_rejs: set[tuple[int, int]],
+        ) -> list[tuple[set[tuple[int, int]], tuple[int, ...]]]:
+            # perm[r] = c means sec[r, c] == MINE (letter c = r AND (r, c) is liar/non-liar)
+            sols: list[tuple[set[tuple[int, int]], tuple[int, ...]]] = []
+            fixed_mines = {
+                (r, c) for r in range(k) for c in range(k) if pcells[r][c].state == CellState.FLAG
+            }
+            fixed_safes = {
+                (r, c)
+                for r in range(k)
+                for c in range(k)
+                if pcells[r][c].state in (CellState.CLUE, CellState.HIDDEN_CLUE)
+            }
+            hidden_cells = {
+                (r, c)
+                for r in range(k)
+                for c in range(k)
+                if pcells[r][c].state == CellState.HIDDEN_CLUE
+            }
+            clues = [
+                (r, c, ord(pcells[r][c].clue_letter) - ord("A"))
+                for r in range(k)
+                for c in range(k)
+                if pcells[r][c].state == CellState.CLUE and pcells[r][c].clue_letter
+            ]
+            unks = [
+                (r, c)
+                for r in range(k)
+                for c in range(k)
+                if pcells[r][c].state == CellState.UNREVEALED
+            ]
+            need = total_mines - len(fixed_mines)
+            valid_perms = []
+            for p in all_perms:
+                ones = {(r, p[r]) for r in range(k)}
+                if not sec_locks.issubset(ones) or (ones & sec_rejs):
+                    continue
+                if ones & fixed_mines or ones & hidden_cells:
+                    continue
+                valid_perms.append((p, ones))
+            for comb in itertools.combinations(unks, need):
+                mset = fixed_mines | set(comb)
+                for p, ones in valid_perms:
+                    if mset & ones:
+                        continue
+                    # letter col -> digit row
+                    col_to_digit = {p[r]: r for r in range(k)}
+                    ok = True
+                    for r, c, l_col in clues:
+                        actual = _count8(mset, k, k, r, c)
+                        d = col_to_digit[l_col]
+                        is_truth = ((r, c) in ones) if liar_prime else ((r, c) not in ones)
+                        if is_truth:
+                            if actual != d:
+                                ok = False
+                                break
+                        else:
+                            if abs(actual - d) != 1:
+                                ok = False
+                                break
+                    if ok:
+                        sols.append((mset, p))
+            return sols
+
+        def _enum_shared_2ul(
+            pcells: list[list[Cell]],
+            total_mines: int,
+            liar_prime: bool,
+            row_mode: bool,
+            sec_locks: set[tuple[int, int]],
+            sec_rejs: set[tuple[int, int]],
+        ) -> list[tuple[set[tuple[int, int]], set[tuple[int, int]]]]:
+            sols: list[tuple[set[tuple[int, int]], set[tuple[int, int]]]] = []
+            fixed_mines = {
+                (r, c) for r in range(k) for c in range(k) if pcells[r][c].state == CellState.FLAG
+            }
+            hidden_cells = {
+                (r, c)
+                for r in range(k)
+                for c in range(k)
+                if pcells[r][c].state == CellState.HIDDEN_CLUE
+            }
+            clues = [
+                (r, c, pcells[r][c].clue_value)
+                for r in range(k)
+                for c in range(k)
+                if pcells[r][c].state == CellState.CLUE and pcells[r][c].clue_value is not None
+            ]
+            unks = [
+                (r, c)
+                for r in range(k)
+                for c in range(k)
+                if pcells[r][c].state == CellState.UNREVEALED
+            ]
+            need = total_mines - len(fixed_mines)
+            for comb in itertools.combinations(unks, need):
+                mset = fixed_mines | set(comb)
+                if row_mode:
+                    counts = [sum(1 for c in range(k) if (r, c) in mset) for r in range(k)]
+                    if len(set(counts)) != k or max(counts) >= k:
+                        continue
+                    ones = {(r, counts[r]) for r in range(k)}
+                else:
+                    counts = [sum(1 for r in range(k) if (r, c) in mset) for c in range(k)]
+                    if len(set(counts)) != k or max(counts) >= k:
+                        continue
+                    ones = {(counts[c], c) for c in range(k)}
+                if not sec_locks.issubset(ones) or (ones & sec_rejs):
+                    continue
+                if (ones & mset) or (ones & hidden_cells):
+                    continue
+                ok = True
+                for r, c, tv in clues:
+                    actual = _count8(mset, k, k, r, c)
+                    is_truth = ((r, c) in ones) if liar_prime else ((r, c) not in ones)
+                    if is_truth:
+                        if actual != tv:
+                            ok = False
+                            break
+                    else:
+                        if abs(actual - tv) != 1:
+                            ok = False
+                            break
+                if ok:
+                    sols.append((mset, ones))
+            return sols
+
+        # 1. Brute-force 4x4 exactness for shared [2E][2L] and [2E][2L']
+        for l_rule in (RuleId.R2L, RuleId.R2L_PRIME):
+            is_lp = l_rule == RuleId.R2L_PRIME
+            for trial in range(10):
+                perm = list(range(k))
+                rng.shuffle(perm)
+                ones = {(r, perm[r]) for r in range(k)}
+                col_to_d = {perm[r]: r for r in range(k)}
+                non_ones = [(r, c) for r in range(k) for c in range(k) if (r, c) not in ones]
+                mines = set(rng.sample(non_ones, 6))
+                safes = [(r, c) for r in range(k) for c in range(k) if (r, c) not in mines]
+                rev = set(rng.sample(safes, rng.randint(5, 8)))
+                pcells = []
+                bad = False
+                for r in range(k):
+                    row = []
+                    for c in range(k):
+                        if (r, c) not in rev:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                            continue
+                        actual = _count8(mines, k, k, r, c)
+                        is_truth = ((r, c) in ones) if is_lp else ((r, c) not in ones)
+                        if is_truth:
+                            dv = actual
+                        else:
+                            cands = [x for x in (actual - 1, actual + 1) if 0 <= x < k]
+                            if not cands:
+                                bad = True
+                                break
+                            dv = rng.choice(cands)
+                        if dv >= k:
+                            bad = True
+                            break
+                        l_col = perm[dv]
+                        let = chr(ord("A") + l_col)
+                        row.append(Cell(r, c, CellState.CLUE, clue_letter=let, raw_text=f"{let}?"))
+                    if bad:
+                        break
+                    pcells.append(row)
+                if bad:
+                    continue
+                sec_rejs = set(rng.sample(list(non_ones), rng.randint(0, 3)))
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(rules=[RuleId.R2E, l_rule], total_mines=len(mines)),
+                    board=Board(k, k, pcells),
+                    secondary_board=_make_sec_board(k, k, rejected=sec_rejs),
+                )
+                sols = _enum_shared_2el(pcells, len(mines), is_lp, set(), sec_rejs)
+                self.assertGreater(len(sols), 0)
+                expected: set[tuple[str, int, int, Action]] = set()
+                for r in range(k):
+                    for c in range(k):
+                        if pcells[r][c].state == CellState.UNREVEALED:
+                            if all((r, c) in ms for ms, _ in sols):
+                                expected.add(("primary", r, c, Action.FLAG))
+                            elif all((r, c) not in ms for ms, _ in sols):
+                                expected.add(("primary", r, c, Action.REVEAL))
+                        if (r, c) not in sec_rejs:
+                            if all(p[r] == c for _, p in sols):
+                                expected.add(("secondary", r, c, Action.SECONDARY_LOCK))
+                            elif all(p[r] != c for _, p in sols):
+                                expected.add(("secondary", r, c, Action.SECONDARY_REJECT))
+                moves = solver.find_forced_moves(gs, find_all=True)
+                got = {(m.board_target, m.row, m.col, m.action) for m in moves}
+                self.assertEqual(got, expected, f"2EL shared mismatch l_rule={l_rule} trial={trial}")
+
+        # 2. Brute-force 4x4 exactness for shared [2U][2L], [2U][2L'], [2U'][2L], [2U'][2L']
+        for u_rule, l_rule in (
+            (RuleId.R2U, RuleId.R2L),
+            (RuleId.R2U, RuleId.R2L_PRIME),
+            (RuleId.R2U_PRIME, RuleId.R2L),
+            (RuleId.R2U_PRIME, RuleId.R2L_PRIME),
+        ):
+            is_lp = l_rule == RuleId.R2L_PRIME
+            row_mode = u_rule == RuleId.R2U_PRIME
+            for trial in range(10):
+                # Construct a valid 4x4 shared [2U][2L] or [2U'][2L] ground truth
+                counts = list(range(k))
+                rng.shuffle(counts)
+                ones = (
+                    {(r, counts[r]) for r in range(k)}
+                    if row_mode
+                    else {(counts[c], c) for c in range(k)}
+                )
+                mines: set[tuple[int, int]] = set()
+                if row_mode:
+                    for r in range(k):
+                        avail = [(r, c) for c in range(k) if (r, c) not in ones]
+                        mines.update(rng.sample(avail, counts[r]))
+                else:
+                    for c in range(k):
+                        avail = [(r, c) for r in range(k) if (r, c) not in ones]
+                        mines.update(rng.sample(avail, counts[c]))
+                safes = [(r, c) for r in range(k) for c in range(k) if (r, c) not in mines]
+                rev = set(rng.sample(safes, rng.randint(4, 7)))
+                flg = set(rng.sample(list(mines), rng.randint(0, 2)))
+                pcells = []
+                for r in range(k):
+                    row = []
+                    for c in range(k):
+                        if (r, c) in flg:
+                            row.append(Cell(r, c, CellState.FLAG))
+                        elif (r, c) in rev:
+                            actual = _count8(mines, k, k, r, c)
+                            is_truth = ((r, c) in ones) if is_lp else ((r, c) not in ones)
+                            if is_truth:
+                                dv = actual
+                            else:
+                                cands = [x for x in (actual - 1, actual + 1) if 0 <= x <= 8]
+                                dv = rng.choice(cands)
+                            row.append(Cell(r, c, CellState.CLUE, clue_value=dv, raw_text=f"{dv}?"))
+                        else:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                    pcells.append(row)
+                non_ones = [(r, c) for r in range(k) for c in range(k) if (r, c) not in ones]
+                sec_rejs = set(rng.sample(non_ones, rng.randint(0, 3)))
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(rules=[u_rule, l_rule], total_mines=len(mines)),
+                    board=Board(k, k, pcells),
+                    secondary_board=_make_sec_board(k, k, rejected=sec_rejs),
+                )
+                sols = _enum_shared_2ul(pcells, len(mines), is_lp, row_mode, set(), sec_rejs)
+                self.assertGreater(len(sols), 0)
+                expected = set()
+                for r in range(k):
+                    for c in range(k):
+                        if pcells[r][c].state == CellState.UNREVEALED:
+                            if all((r, c) in ms for ms, _ in sols):
+                                expected.add(("primary", r, c, Action.FLAG))
+                            elif all((r, c) not in ms for ms, _ in sols):
+                                expected.add(("primary", r, c, Action.REVEAL))
+                        if (r, c) not in sec_rejs:
+                            if all((r, c) in os for _, os in sols):
+                                expected.add(("secondary", r, c, Action.SECONDARY_LOCK))
+                            elif all((r, c) not in os for _, os in sols):
+                                expected.add(("secondary", r, c, Action.SECONDARY_REJECT))
+                moves = solver.find_forced_moves(gs, find_all=True)
+                got = {(m.board_target, m.row, m.col, m.action) for m in moves}
+                self.assertEqual(
+                    got,
+                    expected,
+                    f"Shared {u_rule.value}+{l_rule.value} mismatch trial={trial}",
+                )
+
+        # Part B: 5x5 ground-truth soundness fuzzing for shared [2E][2L][2D] and [2U][2E][2L]
+        k5 = 5
+        for mode in ("2e2l2d", "2u2e2l_shared"):
+            for _ in range(6):
+                counts = list(range(k5))
+                rng.shuffle(counts)
+                ones = {(counts[c], c) for c in range(k5)}
+                d2l = {counts[c]: chr(ord("A") + c) for c in range(k5)}
+                mines = set()
+                for c in range(k5):
+                    avail = [(r, c) for r in range(k5) if (r, c) not in ones]
+                    mines.update(rng.sample(avail, counts[c]))
+                safes = [(r, c) for r in range(k5) for c in range(k5) if (r, c) not in mines]
+                rev = set(rng.sample(safes, rng.randint(7, 10)))
+                pcells = []
+                bad = False
+                for r in range(k5):
+                    row = []
+                    for c in range(k5):
+                        if (r, c) not in rev:
+                            row.append(Cell(r, c, CellState.UNREVEALED))
+                            continue
+                        if mode == "2e2l2d":
+                            actual = sum(
+                                1
+                                for rr in range(r - 2, r + 1)
+                                for cc in range(c - 1, c + 2)
+                                if 0 <= rr < k5 and 0 <= cc < k5 and (rr, cc) in mines
+                            )
+                        else:
+                            actual = _count8(mines, k5, k5, r, c)
+                        if (r, c) in ones:
+                            cands = [x for x in (actual - 1, actual + 1) if 0 <= x < k5]
+                            if not cands:
+                                bad = True
+                                break
+                            dv = rng.choice(cands)
+                        else:
+                            dv = actual
+                        if dv >= k5:
+                            bad = True
+                            break
+                        let = d2l[dv]
+                        row.append(Cell(r, c, CellState.CLUE, clue_letter=let, raw_text=f"{let}?"))
+                    if bad:
+                        break
+                    pcells.append(row)
+                if bad:
+                    continue
+                rules = (
+                    [RuleId.R2E, RuleId.R2L, RuleId.R2D]
+                    if mode == "2e2l2d"
+                    else [RuleId.R2U, RuleId.R2E, RuleId.R2L]
+                )
+                gs = GameState(
+                    status=GameStatus.PLAYING,
+                    dialog=DialogInfo(),
+                    hud=HudInfo(rules=rules, total_mines=len(mines)),
+                    board=Board(k5, k5, pcells),
+                    secondary_board=_make_sec_board(k5, k5),
+                )
+                moves = solver.find_forced_moves(gs, find_all=True, node_limit=20_000)
+                for mv in moves:
+                    self.assertIn(mv.board_target, ("primary", "secondary"))
+                    if mv.board_target == "primary":
+                        if mv.action == Action.FLAG:
+                            self.assertIn((mv.row, mv.col), mines)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), mines)
+                    else:
+                        if mv.action == Action.SECONDARY_LOCK:
+                            self.assertIn((mv.row, mv.col), ones)
+                        else:
+                            self.assertNotIn((mv.row, mv.col), ones)
+
+
 if __name__ == "__main__":
     unittest.main()

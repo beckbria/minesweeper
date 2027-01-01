@@ -195,8 +195,6 @@ class ScreenReader:
                     RuleId.R2E,
                     RuleId.R2E_CARET,
                     RuleId.R2E_PRIME,
-                    RuleId.R2L,
-                    RuleId.R2L_PRIME,
                     RuleId.R2I,
                 )
             )

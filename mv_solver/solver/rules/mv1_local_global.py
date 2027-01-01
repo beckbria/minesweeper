@@ -778,7 +778,13 @@ class BalanceBConstraint(RuleConstraint):
     rule_id = RuleId.B
     is_clue_rule = False
 
-    def __init__(self, rows: int, cols: int) -> None:
+    def __init__(
+        self,
+        rows: int,
+        cols: int,
+        *,
+        linear_clues: list[tuple[int, int, int]] | None = None,
+    ) -> None:
         self.rows = rows
         self.cols = cols
         self.lines: list[list[int]] = [
@@ -786,9 +792,21 @@ class BalanceBConstraint(RuleConstraint):
         ] + [
             [r * cols + c for r in range(rows)] for c in range(cols)
         ]
+        self.line_masks: list[int] = [
+            sum(1 << idx for idx in line) for line in self.lines
+        ]
+        # Each clue: (lo_target, hi_target, scope_mask)
+        self._lin_clues: list[tuple[int, int, int]] = list(linear_clues) if linear_clues else []
+        self._line_overlap_clues: list[list[int]] = [
+            [
+                ci
+                for ci, (_lo, _hi, smask) in enumerate(self._lin_clues)
+                if smask & lmask
+            ]
+            for lmask in self.line_masks
+        ]
 
     def propagate(self, state: SolverState) -> bool:
-        vals = state.vals
         rows, cols = self.rows, self.cols
         target: int | None = None
         if state.total_mines is not None:
@@ -800,51 +818,109 @@ class BalanceBConstraint(RuleConstraint):
                 return False
             target = tr
 
+        mm = state.mine_mask
+        um = state.all_mask ^ mm ^ state.safe_mask
+        line_masks = self.line_masks
+        n_lines = len(line_masks)
+
         lo = 0 if target is None else target
         hi = max(rows, cols) if target is None else target
-        line_stats: list[tuple[list[int], int, int]] = []
-        for line in self.lines:
-            m = 0
-            u = 0
-            for idx in line:
-                v = vals[idx]
-                if v == MINE:
-                    m += 1
-                elif v == UNKNOWN:
-                    u += 1
+        line_m = [0] * n_lines
+        line_u = [0] * n_lines
+        line_um = [0] * n_lines
+        for i, lmask in enumerate(line_masks):
+            m = (lmask & mm).bit_count()
+            l_u_m = lmask & um
+            u = l_u_m.bit_count()
+            line_m[i] = m
+            line_u[i] = u
+            line_um[i] = l_u_m
             if m > lo:
                 lo = m
             if m + u < hi:
                 hi = m + u
-            line_stats.append((line, m, u))
 
         if lo > hi:
             return False
-        if lo == hi:
-            k = lo
-            for line, m, u in line_stats:
-                if u == 0:
+
+        # Cross-rule linear clue <-> row/column overlap tightening
+        clue_u: list[int] | None = None
+        clue_lo: list[int] | None = None
+        clue_hi: list[int] | None = None
+        if self._lin_clues:
+            clue_u = []
+            clue_lo = []
+            clue_hi = []
+            for c_lo_t, c_hi_t, smask in self._lin_clues:
+                cm = (smask & mm).bit_count()
+                cu_m = smask & um
+                cu = cu_m.bit_count()
+                r_lo = c_lo_t - cm
+                if r_lo < 0:
+                    r_lo = 0
+                r_hi = c_hi_t - cm
+                if r_hi > cu:
+                    r_hi = cu
+                if r_lo > r_hi:
+                    return False
+                clue_u.append(cu_m)
+                clue_lo.append(r_lo)
+                clue_hi.append(r_hi)
+
+            for i in range(n_lines):
+                l_u_m = line_um[i]
+                if not l_u_m:
                     continue
-                if m == k:
-                    for idx in line:
-                        if vals[idx] == UNKNOWN and not state.assign(idx, SAFE):
+                m_i = line_m[i]
+                for ci in self._line_overlap_clues[i]:
+                    cu_m = clue_u[ci]
+                    if not (cu_m & l_u_m):
+                        continue
+                    min_l = m_i + clue_lo[ci] - (cu_m & ~l_u_m).bit_count()
+                    if min_l > lo:
+                        lo = min_l
+                    max_l = m_i + clue_hi[ci] + (l_u_m & ~cu_m).bit_count()
+                    if max_l < hi:
+                        hi = max_l
+            if lo > hi:
+                return False
+
+        for i in range(n_lines):
+            u = line_u[i]
+            if u == 0:
+                continue
+            m = line_m[i]
+            l_u_m = line_um[i]
+            if m == hi:
+                if not _assign_mask(state, l_u_m, SAFE):
+                    return False
+            elif m + u == lo:
+                if not _assign_mask(state, l_u_m, MINE):
+                    return False
+            elif clue_u is not None and clue_lo is not None and clue_hi is not None:
+                l_lo_rem = lo - m
+                l_hi_rem = hi - m
+                for ci in self._line_overlap_clues[i]:
+                    cu_m = clue_u[ci]
+                    if not (cu_m & l_u_m):
+                        continue
+                    diff_c = cu_m & ~l_u_m
+                    diff_l = l_u_m & ~cu_m
+                    n_c = diff_c.bit_count()
+                    n_l = diff_l.bit_count()
+                    c_lo_r = clue_lo[ci]
+                    c_hi_r = clue_hi[ci]
+                    if c_lo_r - l_hi_rem > n_c or l_lo_rem - c_hi_r > n_l:
+                        return False
+                    if c_lo_r - l_hi_rem == n_c:
+                        if diff_c and not _assign_mask(state, diff_c, MINE):
                             return False
-                elif m + u == k:
-                    for idx in line:
-                        if vals[idx] == UNKNOWN and not state.assign(idx, MINE):
+                        if diff_l and not _assign_mask(state, diff_l, SAFE):
                             return False
-        else:
-            # Shared bounds across all feasible k in [lo, hi]
-            for line, m, u in line_stats:
-                if u == 0:
-                    continue
-                if m == hi:
-                    for idx in line:
-                        if vals[idx] == UNKNOWN and not state.assign(idx, SAFE):
+                    elif l_lo_rem - c_hi_r == n_l:
+                        if diff_l and not _assign_mask(state, diff_l, MINE):
                             return False
-                elif m + u == lo:
-                    for idx in line:
-                        if vals[idx] == UNKNOWN and not state.assign(idx, MINE):
+                        if diff_c and not _assign_mask(state, diff_c, SAFE):
                             return False
         return True
 

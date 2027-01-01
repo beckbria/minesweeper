@@ -1021,11 +1021,47 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
 
     # Global mine-structure rules (all active structural rules stack freely)
     if board is not None:
+        has_any_2l = RuleId.R2L in active_rules or RuleId.R2L_PRIME in active_rules
+        has_e_or_i = any(
+            r in active_rules for r in (RuleId.R2E, RuleId.R2E_CARET, RuleId.R2I)
+        )
+        shared_2el_flag = has_any_2l and encrypted_liar_uses_shared_secondary(
+            game_state, active_rules
+        )
+        liar_target: str | None = (
+            None
+            if not has_any_2l
+            else ("tert" if (has_e_or_i and not shared_2el_flag) else "sec")
+        )
+
         # MV1 global rules
         if RuleId.A in active_rules:
             constraints.append(AntiKnightAConstraint(rows, cols))
         if RuleId.B in active_rules:
-            constraints.append(BalanceBConstraint(rows, cols))
+            bal_clues: list[tuple[int, int, int]] = []
+            for cons in constraints:
+                if isinstance(cons, VanillaClueConstraint):
+                    for idx, target in cons.clues:
+                        bal_clues.append(
+                            (target, target, sum(1 << nb for nb in _mv1_scope(rows, cols, idx, None)))
+                        )
+                elif isinstance(cons, _NeighborhoodCountConstraint):
+                    for (_grp, target), mask in zip(cons.clue_groups, cons._nb_masks):
+                        bal_clues.append((target, target, mask))
+                elif isinstance(cons, Deviation2DConstraint):
+                    for (_sc, target), mask in zip(cons.clues, cons._nb_masks):
+                        bal_clues.append((target, target, mask))
+                elif isinstance(cons, LiarLConstraint):
+                    for ci, (idx, target) in enumerate(cons.clues):
+                        sc = (
+                            cons.scopes[ci]
+                            if cons.scopes is not None
+                            else _mv1_scope(rows, cols, idx, None)
+                        )
+                        bal_clues.append(
+                            (max(0, target - 1), min(len(sc), target + 1), sum(1 << nb for nb in sc))
+                        )
+            constraints.append(BalanceBConstraint(rows, cols, linear_clues=bal_clues))
         if RuleId.C in active_rules:
             constraints.append(ConnectedCConstraint(rows, cols))
         if RuleId.D in active_rules:
@@ -1057,9 +1093,15 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
         if has_2g_prime:
             constraints.append(GroupPrime2GConstraint())
         if RuleId.R2B in active_rules:
-            constraints.append(Bridge2BConstraint(rows, cols, total_mines=total_mines))
+            constraints.append(
+                Bridge2BConstraint(rows, cols, total_mines=total_mines, liar_target=liar_target)
+            )
         if RuleId.R2B_PRIME in active_rules:
-            constraints.append(BridgePrime2BConstraint(rows, cols, total_mines=total_mines))
+            constraints.append(
+                BridgePrime2BConstraint(
+                    rows, cols, total_mines=total_mines, liar_target=liar_target
+                )
+            )
         if RuleId.R2C in active_rules:
             constraints.append(Connected2CConstraint(rows, cols))
         if RuleId.R2H in active_rules:
@@ -1109,9 +1151,9 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
                     )
                 )
         if RuleId.R2S in active_rules:
-            constraints.append(Segment2SConstraint(rows, cols))
+            constraints.append(Segment2SConstraint(rows, cols, liar_target=liar_target))
         if RuleId.R2S_PRIME in active_rules:
-            constraints.append(SegmentPrime2SConstraint(rows, cols))
+            constraints.append(SegmentPrime2SConstraint(rows, cols, liar_target=liar_target))
         if RuleId.R2F in active_rules:
             colored_indices = [
                 r * cols + c
@@ -1121,7 +1163,9 @@ def build_constraints(game_state: GameState) -> list[RuleConstraint]:
             ]
             constraints.append(Flowers2FConstraint(colored_indices))
         if RuleId.R2Z in active_rules:
-            constraints.append(ZeroSum2ZConstraint(rows, cols, _colored_mask(game_state)))
+            constraints.append(
+                ZeroSum2ZConstraint(rows, cols, _colored_mask(game_state), liar_target=liar_target)
+            )
         has_2u = RuleId.R2U in active_rules
         has_2u_prime = RuleId.R2U_PRIME in active_rules
         if has_2u or has_2u_prime:

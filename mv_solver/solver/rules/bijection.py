@@ -422,8 +422,9 @@ def propagate_biregular2(state: SolverState, k: int, target: str = "sec") -> boo
             and state._tert_bij_clean_deg == 2
         ):
             return True
-        sec = state.tert_vals
         assign_fn = state.assign_tert
+        m_mask = state.tert_mine_mask
+        s_mask = state.tert_safe_mask
     else:
         if (
             state._sec_bij_clean_seq == state.sec_change_seq
@@ -431,67 +432,78 @@ def propagate_biregular2(state: SolverState, k: int, target: str = "sec") -> boo
             and state._sec_bij_clean_deg == 2
         ):
             return True
-        sec = state.sec_vals
         assign_fn = state.assign_sec
+        m_mask = state.sec_mine_mask
+        s_mask = state.sec_safe_mask
+
+    row_all, all_k, _row_masks, col_masks = _get_k_masks(k)
+    u_mask = all_k ^ m_mask ^ s_mask
 
     while True:
-        # 1. Local unit propagation on rows and columns to fixpoint
+        # 1. Bitmask local unit propagation on rows and columns to fixpoint
         changed_unit = True
         while changed_unit:
             changed_unit = False
             for r in range(k):
-                base = r * k
-                ones = 0
-                u_cnt = 0
-                for c in range(k):
-                    v = sec[base + c]
-                    if v == MINE:
-                        ones += 1
-                    elif v == UNKNOWN:
-                        u_cnt += 1
+                shift = r * k
+                ones = ((m_mask >> shift) & row_all).bit_count()
+                ru = (u_mask >> shift) & row_all
+                u_cnt = ru.bit_count()
                 if ones > 2 or ones + u_cnt < 2:
                     return False
-                if u_cnt > 0:
+                if ru:
                     if ones == 2:
-                        for c in range(k):
-                            if sec[base + c] == UNKNOWN:
-                                if not assign_fn(base + c, SAFE):
-                                    return False
-                                changed_unit = True
+                        while ru:
+                            lsb = ru & -ru
+                            idx = shift + lsb.bit_length() - 1
+                            if not assign_fn(idx, SAFE):
+                                return False
+                            bit = 1 << idx
+                            s_mask |= bit
+                            u_mask ^= bit
+                            ru ^= lsb
+                        changed_unit = True
                     elif ones + u_cnt == 2:
-                        for c in range(k):
-                            if sec[base + c] == UNKNOWN:
-                                if not assign_fn(base + c, MINE):
-                                    return False
-                                changed_unit = True
+                        while ru:
+                            lsb = ru & -ru
+                            idx = shift + lsb.bit_length() - 1
+                            if not assign_fn(idx, MINE):
+                                return False
+                            bit = 1 << idx
+                            m_mask |= bit
+                            u_mask ^= bit
+                            ru ^= lsb
+                        changed_unit = True
 
-            for c in range(k):
-                ones = 0
-                u_cnt = 0
-                for r in range(k):
-                    v = sec[r * k + c]
-                    if v == MINE:
-                        ones += 1
-                    elif v == UNKNOWN:
-                        u_cnt += 1
+            for cm in col_masks:
+                ones = (m_mask & cm).bit_count()
+                cu = u_mask & cm
+                u_cnt = cu.bit_count()
                 if ones > 2 or ones + u_cnt < 2:
                     return False
-                if u_cnt > 0:
+                if cu:
                     if ones == 2:
-                        for r in range(k):
-                            if sec[r * k + c] == UNKNOWN:
-                                if not assign_fn(r * k + c, SAFE):
-                                    return False
-                                changed_unit = True
+                        while cu:
+                            lsb = cu & -cu
+                            idx = lsb.bit_length() - 1
+                            if not assign_fn(idx, SAFE):
+                                return False
+                            s_mask |= lsb
+                            u_mask ^= lsb
+                            cu ^= lsb
+                        changed_unit = True
                     elif ones + u_cnt == 2:
-                        for r in range(k):
-                            if sec[r * k + c] == UNKNOWN:
-                                if not assign_fn(r * k + c, MINE):
-                                    return False
-                                changed_unit = True
+                        while cu:
+                            lsb = cu & -cu
+                            idx = lsb.bit_length() - 1
+                            if not assign_fn(idx, MINE):
+                                return False
+                            m_mask |= lsb
+                            u_mask ^= lsb
+                            cu ^= lsb
+                        changed_unit = True
 
-        unk_rem = state.tert_unknown_count if is_tert else state.sec_unknown_count
-        if unk_rem == 0:
+        if not u_mask:
             if is_tert:
                 state._tert_bij_clean_seq = state.tert_change_seq
                 state._tert_bij_clean_k = k
@@ -502,59 +514,55 @@ def propagate_biregular2(state: SolverState, k: int, target: str = "sec") -> boo
                 state._sec_bij_clean_deg = 2
             return True
 
-        # 2. Find saturating {0, 1} flow over UNKNOWN edges for remaining row/col demands
-        rem_r = [2] * k
-        rem_c = [2] * k
-        for r in range(k):
-            base = r * k
-            for c in range(k):
-                if sec[base + c] == MINE:
-                    rem_r[r] -= 1
-                    rem_c[c] -= 1
+        # 2. Find saturating {0, 1} flow over UNKNOWN edges using bitmasks
+        u_row = [(u_mask >> (r * k)) & row_all for r in range(k)]
+        rem_r = [2 - ((m_mask >> (r * k)) & row_all).bit_count() for r in range(k)]
+        rem_c = [2 - (m_mask & col_masks[c]).bit_count() for c in range(k)]
         if any(x < 0 for x in rem_r) or any(x < 0 for x in rem_c):
             return False
 
-        flow = [[0] * k for _ in range(k)]
+        flow_row = [0] * k
+        flow_col = [0] * k
         col_used = [0] * k
+        seen_r = 0
+        seen_c = 0
 
-        def aug_row(u: int, seen_r: list[bool], seen_c: list[bool]) -> bool:
-            seen_r[u] = True
-            base = u * k
-            fu = flow[u]
-            for c in range(k):
-                if seen_c[c] or sec[base + c] != UNKNOWN or fu[c] != 0:
-                    continue
-                seen_c[c] = True
+        def aug_row(u: int) -> bool:
+            nonlocal seen_r, seen_c
+            seen_r |= 1 << u
+            cand = u_row[u] & ~flow_row[u] & ~seen_c
+            while cand:
+                lsb = cand & -cand
+                cand ^= lsb
+                seen_c |= lsb
+                c = lsb.bit_length() - 1
                 if col_used[c] < rem_c[c]:
-                    fu[c] = 1
+                    flow_row[u] |= lsb
+                    flow_col[c] |= 1 << u
                     col_used[c] += 1
                     return True
-                for v in range(k):
-                    if not seen_r[v] and sec[v * k + c] == UNKNOWN and flow[v][c] == 1:
-                        if aug_row(v, seen_r, seen_c):
-                            flow[v][c] = 0
-                            fu[c] = 1
-                            return True
+                back = flow_col[c] & ~seen_r
+                while back:
+                    v_bit = back & -back
+                    back ^= v_bit
+                    v = v_bit.bit_length() - 1
+                    if aug_row(v):
+                        flow_row[v] ^= lsb
+                        flow_col[c] ^= v_bit
+                        flow_row[u] |= lsb
+                        flow_col[c] |= 1 << u
+                        return True
             return False
 
         for r in range(k):
             for _ in range(rem_r[r]):
-                if not aug_row(r, [False] * k, [False] * k):
+                seen_r = 0
+                seen_c = 0
+                if not aug_row(r):
                     return False
 
-        # 3. Tarjan SCC on 2k-vertex residual graph (0..k-1 = rows, k..2k-1 = cols)
+        # 3. Bitmask Tarjan SCC on 2k-vertex residual graph (0..k-1 = rows, k..2k-1 = cols)
         v_cnt = 2 * k
-        adj: list[list[int]] = [[] for _ in range(v_cnt)]
-        for r in range(k):
-            base = r * k
-            fr = flow[r]
-            for c in range(k):
-                if sec[base + c] == UNKNOWN:
-                    if fr[c] == 0:
-                        adj[r].append(k + c)
-                    else:
-                        adj[k + c].append(r)
-
         idx_arr = [-1] * v_cnt
         low = [0] * v_cnt
         on_stack = [False] * v_cnt
@@ -569,14 +577,32 @@ def propagate_biregular2(state: SolverState, k: int, target: str = "sec") -> boo
             timer += 1
             stack.append(v)
             on_stack[v] = True
-            for w in adj[v]:
-                if idx_arr[w] == -1:
-                    strongconnect(w)
-                    if low[w] < low[v]:
-                        low[v] = low[w]
-                elif on_stack[w]:
-                    if idx_arr[w] < low[v]:
-                        low[v] = idx_arr[w]
+            if v < k:
+                edges = u_row[v] & ~flow_row[v]
+                while edges:
+                    lsb = edges & -edges
+                    edges ^= lsb
+                    w = k + lsb.bit_length() - 1
+                    if idx_arr[w] == -1:
+                        strongconnect(w)
+                        if low[w] < low[v]:
+                            low[v] = low[w]
+                    elif on_stack[w]:
+                        if idx_arr[w] < low[v]:
+                            low[v] = idx_arr[w]
+            else:
+                edges = flow_col[v - k]
+                while edges:
+                    lsb = edges & -edges
+                    edges ^= lsb
+                    w = lsb.bit_length() - 1
+                    if idx_arr[w] == -1:
+                        strongconnect(w)
+                        if low[w] < low[v]:
+                            low[v] = low[w]
+                    elif on_stack[w]:
+                        if idx_arr[w] < low[v]:
+                            low[v] = idx_arr[w]
             if low[v] == idx_arr[v]:
                 while True:
                     w = stack.pop()
@@ -586,21 +612,38 @@ def propagate_biregular2(state: SolverState, k: int, target: str = "sec") -> boo
                         break
                 scc_cnt += 1
 
-        for v in range(v_cnt):
-            if idx_arr[v] == -1:
-                strongconnect(v)
+        for r in range(k):
+            if u_row[r] and idx_arr[r] == -1:
+                strongconnect(r)
+        for c in range(k):
+            if flow_col[c] and idx_arr[k + c] == -1:
+                strongconnect(k + c)
 
         pruned = False
-        for r in range(k):
-            base = r * k
-            sr = scc[r]
-            fr = flow[r]
-            for c in range(k):
-                if sec[base + c] == UNKNOWN and sr != scc[k + c]:
-                    forced_val = MINE if fr[c] == 1 else SAFE
-                    if not assign_fn(base + c, forced_val):
-                        return False
-                    pruned = True
+        if scc_cnt > 1:
+            for r in range(k):
+                ru = u_row[r]
+                if not ru:
+                    continue
+                sr = scc[r]
+                fr = flow_row[r]
+                shift = r * k
+                while ru:
+                    lsb = ru & -ru
+                    ru ^= lsb
+                    c = lsb.bit_length() - 1
+                    if sr != scc[k + c]:
+                        idx = shift + c
+                        forced_val = MINE if (fr & lsb) else SAFE
+                        if not assign_fn(idx, forced_val):
+                            return False
+                        bit = 1 << idx
+                        if forced_val == MINE:
+                            m_mask |= bit
+                        else:
+                            s_mask |= bit
+                        u_mask ^= bit
+                        pruned = True
 
         if not pruned:
             if is_tert:

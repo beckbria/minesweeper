@@ -26,6 +26,7 @@ from mv_solver.solver.rules.bijection import (
     _max_matching,
     choose_liar_clue_branch,
     propagate_bijection,
+    propagate_biregular2,
 )
 from mv_solver.solver.rules.connected_2c import Connected2CConstraint
 from mv_solver.solver.rules.cross_2x import CrossPrime2XConstraint
@@ -1100,6 +1101,112 @@ class TestUnbalancedLiarAndBijectionOptimizations(unittest.TestCase):
                                 self.assertEqual(v, MINE)
                             else:
                                 self.assertEqual(v, UNKNOWN)
+
+    def test_cross_variation_liar_safe_slot_and_clue_line_overlaps(self) -> None:
+        """Verify extensions across [2S]/[2S']/[2Z]/[2B]+[2L], [B]+linear clues, and [2U]+[2X]/[2I]/[2E]/[2#]."""
+        solver = SolverEngine()
+
+        # 1. [2S][2L]: row 0 has 4 cells, cols 0 and 3 are rejected on [2L]; a segment covering
+        #    both cols 1 and 2 would leave zero eligible liar slots -> (0,1) and (0,2) cannot both be MINE!
+        #    With (0, 1) flagged MINE, (0, 2) must be SAFE so it can hold row 0's liar!
+        gs_2s = _make_game_state(
+            4,
+            4,
+            [RuleId.R2S, RuleId.R2L],
+            total_mines=6,
+            flags={(0, 1)},
+            secondary_board=_make_sec_board(4, 4, rejects={(0, 0), (0, 1), (0, 3)}),
+        )
+        st_2s, _ = solver._init_state(gs_2s)
+        self.assertEqual(st_2s.vals[0 * 4 + 2], SAFE)
+        self.assertEqual(st_2s.sec_vals[0 * 4 + 2], MINE)
+
+        # 2. [2Z][2L]: 4x4 checkerboard Zero-Sum + Liar. Row 0 has no known SAFE cells yet
+        #    (extra_safe=1 -> max row mines <= 2 * ((2+2-1)//2) = 2, i.e., at most 1 colored + 1 uncolored).
+        #    With total_mines=8 (4 per 2 rows) and 3 rows having max 2, total_mines=10 is UNSAT at root!
+        gs_2z = _make_game_state(
+            4,
+            4,
+            [RuleId.R2Z, RuleId.R2L],
+            total_mines=10,
+            checkerboard=True,
+            secondary_board=_make_sec_board(4, 4),
+        )
+        with self.assertRaises(UnsatisfiableBoardError):
+            solver._init_state(gs_2z)
+
+        # 3. [2B][2L]: 4x4 Bridge (k=2 chains per col) + Liar. If col 0 has (0,0) and (3,0)
+        #    already rejected on [2L], then (1,0) and (2,0) cannot BOTH be mines (otherwise col 0
+        #    has zero liar slots) -> with (1,0) flagged MINE, (2,0) is forced SAFE at root!
+        gs_2b = _make_game_state(
+            4,
+            4,
+            [RuleId.R2B, RuleId.R2L],
+            total_mines=8,
+            flags={(1, 0)},
+            secondary_board=_make_sec_board(4, 4, rejects={(0, 0), (1, 0), (3, 0)}),
+        )
+        st_2b, _ = solver._init_state(gs_2b)
+        self.assertEqual(st_2b.vals[2 * 4 + 0], SAFE)
+        self.assertEqual(st_2b.sec_vals[2 * 4 + 0], MINE)
+
+        # 4. MV1 [B] Balance + [V]: 6x6 with total_mines=12 (2 mines per row/col), (0,4)/(0,5) SAFE.
+        #    Clue (1, 1) = 1 touches (0, 0), (0, 1), (0, 2) in row 0 -> at most 1 mine there.
+        #    Since row 0 needs 2 mines and only (0, 3) remains outside (1, 1)'s scope, (0, 3) MUST
+        #    be MINE and all of (1,1)'s neighbors outside row 0 ((1,0),(1,2),(2,0),(2,1),(2,2)) SAFE!
+        gs_b = _make_game_state(
+            6,
+            6,
+            [RuleId.B, RuleId.V],
+            total_mines=12,
+            clues={(1, 1): 1},
+        )
+        assert gs_b.board is not None
+        gs_b.board.cells[0][4] = Cell(0, 4, CellState.HIDDEN_CLUE)
+        gs_b.board.cells[0][5] = Cell(0, 5, CellState.HIDDEN_CLUE)
+        st_b, _ = solver._init_state(gs_b)
+        self.assertEqual(st_b.vals[0 * 6 + 3], MINE)
+        for r, c in ((1, 0), (1, 2), (2, 0), (2, 1), (2, 2)):
+            self.assertEqual(st_b.vals[r * 6 + c], SAFE)
+
+        # 5. [2U][2X]: 5x5 Unbalanced + Cross with clue (2, 3) = (3, 4) (sum = 7) overlapping
+        #    3 cells of col 4 and 5 cells outside -> col 4 must have >= 2 mines -> col 4 != 0, 1 at root!
+        gs_2ux = _make_game_state(
+            5,
+            5,
+            [RuleId.R2U, RuleId.R2X],
+            total_mines=10,
+            clue_pairs={(2, 3): (3, 4)},
+            checkerboard=True,
+            secondary_board=_make_sec_board(5, 5),
+        )
+        st_2ux, _ = solver._init_state(gs_2ux)
+        self.assertEqual(st_2ux.sec_vals[0 * 5 + 4], SAFE)
+        self.assertEqual(st_2ux.sec_vals[1 * 5 + 4], SAFE)
+
+        # 6. [2U][2I]: 5x5 Unbalanced + Incompleteness with clue (2, 3) = 7 -> even before the
+        #    excluded offset is known, total in 8 neighbors >= 7 -> col 4 must have >= 2 mines at root!
+        gs_2ui = _make_game_state(
+            5,
+            5,
+            [RuleId.R2U, RuleId.R2I],
+            total_mines=10,
+            clues={(2, 3): 7},
+            secondary_board=_make_sec_board(3, 3, rejects={(1, 1)}),
+            tertiary_board=_make_sec_board(5, 5),
+        )
+        st_2ui, _ = solver._init_state(gs_2ui)
+        self.assertEqual(st_2ui.tert_vals[0 * 5 + 4], SAFE)
+        self.assertEqual(st_2ui.tert_vals[1 * 5 + 4], SAFE)
+
+        # 7. Bitmask propagate_biregular2 matches exact 2-regular domain consistency on k=4
+        st_b2 = SolverState(4, 4, sec_rows=4, sec_cols=4)
+        st_b2.assign_sec(0 * 4 + 0, SAFE)
+        st_b2.assign_sec(0 * 4 + 1, SAFE)
+        # Row 0 only has cols 2, 3 left -> locks (0, 2) and (0, 3)
+        self.assertTrue(propagate_biregular2(st_b2, 4))
+        self.assertEqual(st_b2.sec_vals[0 * 4 + 2], MINE)
+        self.assertEqual(st_b2.sec_vals[0 * 4 + 3], MINE)
 
 
 if __name__ == "__main__":

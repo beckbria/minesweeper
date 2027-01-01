@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from mv_solver.models import RuleId
 from mv_solver.solver.base import MINE, SAFE, UNKNOWN, RuleConstraint, SolverState
+from mv_solver.solver.rules.mv1_connectivity import _assign_mask
 
 
 class ZeroSum2ZConstraint(RuleConstraint):
@@ -12,91 +13,144 @@ class ZeroSum2ZConstraint(RuleConstraint):
     rule_id = RuleId.R2Z
     is_clue_rule = False
 
-    def __init__(self, rows: int, cols: int, colored_mask: list[bool]) -> None:
+    def __init__(
+        self,
+        rows: int,
+        cols: int,
+        colored_mask: list[bool],
+        *,
+        liar_target: str | None = None,
+    ) -> None:
         self.rows = rows
         self.cols = cols
+        self.liar_target = liar_target
         self.row_colored: list[list[int]] = []
         self.row_uncolored: list[list[int]] = []
+        self.row_c_masks: list[int] = []
+        self.row_u_masks: list[int] = []
+        self.row_masks: list[int] = []
         for r in range(rows):
             c_cells: list[int] = []
             u_cells: list[int] = []
+            c_mask = 0
+            u_mask = 0
             base = r * cols
             for c in range(cols):
                 idx = base + c
+                bit = 1 << idx
                 if colored_mask[idx]:
                     c_cells.append(idx)
+                    c_mask |= bit
                 else:
                     u_cells.append(idx)
+                    u_mask |= bit
             self.row_colored.append(c_cells)
             self.row_uncolored.append(u_cells)
+            self.row_c_masks.append(c_mask)
+            self.row_u_masks.append(u_mask)
+            self.row_masks.append(c_mask | u_mask)
 
     @staticmethod
-    def _apply_row_bounds(
+    def _apply_row_bounds_masked(
         state: SolverState,
-        c_cells: list[int],
-        u_cells: list[int],
+        c_um: int,
+        u_um: int,
         c_m: int,
         c_u: int,
         u_m: int,
         u_u: int,
         lo: int,
         hi: int,
+        extra_safe: int,
+        l_sm: int,
+        unk_can_c: int,
+        unk_can_u: int,
     ) -> bool:
         if lo > hi:
             return False
-        vals = state.vals
         if c_u > 0:
             if c_m == hi:
-                for idx in c_cells:
-                    if vals[idx] == UNKNOWN and not state.assign(idx, SAFE):
-                        return False
+                if not _assign_mask(state, c_um, SAFE):
+                    return False
             elif c_m + c_u == lo:
-                for idx in c_cells:
-                    if vals[idx] == UNKNOWN and not state.assign(idx, MINE):
-                        return False
+                if not _assign_mask(state, c_um, MINE):
+                    return False
+            elif extra_safe and not unk_can_u and c_m + c_u - 1 == lo:
+                fm = c_um & l_sm
+                if fm and not _assign_mask(state, fm, MINE):
+                    return False
         if u_u > 0:
             if u_m == hi:
-                for idx in u_cells:
-                    if vals[idx] == UNKNOWN and not state.assign(idx, SAFE):
-                        return False
+                if not _assign_mask(state, u_um, SAFE):
+                    return False
             elif u_m + u_u == lo:
-                for idx in u_cells:
-                    if vals[idx] == UNKNOWN and not state.assign(idx, MINE):
-                        return False
+                if not _assign_mask(state, u_um, MINE):
+                    return False
+            elif extra_safe and not unk_can_c and u_m + u_u - 1 == lo:
+                fm = u_um & l_sm
+                if fm and not _assign_mask(state, fm, MINE):
+                    return False
         return True
 
     def propagate(self, state: SolverState) -> bool:
-        vals = state.vals
+        mm = state.mine_mask
+        sm = state.safe_mask
+        um = state.all_mask ^ mm ^ sm
+
+        l_sm = -1
+        if self.liar_target == "sec" and state.sec_n == state.n:
+            l_sm = state.sec_safe_mask
+        elif self.liar_target == "tert" and state.tert_n == state.n:
+            l_sm = state.tert_safe_mask
+        safe_can = (sm & ~l_sm) if l_sm >= 0 else 0
+        unk_can = (um & ~l_sm) if l_sm >= 0 else 0
+
         row_lo: list[int] = []
         row_hi: list[int] = []
-        row_stats: list[tuple[int, int, int, int]] = []
+        row_stats: list[tuple[int, int, int, int, int, int, int, int, int]] = []
 
         for r in range(self.rows):
-            c_cells = self.row_colored[r]
-            u_cells = self.row_uncolored[r]
-            c_m = 0
-            c_u = 0
-            for idx in c_cells:
-                v = vals[idx]
-                if v == MINE:
-                    c_m += 1
-                elif v == UNKNOWN:
-                    c_u += 1
-            u_m = 0
-            u_u = 0
-            for idx in u_cells:
-                v = vals[idx]
-                if v == MINE:
-                    u_m += 1
-                elif v == UNKNOWN:
-                    u_u += 1
+            rcm = self.row_c_masks[r]
+            rum = self.row_u_masks[r]
+            c_m = (rcm & mm).bit_count()
+            c_um = rcm & um
+            c_u = c_um.bit_count()
+            u_m = (rum & mm).bit_count()
+            u_um = rum & um
+            u_u = u_um.bit_count()
+
+            extra_safe = 0
+            uc_c = 0
+            uc_u = 0
+            c_cap = c_m + c_u
+            u_cap = u_m + u_u
+            if l_sm >= 0:
+                rmask = self.row_masks[r]
+                if not (safe_can & rmask):
+                    uc_c = unk_can & rcm
+                    uc_u = unk_can & rum
+                    if not (uc_c | uc_u):
+                        return False
+                    extra_safe = 1
+                    if not uc_u:
+                        c_cap -= 1
+                    if not uc_c:
+                        u_cap -= 1
+
             lo = c_m if c_m >= u_m else u_m
-            hi = (c_m + c_u) if (c_m + c_u) <= (u_m + u_u) else (u_m + u_u)
-            if not self._apply_row_bounds(state, c_cells, u_cells, c_m, c_u, u_m, u_u, lo, hi):
+            hi = c_cap if c_cap <= u_cap else u_cap
+            if extra_safe:
+                even_cap = (c_m + c_u + u_m + u_u - 1) // 2
+                if even_cap < hi:
+                    hi = even_cap
+
+            if not self._apply_row_bounds_masked(
+                state, c_um, u_um, c_m, c_u, u_m, u_u, lo, hi, extra_safe, l_sm, uc_c, uc_u
+            ):
                 return False
             row_lo.append(lo)
             row_hi.append(hi)
-            row_stats.append((c_m, c_u, u_m, u_u))
+            row_stats.append((c_um, u_um, c_m, c_u, u_m, u_u, extra_safe, uc_c, uc_u))
 
         total = state.total_mines
         if total is not None:
@@ -113,18 +167,10 @@ class ZeroSum2ZConstraint(RuleConstraint):
                 if lo_r > hi_r:
                     return False
                 if lo_r > row_lo[r] or hi_r < row_hi[r]:
-                    c_m, c_u, u_m, u_u = row_stats[r]
+                    c_um, u_um, c_m, c_u, u_m, u_u, ex, uc_c, uc_u = row_stats[r]
                     prev_mark = state.mark()
-                    if not self._apply_row_bounds(
-                        state,
-                        self.row_colored[r],
-                        self.row_uncolored[r],
-                        c_m,
-                        c_u,
-                        u_m,
-                        u_u,
-                        lo_r,
-                        hi_r,
+                    if not self._apply_row_bounds_masked(
+                        state, c_um, u_um, c_m, c_u, u_m, u_u, lo_r, hi_r, ex, l_sm, uc_c, uc_u
                     ):
                         return False
                     if state.mark() > prev_mark:

@@ -4,6 +4,16 @@ from __future__ import annotations
 
 from mv_solver.models import RuleId
 from mv_solver.solver.base import MINE, SAFE, UNKNOWN, RuleConstraint, SolverState
+from mv_solver.solver.rules.mv1_connectivity import _assign_mask
+
+
+def _liar_can_mask(state: SolverState, liar_target: str | None) -> int:
+    """Return bitmask of cells eligible to hold `[2L]`/`[2L']` `'O'`, or `-1` if inactive."""
+    if liar_target == "sec" and state.sec_n == state.n:
+        return state.all_mask ^ state.sec_safe_mask
+    if liar_target == "tert" and state.tert_n == state.n:
+        return state.all_mask ^ state.tert_safe_mask
+    return -1
 
 
 class Segment2SConstraint(RuleConstraint):
@@ -12,74 +22,81 @@ class Segment2SConstraint(RuleConstraint):
     rule_id = RuleId.R2S
     is_clue_rule = False
 
-    def __init__(self, rows: int, cols: int) -> None:
+    def __init__(
+        self, rows: int, cols: int, *, liar_target: str | None = None
+    ) -> None:
         self.rows = rows
         self.cols = cols
-        # All non-empty intervals (lo, hi, length) inclusive for one row
-        self.intervals: list[tuple[int, int, int]] = [
-            (lo, hi, hi - lo + 1)
+        self.liar_target = liar_target
+        self.full_mask = (1 << cols) - 1
+        # All non-empty intervals (lo, hi, length, bitmask) inclusive for one row
+        self.intervals: list[tuple[int, int, int, int]] = [
+            (lo, hi, hi - lo + 1, ((1 << (hi - lo + 1)) - 1) << lo)
             for lo in range(cols)
             for hi in range(lo, cols)
         ]
 
-    def _filter_row(self, vals: list[int], r: int) -> list[tuple[int, int, int]]:
+    def _filter_row(
+        self, state: SolverState, r: int, can_liar_all: int
+    ) -> list[tuple[int, int, int, int]]:
         cols = self.cols
-        base = r * cols
-        req_mines = [c for c in range(cols) if vals[base + c] == MINE]
-        forb_safes = [c for c in range(cols) if vals[base + c] == SAFE]
-        if req_mines:
-            m_min = req_mines[0]
-            m_max = req_mines[-1]
-        else:
-            m_min = cols
-            m_max = -1
-
-        valid: list[tuple[int, int, int]] = []
-        for lo, hi, length in self.intervals:
-            if req_mines and (lo > m_min or hi < m_max):
-                continue
-            if any(lo <= sc <= hi for sc in forb_safes):
-                continue
-            valid.append((lo, hi, length))
-        return valid
+        shift = r * cols
+        full_mask = self.full_mask
+        m_mask = (state.mine_mask >> shift) & full_mask
+        s_mask = (state.safe_mask >> shift) & full_mask
+        if can_liar_all >= 0:
+            can_row = (can_liar_all >> shift) & full_mask
+            if not can_row:
+                return []
+            return [
+                iv
+                for iv in self.intervals
+                if (iv[3] & m_mask) == m_mask
+                and (iv[3] & s_mask) == 0
+                and ((full_mask ^ iv[3]) & can_row) != 0
+            ]
+        return [
+            iv
+            for iv in self.intervals
+            if (iv[3] & m_mask) == m_mask and (iv[3] & s_mask) == 0
+        ]
 
     def _apply_intersection(
-        self, state: SolverState, r: int, valid: list[tuple[int, int, int]]
+        self, state: SolverState, r: int, valid: list[tuple[int, int, int, int]]
     ) -> bool:
         cols = self.cols
-        base = r * cols
-        vals = state.vals
-        common_lo = max(lo for lo, _hi, _l in valid)
-        common_hi = min(hi for _lo, hi, _l in valid)
-        reach_lo = min(lo for lo, _hi, _l in valid)
-        reach_hi = max(hi for _lo, hi, _l in valid)
-
-        for c in range(common_lo, common_hi + 1):
-            if vals[base + c] == UNKNOWN:
-                if not state.assign(base + c, MINE):
-                    return False
-        for c in range(cols):
-            if (c < reach_lo or c > reach_hi) and vals[base + c] == UNKNOWN:
-                if not state.assign(base + c, SAFE):
-                    return False
+        shift = r * cols
+        full_mask = self.full_mask
+        all_on = full_mask
+        any_on = 0
+        for _lo, _hi, _l, mask in valid:
+            all_on &= mask
+            any_on |= mask
+        um_row = ((state.all_mask ^ state.mine_mask ^ state.safe_mask) >> shift) & full_mask
+        force_m = (all_on & um_row) << shift
+        if force_m and not _assign_mask(state, force_m, MINE):
+            return False
+        force_s = ((full_mask ^ any_on) & um_row) << shift
+        if force_s and not _assign_mask(state, force_s, SAFE):
+            return False
         return True
 
     def propagate(self, state: SolverState) -> bool:
-        vals = state.vals
-        row_valid: list[list[tuple[int, int, int]]] = []
+        can_liar_all = _liar_can_mask(state, self.liar_target)
+        row_valid: list[list[tuple[int, int, int, int]]] = []
         row_min_len: list[int] = []
         row_max_len: list[int] = []
 
         # Pass 1: per-row exact interval intersection
         for r in range(self.rows):
-            valid = self._filter_row(vals, r)
+            valid = self._filter_row(state, r, can_liar_all)
             if not valid:
                 return False
             if not self._apply_intersection(state, r, valid):
                 return False
             row_valid.append(valid)
-            row_min_len.append(min(length for _lo, _hi, length in valid))
-            row_max_len.append(max(length for _lo, _hi, length in valid))
+            row_min_len.append(min(iv[2] for iv in valid))
+            row_max_len.append(max(iv[2] for iv in valid))
 
         # Pass 2: sound global mine-count coupling across rows
         total = state.total_mines
@@ -118,10 +135,11 @@ class Segment2SConstraint(RuleConstraint):
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         vals = state.vals
         cols = self.cols
+        can_liar_all = _liar_can_mask(state, self.liar_target)
         best_count = 1000
         best_unks: list[int] = []
         for r in range(self.rows):
-            valid = self._filter_row(vals, r)
+            valid = self._filter_row(state, r, can_liar_all)
             if len(valid) > 1 and len(valid) < best_count:
                 base = r * cols
                 unks = [base + c for c in range(cols) if vals[base + c] == UNKNOWN]
@@ -154,9 +172,12 @@ class SegmentPrime2SConstraint(RuleConstraint):
     rule_id = RuleId.R2S_PRIME
     is_clue_rule = False
 
-    def __init__(self, rows: int, cols: int) -> None:
+    def __init__(
+        self, rows: int, cols: int, *, liar_target: str | None = None
+    ) -> None:
         self.rows = rows
         self.cols = cols
+        self.liar_target = liar_target
         self.full_mask = (1 << cols) - 1
         self.valid_masks: list[tuple[int, int]] = [
             (mask, mask.bit_count())
@@ -164,17 +185,25 @@ class SegmentPrime2SConstraint(RuleConstraint):
             if _valid_segment_prime_mask(mask, cols)
         ]
 
-    def _filter_row(self, vals: list[int], r: int) -> list[tuple[int, int]]:
+    def _filter_row(
+        self, state: SolverState, r: int, can_liar_all: int
+    ) -> list[tuple[int, int]]:
         cols = self.cols
-        base = r * cols
-        m_mask = 0
-        s_mask = 0
-        for c in range(cols):
-            v = vals[base + c]
-            if v == MINE:
-                m_mask |= 1 << c
-            elif v == SAFE:
-                s_mask |= 1 << c
+        shift = r * cols
+        full_mask = self.full_mask
+        m_mask = (state.mine_mask >> shift) & full_mask
+        s_mask = (state.safe_mask >> shift) & full_mask
+        if can_liar_all >= 0:
+            can_row = (can_liar_all >> shift) & full_mask
+            if not can_row:
+                return []
+            return [
+                (mask, cnt)
+                for mask, cnt in self.valid_masks
+                if (mask & m_mask) == m_mask
+                and (mask & s_mask) == 0
+                and ((full_mask ^ mask) & can_row) != 0
+            ]
         return [
             (mask, cnt)
             for mask, cnt in self.valid_masks
@@ -185,33 +214,30 @@ class SegmentPrime2SConstraint(RuleConstraint):
         self, state: SolverState, r: int, valid: list[tuple[int, int]]
     ) -> bool:
         cols = self.cols
-        base = r * cols
-        vals = state.vals
-        all_on = self.full_mask
+        shift = r * cols
+        full_mask = self.full_mask
+        all_on = full_mask
         any_on = 0
         for mask, _cnt in valid:
             all_on &= mask
             any_on |= mask
-        for c in range(cols):
-            idx = base + c
-            if vals[idx] != UNKNOWN:
-                continue
-            if (all_on >> c) & 1:
-                if not state.assign(idx, MINE):
-                    return False
-            elif not ((any_on >> c) & 1):
-                if not state.assign(idx, SAFE):
-                    return False
+        um_row = ((state.all_mask ^ state.mine_mask ^ state.safe_mask) >> shift) & full_mask
+        force_m = (all_on & um_row) << shift
+        if force_m and not _assign_mask(state, force_m, MINE):
+            return False
+        force_s = ((full_mask ^ any_on) & um_row) << shift
+        if force_s and not _assign_mask(state, force_s, SAFE):
+            return False
         return True
 
     def propagate(self, state: SolverState) -> bool:
-        vals = state.vals
+        can_liar_all = _liar_can_mask(state, self.liar_target)
         row_valid: list[list[tuple[int, int]]] = []
         row_min: list[int] = []
         row_max: list[int] = []
 
         for r in range(self.rows):
-            valid = self._filter_row(vals, r)
+            valid = self._filter_row(state, r, can_liar_all)
             if not valid:
                 return False
             if not self._apply_masks(state, r, valid):
@@ -256,10 +282,11 @@ class SegmentPrime2SConstraint(RuleConstraint):
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
         vals = state.vals
         cols = self.cols
+        can_liar_all = _liar_can_mask(state, self.liar_target)
         best_count = 10_000
         best_unks: list[int] = []
         for r in range(self.rows):
-            valid = self._filter_row(vals, r)
+            valid = self._filter_row(state, r, can_liar_all)
             if 1 < len(valid) < best_count:
                 base = r * cols
                 unks = [base + c for c in range(cols) if vals[base + c] == UNKNOWN]

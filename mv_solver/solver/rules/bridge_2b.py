@@ -46,9 +46,17 @@ class Bridge2BConstraint(RuleConstraint):
     rule_id = RuleId.R2B
     is_clue_rule = False
 
-    def __init__(self, rows: int, cols: int, total_mines: int | None = None) -> None:
+    def __init__(
+        self,
+        rows: int,
+        cols: int,
+        total_mines: int | None = None,
+        *,
+        liar_target: str | None = None,
+    ) -> None:
         self.rows = rows
         self.cols = cols
+        self.liar_target = liar_target
         self.k = bridge_chain_count(rows, cols)
         expected_mines = self.k * cols
         if total_mines is not None:
@@ -82,25 +90,49 @@ class Bridge2BConstraint(RuleConstraint):
                     if i != j:
                         self.adj[j].append(i)
 
-    def _compute_domains(self, vals: list[int]) -> list[list[int]] | None:
+    def _compute_domains(self, state: SolverState) -> list[list[int]] | None:
+        vals = state.vals
         rows, cols = self.rows, self.cols
         masks = self.state_masks
         adj = self.adj
+        full_mask = (1 << rows) - 1
+        l_sm = -1
+        if self.liar_target == "sec" and state.sec_n == state.n:
+            l_sm = state.sec_safe_mask
+        elif self.liar_target == "tert" and state.tert_n == state.n:
+            l_sm = state.tert_safe_mask
+
         dom: list[list[int]] = []
         for c in range(cols):
             m_mask = 0
             s_mask = 0
+            can_liar_col = 0
             for r in range(rows):
-                v = vals[r * cols + c]
+                idx = r * cols + c
+                v = vals[idx]
+                bit = 1 << r
                 if v == MINE:
-                    m_mask |= 1 << r
+                    m_mask |= bit
                 elif v == SAFE:
-                    s_mask |= 1 << r
-            col_dom = [
-                si
-                for si, sm in enumerate(masks)
-                if (sm & m_mask) == m_mask and (sm & s_mask) == 0
-            ]
+                    s_mask |= bit
+                if l_sm >= 0 and not ((l_sm >> idx) & 1):
+                    can_liar_col |= bit
+            if l_sm >= 0:
+                if not can_liar_col:
+                    return None
+                col_dom = [
+                    si
+                    for si, sm in enumerate(masks)
+                    if (sm & m_mask) == m_mask
+                    and (sm & s_mask) == 0
+                    and ((full_mask ^ sm) & can_liar_col) != 0
+                ]
+            else:
+                col_dom = [
+                    si
+                    for si, sm in enumerate(masks)
+                    if (sm & m_mask) == m_mask and (sm & s_mask) == 0
+                ]
             if not col_dom:
                 return None
             dom.append(col_dom)
@@ -124,7 +156,7 @@ class Bridge2BConstraint(RuleConstraint):
         return dom
 
     def propagate(self, state: SolverState) -> bool:
-        dom = self._compute_domains(state.vals)
+        dom = self._compute_domains(state)
         if dom is None:
             return False
         masks = self.state_masks
@@ -167,7 +199,7 @@ class Bridge2BConstraint(RuleConstraint):
         return True
 
     def priority_branch_candidates(self, state: SolverState) -> list[int]:
-        dom = self._compute_domains(state.vals)
+        dom = self._compute_domains(state)
         if not dom:
             return []
         best_c = -1
@@ -191,9 +223,17 @@ class BridgePrime2BConstraint(Bridge2BConstraint):
     rule_id = RuleId.R2B_PRIME
     is_clue_rule = False
 
-    def __init__(self, rows: int, cols: int, total_mines: int | None = None) -> None:
+    def __init__(
+        self,
+        rows: int,
+        cols: int,
+        total_mines: int | None = None,
+        *,
+        liar_target: str | None = None,
+    ) -> None:
         self.rows = rows
         self.cols = cols
+        self.liar_target = liar_target
         if total_mines is not None:
             if total_mines <= 0 or total_mines % cols != 0:
                 raise UnsatisfiableBoardError(

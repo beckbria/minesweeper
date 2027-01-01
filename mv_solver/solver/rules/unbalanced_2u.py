@@ -12,6 +12,7 @@ from mv_solver.solver.base import (
     UnsatisfiableBoardError,
 )
 from mv_solver.solver.rules.bijection import (
+    _get_k_masks,
     check_bijection_complete,
     check_tert_bijection_complete,
     choose_bijection_branch,
@@ -37,120 +38,298 @@ _NON_LINEAR_CLUE_RULES: frozenset[RuleId] = frozenset(
         RuleId.X_PRIME,
         RuleId.HASH,
         RuleId.R2A,
-        RuleId.R2E,
-        RuleId.R2E_CARET,
         RuleId.R2E_PRIME,
-        RuleId.R2I,
         RuleId.R2M,
         RuleId.R2P,
-        RuleId.R2X,
         RuleId.R2X_PRIME,
-        RuleId.R2HASH,
     }
 )
+
+_BOARD_CLUE_WRAPPERS: frozenset[RuleId] = frozenset(
+    {
+        RuleId.R2E,
+        RuleId.R2E_CARET,
+        RuleId.R2L,
+        RuleId.R2L_PRIME,
+        RuleId.R2I,
+    }
+)
+
+_INCOMP_OFFSETS: tuple[tuple[int, int, int], ...] = (
+    (0, -1, -1),
+    (1, -1, 0),
+    (2, -1, 1),
+    (3, 0, -1),
+    (5, 0, 1),
+    (6, 1, -1),
+    (7, 1, 0),
+    (8, 1, 1),
+)
+
+# Tuple fields: (idx, kind, lo_fix, hi_fix, l_col, deg, smask, is_liar, is_liar_prime, excl_masks)
+# kind: 0 = fixed numeric/interval, 1 = encrypted letter l_col on sec, 2 = [2I] incompleteness
+_LinearClueSpec = tuple[int, int, int, int, int, int, int, bool, bool, dict[int, int] | None]
 
 
 def _extract_linear_clues(
     game_state: GameState,
     rows: int,
     cols: int,
-) -> tuple[list[tuple[int, int, int, int]], bool, bool]:
-    """Extract `(idx, target, deg, scope_mask)` for linear clues compatible with `[2U]`/`[2U']`.
-
-    Returns `(clues, is_liar, is_liar_prime)`. Returns `([], False, False)` when an
-    incompatible/non-linear clue rule is active.
+) -> list[_LinearClueSpec]:
+    """Extract linear clue specs compatible with `[2U]`/`[2U']` across `[V]`, `[2D]`, `[2D']`,
+    `[2L]`/`[2L']`, `[2X]`, `[2E]`/`[2E^]`/`[2EL&]`, `[2I]`, and per-cell `[2#]` Hashtag.
     """
     board = game_state.board
     if board is None:
-        return [], False, False
+        return []
     rset = set(game_state.hud.rules)
-    if rset & _NON_LINEAR_CLUE_RULES:
-        return [], False, False
-    has_2d = RuleId.R2D in rset
-    has_2d_prime = RuleId.R2D_PRIME in rset
-    is_liar_prime = RuleId.R2L_PRIME in rset
-    is_liar = is_liar_prime or (RuleId.R2L in rset)
-    out: list[tuple[int, int, int, int]] = []
+    has_hash = RuleId.R2HASH in rset
+    if not has_hash and (rset & _NON_LINEAR_CLUE_RULES):
+        return []
+    board_wrappers = rset & _BOARD_CLUE_WRAPPERS
+
+    sec = game_state.secondary_board
+    k_e = sec.cols if (sec is not None and sec.rows == sec.cols) else rows
+
+    out: list[_LinearClueSpec] = []
     for r in range(rows):
         for c in range(cols):
             cell = board.cell(r, c)
-            if cell.state != CellState.CLUE or cell.clue_value is None:
+            if cell.state != CellState.CLUE:
                 continue
+            if has_hash:
+                cell_rules = cell.effective_cell_rules
+                if not cell_rules:
+                    continue
+                eff = set(cell_rules) | board_wrappers
+                if eff & _NON_LINEAR_CLUE_RULES:
+                    continue
+            else:
+                eff = rset
+
+            idx = r * cols + c
+            has_2d = RuleId.R2D in eff
+            has_2d_prime = RuleId.R2D_PRIME in eff
+            has_2i = RuleId.R2I in eff
+            has_2x = RuleId.R2X in eff
+            has_any_2e = RuleId.R2E in eff or RuleId.R2E_CARET in eff
+            is_liar_prime = RuleId.R2L_PRIME in eff
+            is_liar = is_liar_prime or (RuleId.R2L in eff)
+
+            if has_2i:
+                if cell.clue_value is None or has_any_2e or is_liar or has_2x:
+                    continue
+                offset_bit: dict[int, int] = {}
+                full_m = 0
+                deg = 0
+                for sidx, dr, dc in _INCOMP_OFFSETS:
+                    nr, nc = r + dr, c + dc
+                    if 0 <= nr < rows and 0 <= nc < cols:
+                        bit = 1 << (nr * cols + nc)
+                        offset_bit[sidx] = bit
+                        full_m |= bit
+                        deg += 1
+                excl_masks = {
+                    sidx: full_m ^ offset_bit.get(sidx, 0) for sidx, _dr, _dc in _INCOMP_OFFSETS
+                }
+                out.append((idx, 2, cell.clue_value, cell.clue_value, -1, deg, full_m, False, False, excl_masks))
+                continue
+
             scope = _clue_scope(rows, cols, r, c, has_2d, has_2d_prime)
             smask = sum(1 << nb for nb in scope)
-            out.append((r * cols + c, cell.clue_value, len(scope), smask))
-    return out, is_liar, is_liar_prime
+            deg = len(scope)
+
+            if has_2x:
+                if cell.clue_pair is None:
+                    continue
+                if has_any_2e and cell.clue_pair_tokens is not None and not all(
+                    t.isdigit() for t in cell.clue_pair_tokens
+                ):
+                    continue
+                tot = cell.clue_pair[0] + cell.clue_pair[1]
+                out.append((idx, 0, tot, tot, -1, deg, smask, is_liar, is_liar_prime, None))
+                continue
+
+            if has_any_2e:
+                if cell.clue_options is not None:
+                    digits = [int(t) for t in cell.clue_options if t.isdigit()]
+                    letters = [
+                        ord(t.upper()) - ord("A")
+                        for t in cell.clue_options
+                        if len(t) == 1 and t.isalpha()
+                    ]
+                    if not letters and digits:
+                        out.append(
+                            (idx, 0, min(digits), max(digits), -1, deg, smask, is_liar, is_liar_prime, None)
+                        )
+                    elif len(letters) == 1 and 0 <= letters[0] < k_e:
+                        out.append(
+                            (idx, 1, 0, deg, letters[0], deg, smask, is_liar, is_liar_prime, None)
+                        )
+                    continue
+                if cell.clue_letter and len(cell.clue_letter) == 1:
+                    li = ord(cell.clue_letter.upper()) - ord("A")
+                    if 0 <= li < k_e:
+                        out.append((idx, 1, 0, deg, li, deg, smask, is_liar, is_liar_prime, None))
+                    continue
+                if cell.clue_value is not None:
+                    v = cell.clue_value
+                    out.append((idx, 0, v, v, -1, deg, smask, is_liar, is_liar_prime, None))
+                continue
+
+            if cell.clue_value is not None:
+                v = cell.clue_value
+                out.append((idx, 0, v, v, -1, deg, smask, is_liar, is_liar_prime, None))
+    return out
 
 
 def _compute_clue_rem_intervals(
-    clues: list[tuple[int, int, int, int]],
+    clues: list[_LinearClueSpec],
+    state: SolverState,
     mm: int,
     um: int,
-    is_liar: bool,
     liar_vals: list[int] | None,
-    truth_val: int,
-    liar_val: int,
 ) -> tuple[list[int], list[int], list[int]] | None:
     """Compute `(u_masks, lo_rems, hi_rems)` for each linear clue, or None on contradiction."""
     u_masks: list[int] = []
     lo_rems: list[int] = []
     hi_rems: list[int] = []
-    if not is_liar or liar_vals is None:
-        for _idx, target, _deg, smask in clues:
-            m = (smask & mm).bit_count()
-            u_m = smask & um
-            u = u_m.bit_count()
-            rem = target - m
-            if rem < 0 or rem > u:
-                return None
-            u_masks.append(u_m)
-            lo_rems.append(rem)
-            hi_rems.append(rem)
-        return u_masks, lo_rems, hi_rems
 
-    for idx, target, deg, smask in clues:
+    sec_n = state.sec_n
+    sec_cols = state.sec_cols
+    sec_rows = state.sec_rows
+    sec_avail = (state.sec_all_mask ^ state.sec_safe_mask) if sec_n > 0 else 0
+    sec_col_masks = _get_k_masks(sec_cols)[3] if (sec_n > 0 and sec_rows == sec_cols) else ()
+
+    # For [2I] incompleteness: detect if the single excluded direction is already locked
+    incomp_excl = -1
+    if sec_n == 9:
+        sec_v = state.sec_vals
+        rej = [s for s in (0, 1, 2, 3, 5, 6, 7, 8) if sec_v[s] == SAFE]
+        if len(rej) == 1:
+            incomp_excl = rej[0]
+
+    for idx, kind, lo_fix, hi_fix, l_col, deg, smask, is_liar, is_liar_prime, excl_masks in clues:
+        if kind == 2:
+            # Incompleteness [2I]: exact 7-neighbor mask once excluded dir is known, else [t, t+1] on 8-nbs
+            if incomp_excl >= 0 and excl_masks is not None:
+                em = excl_masks[incomp_excl]
+                m = (em & mm).bit_count()
+                u_m = em & um
+                u = u_m.bit_count()
+                rem = lo_fix - m
+                if rem < 0 or rem > u:
+                    return None
+                u_masks.append(u_m)
+                lo_rems.append(rem)
+                hi_rems.append(rem)
+            else:
+                m = (smask & mm).bit_count()
+                u_m = smask & um
+                u = u_m.bit_count()
+                hi_m = m + u
+                lo = lo_fix if lo_fix >= m else m
+                hi_t = lo_fix + 1 if lo_fix + 1 <= deg else deg
+                hi = hi_t if hi_t <= hi_m else hi_m
+                if lo > hi:
+                    return None
+                u_masks.append(u_m)
+                lo_rems.append(lo - m)
+                hi_rems.append(hi - m)
+            continue
+
         m = (smask & mm).bit_count()
         u_m = smask & um
         u = u_m.bit_count()
         hi_m = m + u
+
+        if kind == 1:
+            # Encrypted letter clue on square sec board
+            if not sec_col_masks or l_col >= sec_cols:
+                u_masks.append(u_m)
+                lo_rems.append(0)
+                hi_rems.append(u)
+                continue
+            av = sec_col_masks[l_col] & sec_avail
+            if not av:
+                return None
+            lo_d = ((av & -av).bit_length() - 1) // sec_cols
+            hi_d = (av.bit_length() - 1) // sec_cols
+            if is_liar and liar_vals is not None:
+                truth_val = MINE if is_liar_prime else SAFE
+                sv = liar_vals[idx]
+                if sv != truth_val:
+                    lo_d = lo_d - 1 if lo_d > 0 else 0
+                    hi_d = hi_d + 1 if hi_d < deg else deg
+            lo = lo_d if lo_d >= m else m
+            hi = hi_d if hi_d <= hi_m else hi_m
+            if lo > hi:
+                return None
+            u_masks.append(u_m)
+            lo_rems.append(lo - m)
+            hi_rems.append(hi - m)
+            continue
+
+        # kind == 0: fixed numeric / interval clue (optionally wrapped in [2L]/[2L'])
+        if not is_liar or liar_vals is None:
+            lo = lo_fix if lo_fix >= m else m
+            hi = hi_fix if hi_fix <= hi_m else hi_m
+            if lo > hi:
+                return None
+            u_masks.append(u_m)
+            lo_rems.append(lo - m)
+            hi_rems.append(hi - m)
+            continue
+
+        truth_val = MINE if is_liar_prime else SAFE
+        liar_val = SAFE if is_liar_prime else MINE
         sv = liar_vals[idx]
-        if sv == truth_val:
-            if target < m or target > hi_m:
-                return None
-            lo = hi = target
-        elif sv == liar_val:
-            t_lo = target - 1
-            t_hi = target + 1
-            l1 = t_lo >= 0 and m <= t_lo <= hi_m
-            l2 = t_hi <= deg and m <= t_hi <= hi_m
-            if l1:
-                lo = t_lo
-                hi = t_hi if l2 else t_lo
-            elif l2:
-                lo = hi = t_hi
+        if lo_fix == hi_fix:
+            target = lo_fix
+            if sv == truth_val:
+                if target < m or target > hi_m:
+                    return None
+                lo = hi = target
+            elif sv == liar_val:
+                t_lo = target - 1
+                t_hi = target + 1
+                l1 = t_lo >= 0 and m <= t_lo <= hi_m
+                l2 = t_hi <= deg and m <= t_hi <= hi_m
+                if l1:
+                    lo = t_lo
+                    hi = t_hi if l2 else t_lo
+                elif l2:
+                    lo = hi = t_hi
+                else:
+                    return None
             else:
-                return None
+                t_ok = m <= target <= hi_m
+                t_lo = target - 1
+                t_hi = target + 1
+                l1 = t_lo >= 0 and m <= t_lo <= hi_m
+                l2 = t_hi <= deg and m <= t_hi <= hi_m
+                lo = 99
+                hi = -1
+                if l1:
+                    lo = t_lo
+                    hi = t_lo
+                if t_ok:
+                    if target < lo:
+                        lo = target
+                    if target > hi:
+                        hi = target
+                if l2:
+                    if t_hi < lo:
+                        lo = t_hi
+                    hi = t_hi
+                if hi < 0:
+                    return None
         else:
-            t_ok = m <= target <= hi_m
-            t_lo = target - 1
-            t_hi = target + 1
-            l1 = t_lo >= 0 and m <= t_lo <= hi_m
-            l2 = t_hi <= deg and m <= t_hi <= hi_m
-            lo = 99
-            hi = -1
-            if l1:
-                lo = t_lo
-                hi = t_lo
-            if t_ok:
-                if target < lo:
-                    lo = target
-                if target > hi:
-                    hi = target
-            if l2:
-                if t_hi < lo:
-                    lo = t_hi
-                hi = t_hi
-            if hi < 0:
+            lo_d = lo_fix if sv == truth_val else (lo_fix - 1 if lo_fix > 0 else 0)
+            hi_d = hi_fix if sv == truth_val else (hi_fix + 1 if hi_fix < deg else deg)
+            lo = lo_d if lo_d >= m else m
+            hi = hi_d if hi_d <= hi_m else hi_m
+            if lo > hi:
                 return None
         u_masks.append(u_m)
         lo_rems.append(lo - m)
@@ -386,14 +565,12 @@ class Unbalanced2UConstraint(RuleConstraint):
         self.col_masks: list[int] = [
             sum(1 << idx for idx in indices) for indices in self.col_cells
         ]
-        self._lin_clues, self._lin_is_liar, self._lin_liar_prime = _extract_linear_clues(
-            game_state, self.rows, self.cols
-        )
+        self._lin_clues = _extract_linear_clues(game_state, self.rows, self.cols)
         self._col_overlap_clues: list[list[int]] = [
             [
                 ci
-                for ci, (_idx, _t, _deg, smask) in enumerate(self._lin_clues)
-                if smask & self.col_masks[c]
+                for ci, spec in enumerate(self._lin_clues)
+                if spec[6] & self.col_masks[c]
             ]
             for c in range(self.cols)
         ]
@@ -472,17 +649,7 @@ class Unbalanced2UConstraint(RuleConstraint):
             for c in range(cols)
         ]
         if self._lin_clues:
-            truth_v = MINE if self._lin_liar_prime else SAFE
-            liar_v = SAFE if self._lin_liar_prime else MINE
-            c_res = _compute_clue_rem_intervals(
-                self._lin_clues,
-                mm,
-                um,
-                self._lin_is_liar,
-                liar_vals,
-                truth_v,
-                liar_v,
-            )
+            c_res = _compute_clue_rem_intervals(self._lin_clues, state, mm, um, liar_vals)
             if c_res is None:
                 return False
             clue_u, clue_lo, clue_hi = c_res
@@ -624,8 +791,29 @@ class Unbalanced2UConstraint(RuleConstraint):
             if not ok:
                 return False
         else:
-            if not _propagate_injective_cols_into_rows(arr, assign_fn, t_rows, cols):
-                return False
+            if self.use_tertiary:
+                cached_ok = (
+                    state._tert_bij_clean_seq == state.tert_change_seq
+                    and state._tert_bij_clean_k == cols
+                    and state._tert_bij_clean_deg == -t_rows
+                )
+            else:
+                cached_ok = (
+                    state._sec_bij_clean_seq == state.sec_change_seq
+                    and state._sec_bij_clean_k == cols
+                    and state._sec_bij_clean_deg == -t_rows
+                )
+            if not cached_ok:
+                if not _propagate_injective_cols_into_rows(arr, assign_fn, t_rows, cols):
+                    return False
+                if self.use_tertiary:
+                    state._tert_bij_clean_seq = state.tert_change_seq
+                    state._tert_bij_clean_k = cols
+                    state._tert_bij_clean_deg = -t_rows
+                else:
+                    state._sec_bij_clean_seq = state.sec_change_seq
+                    state._sec_bij_clean_k = cols
+                    state._sec_bij_clean_deg = -t_rows
 
         # Refresh tracking masks after bijection propagation
         if self.use_tertiary:
@@ -946,14 +1134,12 @@ class UnbalancedPrime2UConstraint(RuleConstraint):
         self.row_masks: list[int] = [
             sum(1 << idx for idx in indices) for indices in self.row_cells
         ]
-        self._lin_clues, self._lin_is_liar, self._lin_liar_prime = _extract_linear_clues(
-            game_state, self.rows, self.cols
-        )
+        self._lin_clues = _extract_linear_clues(game_state, self.rows, self.cols)
         self._row_overlap_clues: list[list[int]] = [
             [
                 ci
-                for ci, (_idx, _t, _deg, smask) in enumerate(self._lin_clues)
-                if smask & self.row_masks[r]
+                for ci, spec in enumerate(self._lin_clues)
+                if spec[6] & self.row_masks[r]
             ]
             for r in range(self.rows)
         ]
@@ -1016,17 +1202,7 @@ class UnbalancedPrime2UConstraint(RuleConstraint):
             for r in range(rows)
         ]
         if self._lin_clues:
-            truth_v = MINE if self._lin_liar_prime else SAFE
-            liar_v = SAFE if self._lin_liar_prime else MINE
-            c_res = _compute_clue_rem_intervals(
-                self._lin_clues,
-                mm,
-                um,
-                self._lin_is_liar,
-                liar_vals,
-                truth_v,
-                liar_v,
-            )
+            c_res = _compute_clue_rem_intervals(self._lin_clues, state, mm, um, liar_vals)
             if c_res is None:
                 return False
             clue_u, clue_lo, clue_hi = c_res
@@ -1169,8 +1345,29 @@ class UnbalancedPrime2UConstraint(RuleConstraint):
             if not ok:
                 return False
         else:
-            if not _propagate_injective_rows_into_cols(arr, assign_fn, rows, t_cols):
-                return False
+            if self.use_tertiary:
+                cached_ok = (
+                    state._tert_bij_clean_seq == state.tert_change_seq
+                    and state._tert_bij_clean_k == rows
+                    and state._tert_bij_clean_deg == -t_cols
+                )
+            else:
+                cached_ok = (
+                    state._sec_bij_clean_seq == state.sec_change_seq
+                    and state._sec_bij_clean_k == rows
+                    and state._sec_bij_clean_deg == -t_cols
+                )
+            if not cached_ok:
+                if not _propagate_injective_rows_into_cols(arr, assign_fn, rows, t_cols):
+                    return False
+                if self.use_tertiary:
+                    state._tert_bij_clean_seq = state.tert_change_seq
+                    state._tert_bij_clean_k = rows
+                    state._tert_bij_clean_deg = -t_cols
+                else:
+                    state._sec_bij_clean_seq = state.sec_change_seq
+                    state._sec_bij_clean_k = rows
+                    state._sec_bij_clean_deg = -t_cols
 
         # Refresh tracking masks after bijection propagation
         if self.use_tertiary:

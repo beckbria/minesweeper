@@ -328,26 +328,53 @@ class EncryptedLiar2E2LConstraint(RuleConstraint):
                     d_allow_liar = allow_liar
 
                 d_ok = False
-                if d_allow_truth:
-                    t_cnts = _matching_counts(m, u, d, use_modulo)
-                    if t_cnts:
+                if not use_modulo:
+                    hi_m = m + u
+                    if d_allow_truth and m <= d <= hi_m:
                         can_be_truth = True
                         d_ok = True
-                        if t_cnts[0] < lo_c:
-                            lo_c = t_cnts[0]
-                        if t_cnts[-1] > hi_c:
-                            hi_c = t_cnts[-1]
-                if d_allow_liar:
-                    for tc in (d - 1, d + 1):
-                        if 0 <= tc <= max_domain:
-                            l_cnts = _matching_counts(m, u, tc, use_modulo)
-                            if l_cnts:
-                                can_be_liar = True
-                                d_ok = True
-                                if l_cnts[0] < lo_c:
-                                    lo_c = l_cnts[0]
-                                if l_cnts[-1] > hi_c:
-                                    hi_c = l_cnts[-1]
+                        if d < lo_c:
+                            lo_c = d
+                        if d > hi_c:
+                            hi_c = d
+                    if d_allow_liar:
+                        t_lo = d - 1
+                        if t_lo >= 0 and m <= t_lo <= hi_m:
+                            can_be_liar = True
+                            d_ok = True
+                            if t_lo < lo_c:
+                                lo_c = t_lo
+                            if t_lo > hi_c:
+                                hi_c = t_lo
+                        t_hi = d + 1
+                        if t_hi <= max_domain and m <= t_hi <= hi_m:
+                            can_be_liar = True
+                            d_ok = True
+                            if t_hi < lo_c:
+                                lo_c = t_hi
+                            if t_hi > hi_c:
+                                hi_c = t_hi
+                else:
+                    if d_allow_truth:
+                        t_cnts = _matching_counts(m, u, d, True)
+                        if t_cnts:
+                            can_be_truth = True
+                            d_ok = True
+                            if t_cnts[0] < lo_c:
+                                lo_c = t_cnts[0]
+                            if t_cnts[-1] > hi_c:
+                                hi_c = t_cnts[-1]
+                    if d_allow_liar:
+                        for tc in (d - 1, d + 1):
+                            if 0 <= tc <= max_domain:
+                                l_cnts = _matching_counts(m, u, tc, True)
+                                if l_cnts:
+                                    can_be_liar = True
+                                    d_ok = True
+                                    if l_cnts[0] < lo_c:
+                                        lo_c = l_cnts[0]
+                                    if l_cnts[-1] > hi_c:
+                                        hi_c = l_cnts[-1]
                 if d_ok:
                     feas_d_mask |= 1 << d
 

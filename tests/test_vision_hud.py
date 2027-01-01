@@ -180,6 +180,129 @@ class TestVisionHud(unittest.TestCase):
                     self.assertEqual(hud.remaining_cells, rem_c, f"raw={hud.raw_lines}")
                     self.assertEqual(hud.has_coloring, coloring, f"raw={hud.raw_lines}")
 
+    def test_mv1_one_prefixed_crossover_tokens_and_hud_lines(self) -> None:
+        from unittest.mock import patch
+
+        from mv_solver.vision.hud import _extract_hud_line_rule, _normalize_rule_token
+
+        # Token normalization for MV2 crossover `[1*]` MV1 rules
+        for raw_tok, expected in [
+            ("1W", "W"),
+            ("1w", "W"),
+            ("1W'", "W'"),
+            ("1Wf", "W'"),
+            ("1A", "A"),
+            ("1B", "B"),
+            ("18", "B"),
+            ("1D'", "D'"),
+            ("1E", "E"),
+            ("1E'", "E'"),
+            ("1L", "L"),
+            ("1l", "L"),
+            ("11", "L"),
+            ("1#", "#"),
+            ("1#'", "#"),
+            ("1UW", "UW"),
+        ]:
+            with self.subTest(token=raw_tok):
+                self.assertEqual(_normalize_rule_token(raw_tok), expected)
+        self.assertEqual(_normalize_rule_token("1Z"), "1Z")
+        self.assertEqual(_normalize_rule_token("1R"), "1R")
+
+        # HUD line extraction for clean and OCR-degraded `[1W]` / `[1E]` / `[1#]` lines
+        cases: list[tuple[str, list[RuleId], list[RuleId]]] = [
+            (
+                "[1W] Wall: the clue indicates the lengths of consecutive mines in the neighboring 8 cells",
+                [],
+                [RuleId.W],
+            ),
+            (
+                "[1W] wQ--: the clue indicates the !engths ofconsecutive mines in the neighboring 8 cells",
+                [],
+                [RuleId.W],
+            ),
+            (
+                "[1- Wa[-: the c-ue indicates the -.n9th5 d consecutive min.s in the neighboring 8 c..-5",
+                [],
+                [RuleId.W],
+            ),
+            (
+                "[1W'] L0ngest Wa--: the clue indicates the largest length of consecutive mines in the neighboring 8 cells",
+                [],
+                [RuleId.W_PRIME],
+            ),
+            (
+                "[P] Partition: the clue indicates the number of consecutive groups of mines in the neighboring 8 cells",
+                [],
+                [RuleId.P],
+            ),
+            (
+                "[1E] Eyesight: the clue indicates the total number of non-mine cells seen",
+                [],
+                [RuleId.E],
+            ),
+            (
+                "[1E'] Eyesight': the clue indicates the difference between vertically and horizontally seen cells",
+                [],
+                [RuleId.E_PRIME],
+            ),
+            (
+                "[1#] Hashtag: each clue follows a different rule",
+                [RuleId.R2S],
+                [RuleId.R2S, RuleId.HASH],
+            ),
+            (
+                "pS] Segment: each row conuins one consecutive segment of mines",
+                [],
+                [RuleId.R2S],
+            ),
+        ]
+        for line, initial, expected in cases:
+            with self.subTest(line=line[:40]):
+                rules = list(initial)
+                _extract_hud_line_rule(line, rules)
+                self.assertEqual(rules, expected)
+
+        # Bottom-left tag recovery merges explicit `[1*]` rules alongside `[2*]` rules,
+        # preserves explicit `[1#]` without upgrading to `[2#]`, and still ignores stray unprefixed MV1 noise.
+        dummy = Image.new("RGB", (100, 100), (0, 0, 0))
+        with patch("mv_solver.vision.hud._read_region_lines") as mock_read, patch(
+            "mv_solver.vision.hud._read_perfect_clear_counter", return_value=(2, 10, [])
+        ):
+            mock_read.side_effect = [
+                [
+                    "[R] Mine Count: 10 (Remaining mines/cells: 10/23)",
+                    "[2S] Segment: each row contains one consecutive segment of mines",
+                    "[1?] ????",
+                ],
+                ["[2S][1W]5x5-10-555 (Expert Mode)"],
+            ]
+            hud = parse_hud(dummy)
+            self.assertEqual(hud.rules, [RuleId.R2S, RuleId.W])
+            self.assertEqual(hud.total_mines, 10)
+            self.assertEqual(hud.grid_spec, (5, 5))
+
+            mock_read.side_effect = [
+                [
+                    "[R] Mine Count: 10 (Remaining mines/cells: 10/23)",
+                    "[2S] Segment: each row contains one consecutive segment of mines",
+                ],
+                ["[2S][1#]5x5-10-555 (Expert Mode)"],
+            ]
+            hud_hash = parse_hud(dummy)
+            self.assertEqual(hud_hash.rules, [RuleId.R2S, RuleId.HASH])
+            self.assertTrue(hud_hash.has_coloring)
+
+            mock_read.side_effect = [
+                [
+                    "[R] Mine Count: 10 (Remaining mines/cells: 10/23)",
+                    "[2S] Segment: each row contains one consecutive segment of mines",
+                ],
+                ["[2S][S]5x5-10-555 (Expert Mode)"],
+            ]
+            hud_no_stray = parse_hud(dummy)
+            self.assertEqual(hud_no_stray.rules, [RuleId.R2S])
+
 
 if __name__ == "__main__":
     unittest.main()

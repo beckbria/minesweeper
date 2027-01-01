@@ -10,7 +10,7 @@ from mv_solver.models import HudInfo, RuleId, VALID_RULE_CODES
 from mv_solver.vision.glyphs import find_text_lines, recognize_hud_line
 
 _BRACKET_RE = re.compile(r"\[([^\]]+)\]")
-_MINE_COUNT_RE = re.compile(r"(?:M[i\-]n[eQ]|Mine)\s*[Cc][oQ]unt\s*[:;]?\s*(\d+)", re.IGNORECASE)
+_MINE_COUNT_RE = re.compile(r"(?:M[i\-]n[eQ]|Mine)\s*[Cc][oQ]unt\s*[:;]?\s*(\d[0-9oO]*)(?=\s|\(|$)", re.IGNORECASE)
 _REMAINING_RE = re.compile(r"(\d+)\s*/\s*(\d+)\s*\)?")
 _REMAINING_FALLBACK_RE = re.compile(r"[:\s]([0-9SO]+)\s*/\s*([0-9SO]+)\s*\)")
 _PERFECT_CLEAR_COUNTER_RE = re.compile(r"(\d+)\s*/\s*(\d+)")
@@ -58,6 +58,13 @@ def _normalize_rule_token(tok: str) -> str:
     if t.lower() == "@c":
         return "@c"
     if t in ("#",) or (len(t) == 2 and t[0] == "#" and t[1] in ("'", "`", "’", ".", ",", "-", "l", "1", "I", "f", "!")):
+        return "#"
+    if (
+        len(t) in (2, 3)
+        and t[0] == "1"
+        and t[1] == "#"
+        and (len(t) == 2 or t[2] in ("'", "`", "’", ".", ",", "-", "l", "1", "I", "f", "!"))
+    ):
         return "#"
     if (
         len(t) in (2, 3)
@@ -110,6 +117,37 @@ def _normalize_rule_token(tok: str) -> str:
         if cand in VALID_RULE_CODES:
             return cand
         return cand
+    # MV1 rules prefixed with `1` in MV2 crossover levels (`[1W]`, `[1W']`, `[1E']`, `[1A]`, etc.)
+    if len(t) == 3 and t[0] == "1":
+        mid = t[1].upper()
+        if mid in ("D", "E", "T", "W", "X") and t[2] in (
+            "'",
+            "`",
+            "’",
+            ",",
+            ".",
+            "-",
+            ":",
+            ";",
+            "l",
+            "1",
+            "I",
+            "f",
+            "!",
+        ):
+            return f"{mid}'"
+        rest_up = t[1:].upper()
+        if rest_up in _MV1_COMBINED_BRACKET_CODES:
+            return rest_up
+    if len(t) == 2 and t[0] == "1":
+        ch1 = t[1]
+        if ch1 in ("l", "1"):
+            return "L"
+        c1_up = ch1.upper()
+        if c1_up == "8":
+            return "B"
+        if c1_up in VALID_RULE_CODES and not c1_up.startswith("2") and c1_up != "R":
+            return c1_up
     # Common MV1 prime substitutions (`D'`, `E'`, `T'`, `W'`, `X'`)
     if len(t) == 2 and t[0].upper() in ("D", "E", "T", "W", "X"):
         if t[1] in ("'", "`", "’", ",", ".", "-", ":", ";", "l", "1", "I", "f", "!"):
@@ -120,16 +158,23 @@ def _normalize_rule_token(tok: str) -> str:
     return t_up
 
 
-def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
+def _extract_hud_line_rule(
+    line: str,
+    out_rules: list[RuleId],
+    explicit_1hash_flag: list[bool] | None = None,
+) -> bool:
     """Extract rule code from an upper-left HUD definition line `[CODE] RuleName: ...`."""
     low = line.lower()
     m = _BRACKET_RE.search(line)
     # Treat overly long bracket captures (e.g. `[M) Mu]tip]e`) as broken punctuation
     if m is not None and len(m.group(1).strip()) > 4:
         m = None
+    raw_tok = ""
     if m is not None:
         raw_tok = m.group(1).strip()
         tok = _normalize_rule_token(raw_tok)
+        if tok == "#" and raw_tok.startswith("1") and explicit_1hash_flag is not None:
+            explicit_1hash_flag[0] = True
         if tok == "@c":
             return True
         if tok == "R":
@@ -241,11 +286,12 @@ def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
                 out_rules.append(RuleId.D)
             return False
         if "eyesight" in name_part:
+            raw_inner = raw_tok[1:] if (len(raw_tok) >= 2 and raw_tok[0] == "1") else raw_tok
             rid = (
                 RuleId.E_PRIME
                 if (
                     tok == "E'"
-                    or (m is not None and len(m.group(1).strip()) >= 2)
+                    or (m is not None and len(raw_inner) >= 2)
                     or len(name_part) >= 9
                     or "vertically" in after
                     or "vertica" in after
@@ -262,10 +308,39 @@ def _extract_hud_line_rule(line: str, out_rules: list[RuleId]) -> bool:
             return False
         if "hashtag" in name_part:
             prefix = line[: m.end()] if m is not None else line.split(" ", 1)[0]
+            if "1" in prefix and "2" not in prefix:
+                rid = RuleId.HASH
+                if explicit_1hash_flag is not None:
+                    explicit_1hash_flag[0] = True
+            elif "2" in prefix or any(r.value.startswith("2") for r in out_rules):
+                rid = RuleId.R2HASH
+            else:
+                rid = RuleId.HASH
+            if rid not in out_rules:
+                out_rules.append(rid)
+            return False
+        if "segment" in name_part:
             rid = (
-                RuleId.R2HASH
-                if ("2" in prefix or any(r.value.startswith("2") for r in out_rules))
-                else RuleId.HASH
+                RuleId.R2S_PRIME
+                if ("no two consecutive" in after or "same length" in after or "segment'" in name_part)
+                else RuleId.R2S
+            )
+            if rid not in out_rules:
+                out_rules.append(rid)
+            return False
+        if (
+            (
+                "consecutive min" in after
+                or ("consecutive" in after and "neighbor" in after and "group" not in after)
+            )
+            and "number of" not in after
+            and not name_part.startswith("p")
+            and tok != "P"
+        ):
+            rid = (
+                RuleId.W_PRIME
+                if (tok == "W'" or "largest" in after or "longest" in name_part)
+                else RuleId.W
             )
             if rid not in out_rules:
                 out_rules.append(rid)
@@ -305,21 +380,32 @@ _MV1_COMBINED_BRACKET_CODES: dict[str, tuple[RuleId, RuleId]] = {
 }
 
 
-def _extract_rules(text: str, out_rules: list[RuleId]) -> bool:
+def _extract_rules(
+    text: str,
+    out_rules: list[RuleId],
+    one_prefixed_out: set[RuleId] | None = None,
+) -> bool:
     has_coloring = False
     for m in _BRACKET_RE.finditer(text):
-        tok = _normalize_rule_token(m.group(1))
+        raw_tok = m.group(1).strip()
+        is_one_prefixed = len(raw_tok) >= 2 and raw_tok[0] == "1"
+        tok = _normalize_rule_token(raw_tok)
         if tok == "@c":
             has_coloring = True
             continue
         if tok in VALID_RULE_CODES:
             rid = VALID_RULE_CODES[tok]
-            if rid != RuleId.R and rid not in out_rules:
-                out_rules.append(rid)
+            if rid != RuleId.R:
+                if rid not in out_rules:
+                    out_rules.append(rid)
+                if is_one_prefixed and one_prefixed_out is not None:
+                    one_prefixed_out.add(rid)
         elif tok in _MV1_COMBINED_BRACKET_CODES:
             for rid in _MV1_COMBINED_BRACKET_CODES[tok]:
                 if rid not in out_rules:
                     out_rules.append(rid)
+                if is_one_prefixed and one_prefixed_out is not None:
+                    one_prefixed_out.add(rid)
     return has_coloring
 
 
@@ -392,13 +478,14 @@ def parse_hud(im: Image.Image) -> HudInfo:
     grid_spec: tuple[int, int] | None = None
 
     # Parse upper-left HUD lines (use rule-name cross-check for rock-solid MV1 disambiguation)
+    explicit_1hash = [False]
     for i, line in enumerate(raw_lines):
-        if _extract_hud_line_rule(line, rules):
+        if _extract_hud_line_rule(line, rules, explicit_1hash_flag=explicit_1hash):
             has_coloring = True
         if i == 0 or "mine" in line.lower() or "count" in line.lower():
             mc = _MINE_COUNT_RE.search(line)
             if mc:
-                total_mines = int(mc.group(1))
+                total_mines = int(mc.group(1).replace("o", "0").replace("O", "0"))
             # Parse Remaining mines/cells: m/c (usually the last `m/c` pair on line 0)
             pairs = _REMAINING_RE.findall(line)
             if pairs:
@@ -431,13 +518,16 @@ def parse_hud(im: Image.Image) -> HudInfo:
         # Always check for `[@c]` coloring in tag; only extract rules from tag
         # if none were found in the upper-left HUD (prevents OCR confusion like `[K]`->`[R]` or `[O]`->`[o]`).
         tag_rules: list[RuleId] = []
-        if _extract_rules(tag, tag_rules):
+        one_prefixed_tag_rules: set[RuleId] = set()
+        if _extract_rules(tag, tag_rules, one_prefixed_out=one_prefixed_tag_rules):
             has_coloring = True
+        if RuleId.HASH in one_prefixed_tag_rules:
+            explicit_1hash[0] = True
         if not rules:
             rules.extend(tag_rules)
         else:
-            # Merge any 2-prefixed MV2 rules from the bottom-left tag so 3+ rule
-            # HUDs (e.g. +&) that wrap below y=0.21h never drop a rule.
+            # Merge any 2-prefixed MV2 rules or explicit 1-prefixed MV1 crossover rules
+            # from the bottom-left tag so 3+ rule HUDs or garbled HUD lines never drop a rule.
             # Also recover wrapped MV1 rules when the bottom-left tag clearly lists
             # more distinct rules than were visible above y=0.21h.
             existing_bases = {r.value.rstrip("'^") for r in rules}
@@ -452,6 +542,11 @@ def parse_hud(im: Image.Image) -> HudInfo:
                     ):
                         continue
                     if tr == RuleId.R2T and RuleId.R2I in rules:
+                        continue
+                    rules.append(tr)
+                    existing_bases.add(tr.value.rstrip("'^"))
+                elif tr in one_prefixed_tag_rules:
+                    if tr.value.rstrip("'^") in existing_bases:
                         continue
                     rules.append(tr)
                     existing_bases.add(tr.value.rstrip("'^"))
@@ -470,8 +565,8 @@ def parse_hud(im: Image.Image) -> HudInfo:
             ):
                 total_mines = t_spec
 
-    # MV1 [#] never stacks with MV2 `2*` rules; upgrade to [2#] if an MV2 rule is active.
-    if RuleId.HASH in rules and any(r.value.startswith("2") for r in rules):
+    # Bare MV1 [#] (not explicit [1#]) never stacks with MV2 `2*` rules; upgrade to [2#] if an MV2 rule is active.
+    if RuleId.HASH in rules and not explicit_1hash[0] and any(r.value.startswith("2") for r in rules):
         upgraded: list[RuleId] = []
         for r in rules:
             nr = RuleId.R2HASH if r == RuleId.HASH else r

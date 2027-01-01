@@ -229,17 +229,17 @@ def _find_modal_rect_and_bg(im: Image.Image) -> tuple[Rect, bool] | None:
     # borders spanning [left_x, right_x] continuously with connected corners so external
     # sidebar edges and protruding board borders cannot match.
     corner_pad = max(2, int(w * 0.004))
-    interior_fracs = (
-        (0.03, 0.08),
-        (0.03, 0.30),
-        (0.03, 0.50),
-        (0.03, 0.70),
-        (0.03, 0.90),
-        (0.18, 0.05),
-        (0.82, 0.05),
-        (0.97, 0.50),
-        (0.97, 0.78),
+    # Sample a 9x5 interior grid spanning safe top/bottom bands (fy=0.05, 0.96) and the
+    # modal interior (fx<=0.94 stays left of the close 'x' and MV1's right-hand sidebar).
+    # Wide 3-grid (`[&&]`) layouts extend dimmed tracking boards right up to the modal's
+    # left/right edges (fx≈0.02..0.98, fy≈0.24..0.91), so edge-only points can hit X/O/grid
+    # strokes behind the translucent overlay.
+    interior_fracs = tuple(
+        (fx, fy)
+        for fy in (0.05, 0.20, 0.45, 0.70, 0.96)
+        for fx in (0.04, 0.16, 0.28, 0.40, 0.52, 0.64, 0.76, 0.88, 0.94)
     )
+    min_bg_samples = int(len(interior_fracs) * 0.60)
 
     for left_x in left_candidates:
         for right_x in right_candidates:
@@ -294,17 +294,18 @@ def _find_modal_rect_and_bg(im: Image.Image) -> tuple[Rect, bool] | None:
                 adj_right += 1
 
             modal = Rect(adj_left, top_y, adj_right - adj_left, bot_y - top_y)
-            # Sample interior margin points away from top-right 'x', center text/diagrams,
-            # and bottom buttons (tolerant to a translucent right-hand nav column behind the modal).
+            # Verify interior background across the 9x5 grid (distinguishing translucent gray
+            # modals from solid black rule-combo modals, tolerant to dimmed 3-grid boards,
+            # diagrams, and MV1's right-hand sidebar behind the modal).
             samples = [
                 rgb.getpixel((int(modal.x + modal.w * fx), int(modal.y + modal.h * fy)))
                 for fx, fy in interior_fracs
             ]
             gray_bg = sum(1 for s in samples if _is_modal_bg(s))
             black_bg = sum(1 for s in samples if _is_black_modal_bg(s))
-            if gray_bg < 6 and black_bg < 6:
+            if gray_bg < min_bg_samples and black_bg < min_bg_samples:
                 continue
-            is_black_modal = black_bg >= 6 and gray_bg < 6
+            is_black_modal = black_bg >= min_bg_samples and gray_bg < min_bg_samples
             return modal, is_black_modal
 
     return None

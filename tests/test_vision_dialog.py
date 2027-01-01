@@ -418,6 +418,64 @@ class TestVisionDialog(unittest.TestCase):
         self.assertIsNone(st.next_button)
         self.assertIsNone(st.finish_button)
 
+    def test_perfect_clear_dialog_over_three_grid_tracking_boards(self) -> None:
+        """Wide 3-grid ([&&]) tracking boards extending to modal edges must not break modal detection."""
+        base = Image.open(UX / "perfectclear.png").convert("RGB")
+        native = self.reader.read(base)
+        modal = native.dialog.modal_rect
+        assert modal is not None
+        # Paint dimmed left ([2L]) and right ([2U]) 7x7 tracking grids behind the translucent
+        # modal matching real 3-grid bounds (fx≈0.014..0.312 & 0.689..0.986, fy≈0.287..0.945),
+        # then restore the bottom button bar on top (as the game renders buttons above the overlay).
+        mod = base.copy()
+        draw = ImageDraw.Draw(mod)
+        stroke = max(12, int(modal.w * 0.007))
+        grid_color = (75, 75, 75)
+        x_color = (78, 78, 78)
+        o_color = (82, 82, 48)
+        for gx0_f, gx1_f in ((0.012, 0.312), (0.688, 0.988)):
+            gx0 = int(modal.x + modal.w * gx0_f)
+            gx1 = int(modal.x + modal.w * gx1_f)
+            gy0 = int(modal.y + modal.h * 0.265)
+            gy1 = int(modal.y + modal.h * 0.945)
+            cols = rows = 7
+            cw = (gx1 - gx0) / cols
+            ch = (gy1 - gy0) / rows
+            for r in range(rows + 1):
+                yy = int(gy0 + r * ch)
+                draw.line((gx0, yy, gx1, yy), fill=grid_color, width=max(4, stroke // 2))
+            for c in range(cols + 1):
+                xx = int(gx0 + c * cw)
+                draw.line((xx, gy0, xx, gy1), fill=grid_color, width=max(4, stroke // 2))
+            for r in range(rows):
+                for c in range(cols):
+                    x0 = int(gx0 + c * cw + cw * 0.12)
+                    y0 = int(gy0 + r * ch + ch * 0.12)
+                    x1 = int(gx0 + (c + 1) * cw - cw * 0.12)
+                    y1 = int(gy0 + (r + 1) * ch - ch * 0.12)
+                    if (r, c) in ((0, 1), (1, 5), (3, 6), (5, 4), (6, 3)):
+                        draw.ellipse((x0, y0, x1, y1), outline=o_color, width=stroke)
+                    else:
+                        draw.line((x0, y0, x1, y1), fill=x_color, width=stroke)
+                        draw.line((x0, y1, x1, y0), fill=x_color, width=stroke)
+        # Restore the opaque modal bottom buttons above the dimmed right grid
+        for btn_rect in native.dialog.buttons.values():
+            box = (btn_rect.x, btn_rect.y, btn_rect.x + btn_rect.w, btn_rect.y + btn_rect.h)
+            mod.paste(base.crop(box), box)
+
+        for sz in [None, (1024, 586), (1280, 720), (1920, 1080), (2472, 1417), (2560, 1440)]:
+            im = mod if sz is None else mod.resize(sz, Image.Resampling.LANCZOS)
+            with self.subTest(size=sz or mod.size):
+                self.assertTrue(has_modal_dialog(im))
+                st = self.reader.read(im)
+                self.assertEqual(st.status, GameStatus.PERFECT_CLEAR)
+                self.assertEqual(st.dialog.kind, DialogKind.PERFECT_CLEAR)
+                self.assertEqual(st.hud.perfect_clears, native.hud.perfect_clears)
+                self.assertIn("Next Level", st.dialog.buttons)
+                self.assertIn("Restart", st.dialog.buttons)
+                self.assertIn("Back", st.dialog.buttons)
+                self.assertIsNotNone(st.dialog.close_button)
+
 
 if __name__ == "__main__":
     unittest.main()

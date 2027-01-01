@@ -37,13 +37,15 @@ class TestVisionMenu(unittest.TestCase):
 
     def test_level_list_screens_native_and_rescaled(self) -> None:
         cases = [
-            ("level-list-unsolved.png", 61, 10, 10, 41),
-            ("level-list-full.png", 73, 73, 0, 0),
-            ("extra-levels.png", 36, 9, 0, 27),
+            ("level-list-unsolved.png", 61, 10, 10, 41, 61),
+            ("level-list-full.png", 73, 73, 0, 0, 73),
+            ("extra-levels.png", 36, 9, 0, 27, 36),
+            ("mv2-levels0.png", 81, 42, 0, 39, 81),
+            ("mv2-levels2.png", 81, 1, 11, 69, 60),
         ]
-        for fname, total, comp, locked, elig in cases:
+        for fname, total, comp, locked, elig, bright_total in cases:
             base = Image.open(UX / fname).convert("RGB")
-            for sz in [None, (1920, 1080), (1280, 720)]:
+            for sz in [None, (1920, 1080), (1280, 720), (908, 511)]:
                 im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
                 with self.subTest(file=fname, size=sz or base.size):
                     ms = detect_menu(im)
@@ -53,37 +55,56 @@ class TestVisionMenu(unittest.TestCase):
                     self.assertEqual(cnts[MenuEntryStatus.COMPLETED], comp)
                     self.assertEqual(cnts[MenuEntryStatus.LOCKED], locked)
                     self.assertEqual(cnts[MenuEntryStatus.ELIGIBLE], elig)
-                    # Right sidebar (x >= 0.82 * w) must always be excluded
+                    self.assertEqual(
+                        sum(1 for e in ms.entries if e.bright_border),
+                        bright_total,
+                    )
+                    # Bright-bordered entries must be sorted before dimmed ones
+                    seen_dim = False
+                    for e in ms.entries:
+                        if not e.bright_border:
+                            seen_dim = True
+                        else:
+                            self.assertFalse(seen_dim)
+                    # Right sidebar (x >= 0.80 * w) must always be excluded
                     for e in ms.entries:
                         self.assertLess(e.rect.center[0], im.width * 0.80)
 
     def test_grid_screens_native_and_rescaled(self) -> None:
         cases = [
-            ("grid-solved.png", 57, 0, 86, 50, 0, 71, 7, 0, 15, 0, 0),
-            ("grid-unsolved.png", 10, 11, 122, 10, 0, 111, 0, 11, 11, 39, 0),
+            ("grid-solved.png", (12, 12), 143, 57, 0, 86, 121, 50, 0, 71, 22, 7, 0, 15, 0, 0, 0.65),
+            ("grid-unsolved.png", (12, 12), 143, 10, 11, 122, 121, 10, 0, 111, 22, 0, 11, 11, 39, 0, 0.65),
+            ("mv2-grid.png", (12, 11), 209, 65, 0, 144, 110, 52, 0, 58, 99, 13, 0, 86, 0, 11, 0.46),
         ]
         for (
             fname,
+            exp_shape,
+            total_entries,
             comp,
             locked,
             elig,
+            p_total,
             p_comp,
             p_locked,
             p_elig,
+            h_total,
             h_comp,
             h_locked,
             h_elig,
             p_bright_elig,
             h_bright_elig,
+            split_x_frac,
         ) in cases:
             base = Image.open(UX / fname).convert("RGB")
-            for sz in [None, (1920, 1080), (1280, 720)]:
+            exp_rows, exp_cols = exp_shape
+            h_cols = h_total // (exp_rows - 1)
+            for sz in [None, (1920, 1080), (1280, 720), (908, 511)]:
                 im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
                 with self.subTest(file=fname, size=sz or base.size):
                     ms = detect_menu(im)
                     self.assertEqual(ms.kind, MenuScreenKind.GRID)
-                    self.assertEqual(ms.grid_shape, (12, 12))
-                    self.assertEqual(len(ms.entries), 143)
+                    self.assertEqual(ms.grid_shape, exp_shape)
+                    self.assertEqual(len(ms.entries), total_entries)
                     cnts = self._counts(ms.entries)
                     self.assertEqual(cnts[MenuEntryStatus.COMPLETED], comp)
                     self.assertEqual(cnts[MenuEntryStatus.LOCKED], locked)
@@ -91,8 +112,8 @@ class TestVisionMenu(unittest.TestCase):
 
                     primary = [e for e in ms.entries if not e.is_hashtag]
                     hashtag = [e for e in ms.entries if e.is_hashtag]
-                    self.assertEqual(len(primary), 121)
-                    self.assertEqual(len(hashtag), 22)
+                    self.assertEqual(len(primary), p_total)
+                    self.assertEqual(len(hashtag), h_total)
 
                     p_cnts = self._counts(primary)
                     self.assertEqual(p_cnts[MenuEntryStatus.COMPLETED], p_comp)
@@ -104,7 +125,7 @@ class TestVisionMenu(unittest.TestCase):
                     self.assertEqual(h_cnts[MenuEntryStatus.LOCKED], h_locked)
                     self.assertEqual(h_cnts[MenuEntryStatus.ELIGIBLE], h_elig)
 
-                    # All primary entries must precede all hashtag entries
+                    # All primary entries must precede all right-rectangle entries
                     seen_hashtag = False
                     for e in ms.entries:
                         if e.is_hashtag:
@@ -115,17 +136,21 @@ class TestVisionMenu(unittest.TestCase):
                     # Header row 0 and primary col 0 must be excluded
                     for e in primary:
                         assert e.grid_pos is not None
-                        self.assertTrue(1 <= e.grid_pos[0] <= 11)
-                        self.assertTrue(1 <= e.grid_pos[1] <= 11)
-                        self.assertLess(e.rect.center[0], im.width * 0.65)
+                        self.assertTrue(1 <= e.grid_pos[0] <= exp_rows - 1)
+                        self.assertTrue(1 <= e.grid_pos[1] <= exp_cols - 1)
+                        self.assertLess(e.rect.center[0], im.width * split_x_frac)
 
-                    # Hashtag header row 0 must be excluded; cols are disjoint (12..13)
+                    # Right-rectangle header row 0 must be excluded; cols are disjoint
                     for e in hashtag:
                         assert e.grid_pos is not None
-                        self.assertTrue(1 <= e.grid_pos[0] <= 11)
-                        self.assertTrue(12 <= e.grid_pos[1] <= 13)
-                        self.assertGreaterEqual(e.rect.center[0], im.width * 0.65)
+                        self.assertTrue(1 <= e.grid_pos[0] <= exp_rows - 1)
+                        self.assertTrue(exp_cols <= e.grid_pos[1] <= exp_cols + h_cols - 1)
+                        self.assertGreaterEqual(e.rect.center[0], im.width * split_x_frac)
                         self.assertLess(e.rect.center[0], im.width * 0.80)
+
+                    # Every cell across both rectangles must have a unique grid_pos
+                    positions = [e.grid_pos for e in ms.entries]
+                    self.assertEqual(len(positions), len(set(positions)))
 
                     self.assertEqual(
                         sum(
@@ -158,6 +183,8 @@ class TestVisionMenu(unittest.TestCase):
         for fname, expected_kind in [
             ("level-list-unsolved.png", MenuScreenKind.LEVEL_LIST),
             ("grid-unsolved.png", MenuScreenKind.GRID),
+            ("mv2-levels2.png", MenuScreenKind.LEVEL_LIST),
+            ("mv2-grid.png", MenuScreenKind.GRID),
         ]:
             with self.subTest(file=fname):
                 base = Image.open(UX / fname).convert("RGB")
@@ -189,10 +216,13 @@ class TestVisionMenu(unittest.TestCase):
             ("extra-levels.png", 14, 5, 2, 7, 4, [6, 7, 8, 9, 10, 12]),
             ("grid-unsolved.png", 14, 5, 2, 7, 7, [6, 7, 8, 9, 10, 12]),
             ("grid-solved.png", 14, 5, 2, 7, 6, [6, 7, 8, 9, 10, 12]),
+            ("mv2-levels0.png", 14, 0, 1, 13, 0, [8, 9, 10, 12, 13]),
+            ("mv2-levels2.png", 14, 0, 1, 13, 5, [8, 9, 10, 12, 13]),
+            ("mv2-grid.png", 14, 0, 1, 13, 8, [8, 9, 10, 12, 13]),
         ]
         for fname, total, comp, locked, elig, sel_idx, grid_nav_idxs in cases:
             base = Image.open(UX / fname).convert("RGB")
-            for sz in [None, (1920, 1080), (1280, 720)]:
+            for sz in [None, (1920, 1080), (1280, 720), (908, 511)]:
                 im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
                 with self.subTest(file=fname, size=sz or base.size):
                     ms = detect_menu(im)
@@ -308,7 +338,16 @@ class TestVisionMenu(unittest.TestCase):
             self.assertEqual(bar_rect.y, native_rect.y + bar_h)
 
         # Menu screens have no top-right X exit button
-        for fname in ["level-list-unsolved.png", "level-list-full.png", "extra-levels.png", "grid-solved.png", "grid-unsolved.png"]:
+        for fname in [
+            "level-list-unsolved.png",
+            "level-list-full.png",
+            "extra-levels.png",
+            "grid-solved.png",
+            "grid-unsolved.png",
+            "mv2-levels0.png",
+            "mv2-levels2.png",
+            "mv2-grid.png",
+        ]:
             with self.subTest(menu=fname):
                 self.assertIsNone(detect_exit_button(Image.open(UX / fname).convert("RGB")))
 

@@ -1238,6 +1238,196 @@ class TestFullautoMock(unittest.TestCase):
         self.assertTrue(_hit(dialog_close_x, backend.clicks[0][0], backend.clicks[0][1]))
         self.assertTrue(_hit(exit_btn, backend.clicks[1][0], backend.clicks[1][1]))
 
+    def test_real_screenshot_mv2_autocomplete_and_fullauto_navigation(self) -> None:
+        mv2_l0 = Image.open(UX / "mv2-levels0.png").convert("RGB")
+        mv2_l2 = Image.open(UX / "mv2-levels2.png").convert("RGB")
+        mv2_grid = Image.open(UX / "mv2-grid.png").convert("RGB")
+        finish_im = Image.open(UX / "auto-finish-checkmark.png").convert("RGB")
+        pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
+        reader = ScreenReader()
+        finish_btn = reader.read(finish_im).finish_button
+        assert finish_btn is not None
+        pc_back_btn = reader.read(pc_im).dialog.buttons["Back"]
+
+        m_l0 = detect_menu(mv2_l0)
+        m_l2 = detect_menu(mv2_l2)
+        m_grid = detect_menu(mv2_grid)
+        self.assertEqual(m_l0.kind, MenuScreenKind.LEVEL_LIST)
+        self.assertEqual(m_l2.kind, MenuScreenKind.LEVEL_LIST)
+        self.assertEqual(m_grid.kind, MenuScreenKind.GRID)
+        self.assertEqual(
+            [i for i, s in enumerate(m_l0.nav_sections) if s.is_grid_nav],
+            [8, 9, 10, 12, 13],
+        )
+
+        # Helper to mark all menu entries yellow except a specified set of indices
+        def _paint_entries_yellow(
+            base_im: Image.Image,
+            entries: list[MenuEntry],
+            keep_indices: set[int],
+        ) -> Image.Image:
+            out = base_im.copy()
+            px = out.load()
+            assert px is not None
+            for i, e in enumerate(entries):
+                if i in keep_indices or e.status != MenuEntryStatus.ELIGIBLE:
+                    continue
+                r = e.rect
+                cx, cy = r.center
+                half = max(6, min(r.w, r.h) // 6)
+                for y in range(cy - half, cy + half):
+                    for x in range(cx - half, cx + half):
+                        px[x, y] = (230, 230, 0)
+            return out
+
+        def _recolor_mv2_nav(
+            base_im: Image.Image,
+            nav_sections: list[MenuEntry],
+            selected_idx: int,
+            yellow_idxs: set[int],
+        ) -> Image.Image:
+            out = base_im.copy()
+            px = out.load()
+            assert px is not None
+            for i, s in enumerate(nav_sections):
+                r = s.rect
+                pad = max(3, int(min(r.w, r.h) * 0.10))
+                is_sel = i == selected_idx
+                is_yellow = i in yellow_idxs and s.status != MenuEntryStatus.LOCKED
+                for y in range(r.y + pad, r.y + r.h - pad):
+                    for x in range(r.x + pad, r.x + r.w - pad):
+                        pr, pg, pb = px[x, y]
+                        if pr > 150 and pg > 150:
+                            if is_yellow:
+                                px[x, y] = (230, 230, 0)
+                        elif is_sel:
+                            px[x, y] = (80, 80, 10)
+                        else:
+                            px[x, y] = (0, 0, 0)
+            return out
+
+        # Pick 1 eligible entry on mv2-levels0, 1 bright + 1 dimmed on mv2-levels2,
+        # and 1 primary-rectangle + 1 right-rectangle entry on mv2-grid.
+        l0_idx = next(i for i, e in enumerate(m_l0.entries) if e.status == MenuEntryStatus.ELIGIBLE)
+        l2_bright_idx = next(
+            i for i, e in enumerate(m_l2.entries)
+            if e.status == MenuEntryStatus.ELIGIBLE and e.bright_border
+        )
+        l2_dim_idx = next(
+            i for i, e in enumerate(m_l2.entries)
+            if e.status == MenuEntryStatus.ELIGIBLE and not e.bright_border
+        )
+        grid_pri_idx = next(
+            i for i, e in enumerate(m_grid.entries)
+            if e.status == MenuEntryStatus.ELIGIBLE and not e.is_hashtag
+        )
+        grid_sec_idx = next(
+            i for i, e in enumerate(m_grid.entries)
+            if e.status == MenuEntryStatus.ELIGIBLE and e.is_hashtag
+        )
+
+        # In sidebar: mark all non-locked sections yellow EXCEPT idx 5 (&') and idx 8 (5);
+        # idx 9 (5+) is yellow + is_grid_nav so Phase 2 must visit it too.
+        yellow_nav = {0, 1, 2, 3, 4, 6, 7, 9, 10, 12, 13}
+
+        pages_base = {
+            0: (mv2_l0, m_l0.entries, m_l0.nav_sections, {l0_idx}),
+            5: (mv2_l2, m_l2.entries, m_l2.nav_sections, {l2_bright_idx, l2_dim_idx}),
+            8: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_pri_idx, grid_sec_idx}),
+            9: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_sec_idx}),
+            10: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
+            12: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
+            13: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
+        }
+
+        class _Mv2FullautoBackend:
+            def __init__(self) -> None:
+                self.current_nav = 0
+                self.phase = "menu"  # menu | finish | perfect
+                self.remaining: dict[int, set[int]] = {
+                    k: set(v[3]) for k, v in pages_base.items()
+                }
+                self.clicked_entries: list[tuple[int, int]] = []
+                self.nav_visited: list[int] = [0]
+                self._frame_cache: dict[tuple[int, frozenset[int]], Image.Image] = {}
+
+            def capture(self) -> Image.Image:
+                if self.phase == "finish":
+                    return finish_im
+                if self.phase == "perfect":
+                    return pc_im
+                key = (self.current_nav, frozenset(self.remaining[self.current_nav]))
+                cached = self._frame_cache.get(key)
+                if cached is not None:
+                    return cached
+                base_im, entries, navs, _ = pages_base[self.current_nav]
+                painted = _paint_entries_yellow(base_im, entries, self.remaining[self.current_nav])
+                frame = _recolor_mv2_nav(painted, navs, self.current_nav, yellow_nav)
+                self._frame_cache[key] = frame
+                return frame
+
+            def click(self, x: int, y: int, button: str) -> None:
+                if button != "left":
+                    return
+                if self.phase == "finish":
+                    if _hit(finish_btn, x, y):
+                        self.phase = "perfect"
+                    return
+                if self.phase == "perfect":
+                    if _hit(pc_back_btn, x, y):
+                        self.phase = "menu"
+                    return
+                _base_im, entries, cur_navs, _ = pages_base[self.current_nav]
+                for idx, s in enumerate(cur_navs):
+                    if _hit(s.rect, x, y) and idx in pages_base:
+                        self.current_nav = idx
+                        self.nav_visited.append(idx)
+                        return
+                for idx in list(self.remaining[self.current_nav]):
+                    if _hit(entries[idx].rect, x, y):
+                        self.remaining[self.current_nav].remove(idx)
+                        self.clicked_entries.append((self.current_nav, idx))
+                        self.phase = "finish"
+                        return
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _Mv2FullautoBackend()
+        ctrl = SolverController(backend=backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl.run_fullauto(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+                level_list_target=4,
+            )
+
+        self.assertEqual(res.outcome, "FULLAUTO_DONE")
+        # Visited: start (0) -> eligible (&'=5, 5=8) -> completed grid_nav verification (5+=9, 6=10, 7=12, 8=13)
+        self.assertEqual(backend.nav_visited, [0, 5, 8, 9, 10, 12, 13])
+        # Solved entries in expected order:
+        # - mv2-levels0 entry
+        # - mv2-levels2 bright entry before dimmed entry
+        # - mv2-grid primary rectangle entry before right-rectangle entry
+        # - 5+ verified grid right-rectangle entry
+        self.assertEqual(
+            backend.clicked_entries,
+            [
+                (0, l0_idx),
+                (5, l2_bright_idx),
+                (5, l2_dim_idx),
+                (8, grid_pri_idx),
+                (8, grid_sec_idx),
+                (9, grid_sec_idx),
+            ],
+        )
+        self.assertEqual(res.sections_completed, 6)
+        self.assertEqual(res.sections_failed, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

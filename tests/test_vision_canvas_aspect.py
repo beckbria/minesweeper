@@ -222,6 +222,9 @@ class TestCanvasAspectNormalization(unittest.TestCase):
         menu_cases = [
             ("level-list-unsolved.png", MenuScreenKind.LEVEL_LIST, 61),
             ("grid-unsolved.png", MenuScreenKind.GRID, 143),
+            ("mv2-levels0.png", MenuScreenKind.LEVEL_LIST, 81),
+            ("mv2-levels2.png", MenuScreenKind.LEVEL_LIST, 81),
+            ("mv2-grid.png", MenuScreenKind.GRID, 209),
         ]
         for fname, exp_kind, exp_count in menu_cases:
             base = Image.open(UX / fname).convert("RGB")

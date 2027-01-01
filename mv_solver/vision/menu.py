@@ -129,7 +129,7 @@ def _is_lock_shape(mask: list[list[int]], cw: int, ch: int, bright_count: int) -
             lower_on += row[px]
     lower_fill = lower_on / max(1, (my1 - mid_y + 1) * mw)
     aspect = mw / max(1, mh)
-    return fill > 0.50 and lower_fill > 0.60 and aspect < 1.0
+    return fill > 0.50 and lower_fill > 0.60 and 0.45 <= aspect < 1.0
 
 
 def _compute_glyph_fingerprint(mask: list[list[int]], cw: int, ch: int, size: int = 16) -> tuple[int, ...]:
@@ -215,14 +215,14 @@ def _classify_grid_cell(
 
 
 def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEntry]] | None:
-    """Detect the primary grid and adjacent hashtag columns on Grid menu screens."""
+    """Detect the primary grid and any right-hand secondary grid rectangles on Grid menu screens."""
     w, h = canvas.size
     rgb = canvas.convert("RGB")
     gray = canvas.convert("L")
     data = gray.tobytes()
     max_gap = max(2, int(round(h / 350)))
     y_lo, y_hi = int(h * 0.03), int(h * 0.96)
-    x_lo, x_hi = int(w * 0.10), int(w * 0.80)
+    x_lo, x_hi = int(w * 0.04), int(w * 0.81)
 
     # Vertical lines spanning >= 45% of height with lum > 70 (catches white and dimmed gray borders)
     min_v = h * 0.45
@@ -235,41 +235,64 @@ def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEn
     if len(vxs) < 6:
         return None
 
-    # Probe top horizontal border line y_top across vxs[0]..vxs[5]
-    probe_span = vxs[5] - vxs[0]
-    hrows_probe = [
-        y
-        for y in range(y_lo, y_hi)
-        if sum(1 for x in range(vxs[0], vxs[5] + 1) if data[y * w + x] > 70) >= probe_span * 0.85
-    ]
-    hys_probe = _group_centers(hrows_probe, max_gap=max_gap)
-    if len(hys_probe) < 6:
-        return None
-    y_top = hys_probe[0]
     band = max(2, int(round(h / 500)))
+    extent_tol = max(4, int(round(h * 0.02)))
 
-    # Split vxs into clusters separated by gaps without a connecting horizontal border at y_top
-    clusters: list[list[int]] = [[vxs[0]]]
-    for x in vxs[1:]:
-        prev_x = clusters[-1][-1]
-        gap = x - prev_x
-        mid_lo = prev_x + max(2, int(gap * 0.15))
-        mid_hi = x - max(2, int(gap * 0.15))
+    def _vline_extent(x: int) -> tuple[int, int] | None:
+        tx0, tx1 = max(0, x - band), min(w, x + band + 1)
+        top: int | None = None
+        bot: int | None = None
+        for y in range(y_lo, y_hi):
+            roff = y * w
+            if any(data[roff + tx] > 70 for tx in range(tx0, tx1)):
+                top = y
+                break
+        if top is None:
+            return None
+        for y in range(y_hi - 1, top - 1, -1):
+            roff = y * w
+            if any(data[roff + tx] > 70 for tx in range(tx0, tx1)):
+                bot = y
+                break
+        return (top, bot) if bot is not None else None
+
+    def _has_h_bridge(xa: int, xb: int, y_ref: int) -> bool:
+        gap = xb - xa
+        mid_lo = xa + max(2, int(gap * 0.15))
+        mid_hi = xb - max(2, int(gap * 0.15))
         span_mid = max(1, mid_hi - mid_lo)
+        ty0, ty1 = max(0, y_ref - band), min(h, y_ref + band + 1)
         bright_cnt = sum(
             1
             for mx in range(mid_lo, mid_hi)
-            if any(
-                data[ty * w + mx] > 70
-                for ty in range(max(0, y_top - band), min(h, y_top + band + 1))
-            )
+            if any(data[ty * w + mx] > 70 for ty in range(ty0, ty1))
         )
-        if bright_cnt >= span_mid * 0.70:
+        return bright_cnt >= span_mid * 0.70
+
+    v_extents = {x: _vline_extent(x) for x in vxs}
+
+    # Split vxs into clusters separated by gaps without connecting top/bottom horizontal borders
+    clusters: list[list[int]] = [[vxs[0]]]
+    for x in vxs[1:]:
+        prev_x = clusters[-1][-1]
+        prev_ext = v_extents[prev_x]
+        cur_ext = v_extents[x]
+        connected = False
+        if (
+            prev_ext is not None
+            and cur_ext is not None
+            and abs(prev_ext[0] - cur_ext[0]) <= extent_tol
+            and abs(prev_ext[1] - cur_ext[1]) <= extent_tol
+        ):
+            y_top_ref = (prev_ext[0] + cur_ext[0]) // 2
+            y_bot_ref = (prev_ext[1] + cur_ext[1]) // 2
+            connected = _has_h_bridge(prev_x, x, y_top_ref) and _has_h_bridge(prev_x, x, y_bot_ref)
+        if connected:
             clusters[-1].append(x)
         else:
             clusters.append([x])
 
-    # Pick the left-most cluster with >= 5 cols that is roughly square
+    # Pick the left-most cluster with >= 5 cols and >= 5 rows of roughly square cells
     chosen: tuple[list[int], list[int]] | None = None
     for cl in clusters:
         cols = len(cl) - 1
@@ -283,7 +306,11 @@ def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEn
         ]
         ys = _group_centers(hrows, max_gap=max_gap)
         rows = len(ys) - 1
-        if rows >= 5 and 0.70 <= cols / rows <= 1.35:
+        if rows < 5 or not (0.55 <= cols / rows <= 1.80):
+            continue
+        cw = span_x / cols
+        ch = (ys[-1] - ys[0]) / rows
+        if 0.80 <= cw / max(1e-6, ch) <= 1.25:
             chosen = (cl, ys)
             break
 
@@ -306,7 +333,8 @@ def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEn
     # Sort bright-bordered primary cells first, then row-major (r, c)
     primary_entries.sort(key=lambda e: (not e.bright_border, e.grid_pos or (0, 0)))
 
-    # Detect hashtag columns (#, #') to the right of the primary grid, spanning [ys[0], ys[-1]]
+    # Detect additional grid rectangles to the right of the primary grid (e.g. MV1 #/#' columns
+    # or MV2's second puzzle rectangle), spanning [ys[0], ys[-1]] with row 0 as column headers.
     grid_h = ys[-1] - ys[0]
     p_cw = (xs[-1] - xs[0]) / max(1, cols)
     p_ch = grid_h / max(1, rows)
@@ -323,25 +351,16 @@ def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEn
             continue
         prev_x = hclusters[-1][-1]
         gap = x - prev_x
-        mid_lo = prev_x + max(2, int(gap * 0.15))
-        mid_hi = x - max(2, int(gap * 0.15))
-        span_mid = max(1, mid_hi - mid_lo)
-        bright_cnt = sum(
-            1
-            for mx in range(mid_lo, mid_hi)
-            if any(
-                data[ty * w + mx] > 70
-                for ty in range(max(0, ys[0] - band), min(h, ys[0] + band + 1))
-            )
-        )
-        if bright_cnt >= span_mid * 0.70 and 0.75 <= gap / max(1e-6, p_cw) <= 1.25:
+        if _has_h_bridge(prev_x, x, ys[0]) and 0.75 <= gap / max(1e-6, p_cw) <= 1.25:
             hclusters[-1].append(x)
         else:
             hclusters.append([x])
 
     hashtag_entries: list[MenuEntry] = []
-    hcl = next((cl for cl in hclusters if 1 <= len(cl) - 1 <= 3), None)
-    if hcl is not None:
+    next_col_offset = cols
+    for hcl in hclusters:
+        if len(hcl) - 1 < 1:
+            continue
         hspan_x = hcl[-1] - hcl[0]
         hhrows = [
             y
@@ -368,19 +387,61 @@ def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEn
                             y0,
                             x1,
                             y1,
-                            (r, cols + hc),
+                            (r, next_col_offset + hc),
                             is_hashtag=True,
                         )
                     )
-            hashtag_entries.sort(
-                key=lambda e: (not e.bright_border, (e.grid_pos[1], e.grid_pos[0]) if e.grid_pos else (0, 0))
-            )
+            next_col_offset += len(hcl) - 1
+
+    if hashtag_entries:
+        hashtag_entries.sort(
+            key=lambda e: (not e.bright_border, (e.grid_pos[1], e.grid_pos[0]) if e.grid_pos else (0, 0))
+        )
 
     return (rows, cols), primary_entries + hashtag_entries
 
 
+def _is_plus_glyph(glyph: Image.Image, cell_h: int) -> bool:
+    """Return True if a segmented foreground crop has the symmetric cross shape of `'+'`."""
+    gw, gh = glyph.size
+    if gw < 5 or gh < 5 or gh < cell_h * 0.30:
+        return False
+    if not (0.65 <= gw / max(1, gh) <= 1.40):
+        return False
+    gdata = glyph.tobytes()
+    my0 = max(0, gh // 2 - max(1, gh // 6))
+    my1 = min(gh, gh // 2 + max(1, gh // 6) + 1)
+    h_cov = sum(
+        1 for x in range(gw) if any(gdata[y * gw + x] > 100 for y in range(my0, my1))
+    ) / gw
+    mx0 = max(0, gw // 2 - max(1, gw // 6))
+    mx1 = min(gw, gw // 2 + max(1, gw // 6) + 1)
+    v_cov = sum(
+        1 for y in range(gh) if any(gdata[y * gw + x] > 100 for x in range(mx0, mx1))
+    ) / gh
+    if h_cov < 0.80 or v_cov < 0.75:
+        return False
+    cw3, ch3 = max(1, gw // 3), max(1, gh // 3)
+    corners = (
+        (0, cw3, 0, ch3),
+        (gw - cw3, gw, 0, ch3),
+        (0, cw3, gh - ch3, gh),
+        (gw - cw3, gw, gh - ch3, gh),
+    )
+    for cx0, cx1, cy0, cy1 in corners:
+        on = sum(
+            1
+            for y in range(cy0, cy1)
+            for x in range(cx0, cx1)
+            if gdata[y * gw + x] > 100
+        )
+        if on / max(1, (cx1 - cx0) * (cy1 - cy0)) > 0.25:
+            return False
+    return True
+
+
 def _is_grid_nav_box(rgb: Image.Image, rect: Rect, status: MenuEntryStatus) -> bool:
-    """Return True if a sidebar navigation box displays a numeric grid label (optionally followed by '!')."""
+    """Return True if a sidebar navigation box displays a numeric grid label (optionally followed by `'+'` and/or `'!'`)."""
     if status == MenuEntryStatus.LOCKED:
         return False
     pad = max(3, int(min(rect.w, rect.h) * 0.12))
@@ -400,14 +461,19 @@ def _is_grid_nav_box(rgb: Image.Image, rect: Rect, status: MenuEntryStatus) -> b
             fg_bytes[idx] = int(0.299 * pr + 0.587 * pg + 0.114 * pb)
     fg_im = Image.frombytes("L", (cw, ch), bytes(fg_bytes))
     boxes = segment_text_line(fg_im, thresh=100, do_strip=False, split_thresh=140)
-    if not (1 <= len(boxes) <= 3):
+    if not (1 <= len(boxes) <= 4):
         return False
-    digit_boxes = boxes
-    if len(boxes) >= 2:
-        lx0, ly0, lx1, ly1 = boxes[-1]
+    digit_boxes = list(boxes)
+    while len(digit_boxes) >= 2:
+        lx0, ly0, lx1, ly1 = digit_boxes[-1]
         lw, lh = lx1 - lx0, ly1 - ly0
         if lw / max(1, lh) < 0.45 and lh >= ch * 0.40:
-            digit_boxes = boxes[:-1]
+            digit_boxes.pop()
+            continue
+        if _is_plus_glyph(fg_im.crop((lx0, ly0, lx1, ly1)), ch):
+            digit_boxes.pop()
+            continue
+        break
     if not digit_boxes:
         return False
     for bx0, by0, bx1, by1 in digit_boxes:
@@ -453,7 +519,7 @@ def _detect_atomic_boxes(
     rgb = canvas.convert("RGB")
     gray = canvas.convert("L")
     data = gray.tobytes()
-    border_thresh = 140
+    border_thresh = 110
     y_lo, y_hi = int(h * 0.02), int(h * 0.97)
     max_gap = max(2, int(round(h / 350)))
     min_seg = max(10, int(h * 0.035))
@@ -543,12 +609,12 @@ def _detect_atomic_boxes(
                     ):
                         sub = False
                         for ym in hy_groups[yi_idx + 1 : yj_idx]:
-                            if has_h_edge(ym, x0, x1):
+                            if ym - y0 >= min_s and y1 - ym >= min_s and has_h_edge(ym, x0, x1):
                                 sub = True
                                 break
                         if not sub:
                             for xm in vx_groups[xi_idx + 1 : xj_idx]:
-                                if has_v_edge(xm, y0, y1):
+                                if xm - x0 >= min_s and x1 - xm >= min_s and has_v_edge(xm, y0, y1):
                                     sub = True
                                     break
                         if not sub:
@@ -581,7 +647,7 @@ def _detect_atomic_boxes(
         row_boxes.sort(key=lambda b: b.center[0])
         for rect in row_boxes:
             bright_frac, yellow_frac, cw, ch, mask = _extract_interior_features(
-                rgb, rect, pad_frac=0.14, bright_thresh=100
+                rgb, rect, pad_frac=0.14, bright_thresh=90
             )
             bright_count = int(round(bright_frac * cw * ch))
             if yellow_frac > 0.015:
@@ -595,6 +661,14 @@ def _detect_atomic_boxes(
             fp = _compute_glyph_fingerprint(mask, cw, ch)
             is_selected = _has_selected_background(rgb, rect, pad_frac=0.14) if detect_selected else False
             is_grid_nav = _is_grid_nav_box(rgb, rect, status) if detect_selected else False
+            rx0, ry0 = rect.x, rect.y
+            rx1, ry1 = rect.x + rect.w, rect.y + rect.h
+            mid_x, mid_y = (rx0 + rx1) // 2, (ry0 + ry1) // 2
+            top_lum = max(data[ty * w + mid_x] for ty in range(max(0, ry0 - 1), min(h, ry0 + 2)))
+            bot_lum = max(data[ty * w + mid_x] for ty in range(max(0, ry1 - 1), min(h, ry1 + 2)))
+            left_lum = max(data[mid_y * w + tx] for tx in range(max(0, rx0 - 1), min(w, rx0 + 2)))
+            right_lum = max(data[mid_y * w + tx] for tx in range(max(0, rx1 - 1), min(w, rx1 + 2)))
+            bright_border = min(top_lum, bot_lum, left_lum, right_lum) > 190
             cx, cy = rect.center
             entries.append(
                 MenuEntry(
@@ -603,7 +677,7 @@ def _detect_atomic_boxes(
                     norm_center=(cx / max(1, w), cy / max(1, h)),
                     norm_size=(rect.w / max(1, w), rect.h / max(1, h)),
                     grid_pos=None,
-                    bright_border=True,
+                    bright_border=bright_border,
                     fingerprint=fp,
                     selected=is_selected,
                     is_grid_nav=is_grid_nav,
@@ -615,13 +689,16 @@ def _detect_atomic_boxes(
 def _detect_level_list_boxes(canvas: Image.Image) -> list[MenuEntry]:
     """Detect closed atomic square boxes in the main area of Level List screens."""
     w, _h = canvas.size
-    return _detect_atomic_boxes(canvas, int(w * 0.08), int(w * 0.80), detect_selected=False)
+    entries = _detect_atomic_boxes(canvas, int(w * 0.05), int(w * 0.81), detect_selected=False)
+    # Solve bright-bordered primary levels before dimmed secondary levels, preserving row-major order
+    entries.sort(key=lambda e: not e.bright_border)
+    return entries
 
 
 def _detect_section_nav_boxes(canvas: Image.Image) -> list[MenuEntry]:
     """Detect the right-hand section navigation grid boxes on menu screens."""
     w, _h = canvas.size
-    return _detect_atomic_boxes(canvas, int(w * 0.80), w, detect_selected=True)
+    return _detect_atomic_boxes(canvas, int(w * 0.81), w, detect_selected=True)
 
 
 def _offset_entry(entry: MenuEntry, dx: int, dy: int) -> MenuEntry:

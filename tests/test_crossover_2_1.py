@@ -1665,6 +1665,326 @@ class TestCrossover2Plus1Ampersand(unittest.TestCase):
         self.assertEqual(ce.cell_rule, RuleId.W)
         self.assertEqual(ce.wall_tokens, ("A", "A", "B"))
 
+    def test_vision_2l_mixed_hash_unannotated_1_over_2_wall_clues(self) -> None:
+        """Regression for [2L][1#][2#][@c]5x10-10-603: unannotated 1-over-2 `1 / 1 1` `[1W]` under `[2L]`."""
+        from PIL import Image, ImageDraw
+        from mv_solver.models import GridGeometry
+        from mv_solver.vision.cell_classifier import classify_board
+        from mv_solver.vision.glyphs import get_glyph_bank
+
+        bank = get_glyph_bank()
+        board_map = {t.char: t for t in bank.board}
+        letter_map = {t.char: t for t in bank.board_letters}
+        sub_map = {t.char: t for t in bank.hash_subscripts}
+
+        def _sub_tmpl(ch: str):
+            if ch in sub_map:
+                return sub_map[ch]
+            if ch in letter_map:
+                return letter_map[ch]
+            return board_map[ch]
+
+        def _render(tmpl, w: int, h: int, scale: float = 1.0) -> Image.Image:
+            raw = bytes(min(255, max(0, int(round(v * 255 * scale)))) for v in tmpl.norm_vec)
+            return Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+
+        def _paste(im: Image.Image, src: Image.Image, gx: int, gy: int) -> None:
+            for py in range(src.size[1]):
+                for px in range(src.size[0]):
+                    v = src.getpixel((px, py))
+                    if v > 35:
+                        cur = im.getpixel((gx + px, gy + py))[0]
+                        nv = max(cur, v)
+                        im.putpixel((gx + px, gy + py), (nv, nv, nv))
+
+        def _draw_sup(im: Image.Image, ox: int, oy: int, cell_sz: int, sup: str, bright: float = 1.0) -> None:
+            sh = max(10, int(round(cell_sz * 0.28)))
+            sw = max(7, int(round(cell_sz * 0.18)))
+            sx = ox + cell_sz - sw - max(2, int(round(cell_sz * 0.05)))
+            sy = oy + max(2, int(round(cell_sz * 0.05)))
+            if sup == "?":
+                _paste(im, _render(board_map["?"], sw, sh, scale=bright), sx, sy)
+            else:
+                # Draw a crisp `±` superscript
+                draw = ImageDraw.Draw(im)
+                col = int(round(255 * bright))
+                cx = sx + sw // 2
+                py_mid = sy + int(sh * 0.36)
+                stroke = max(1, cell_sz // 36)
+                draw.line([(sx + 1, py_mid), (sx + sw - 2, py_mid)], fill=(col, col, col), width=stroke)
+                draw.line([(cx, sy + 1), (cx, sy + int(sh * 0.72))], fill=(col, col, col), width=stroke)
+                my = sy + sh - max(2, stroke)
+                draw.line([(sx + 1, my), (sx + sw - 2, my)], fill=(col, col, col), width=stroke)
+
+        for cell_sz in (45, 96):
+            with self.subTest(cell_sz=cell_sz):
+                # Columns:
+                # 0: unannotated `1 / 1 1` + `?` (exact layout of (1,2) in puzzle 603)
+                # 1: unannotated `1 / 1 2` + `±` (confirmed liar)
+                # 2: unannotated `1 / 2 3` + `±` (liar-shifted Wall tuple outside VALID_WALL_TUPLES)
+                # 3: unannotated dimmed `1 / 1 1` + `?`
+                # 4: unannotated `1 1 / 2` (2-over-1) + `?`
+                # 5: unannotated `1 1 / 1 1` (4-segment) + `?` (surgical sup removal check)
+                # 6: control `2?_2D`
+                # 7: control `2?_1P`
+                # 8: control `1 2?_1W`
+                # 9: control `?` hidden clue
+                ncols = 10
+                im = Image.new("RGB", (ncols * cell_sz + 2, cell_sz + 2), (0, 0, 0))
+                draw = ImageDraw.Draw(im)
+                for ci in range(ncols):
+                    ox, oy = 1 + ci * cell_sz, 1
+                    bg = (78, 78, 78) if ci % 2 == 0 else (0, 0, 0)
+                    draw.rectangle([ox, oy, ox + cell_sz - 1, oy + cell_sz - 1], fill=bg)
+                for ci in range(ncols + 1):
+                    x = 1 + ci * cell_sz
+                    draw.line([(x, 1), (x, 1 + cell_sz)], fill=(230, 230, 230), width=1)
+                draw.line([(1, 1), (1 + ncols * cell_sz, 1)], fill=(230, 230, 230), width=1)
+                draw.line(
+                    [(1, 1 + cell_sz), (1 + ncols * cell_sz, 1 + cell_sz)],
+                    fill=(230, 230, 230),
+                    width=1,
+                )
+
+                def _draw_2row_wall(
+                    ci: int,
+                    top: tuple[str, ...],
+                    bot: tuple[str, ...],
+                    sup: str,
+                    bright: float = 1.0,
+                ) -> None:
+                    ox, oy = 1 + ci * cell_sz, 1
+                    dh = max(14, int(round(cell_sz * 0.36)))
+                    dw_1 = max(6, int(round(cell_sz * 0.14)))
+                    dw_n = max(10, int(round(cell_sz * 0.25)))
+                    gap = max(6, int(round(cell_sz * 0.20)))
+                    ty = oy + max(4, int(round(cell_sz * 0.09)))
+                    by = oy + int(round(cell_sz * 0.51))
+                    # Align both rows around a shared horizontal center (slightly left of `?` when 2 digits sit on top)
+                    row_cx = ox + (int(round(cell_sz * 0.42)) if len(top) == 2 else cell_sz // 2)
+                    if len(top) == 1:
+                        w0 = dw_1 if top[0] == "1" else dw_n
+                        tx = row_cx - w0 // 2
+                        _paste(im, _render(board_map[top[0]], w0, dh, scale=bright), tx, ty)
+                    else:
+                        w0 = dw_1 if top[0] == "1" else dw_n
+                        w1 = dw_1 if top[1] == "1" else dw_n
+                        tgap = max(4, int(round(cell_sz * 0.14)))
+                        tw = w0 + tgap + w1
+                        tx = row_cx - tw // 2
+                        _paste(im, _render(board_map[top[0]], w0, dh, scale=bright), tx, ty)
+                        _paste(im, _render(board_map[top[1]], w1, dh, scale=bright), tx + w0 + tgap, ty)
+                    if len(bot) == 1:
+                        bw = dw_1 if bot[0] == "1" else dw_n
+                        bx = row_cx - bw // 2
+                        _paste(im, _render(board_map[bot[0]], bw, dh, scale=bright), bx, by)
+                    else:
+                        bw0 = dw_1 if bot[0] == "1" else dw_n
+                        bw1 = dw_1 if bot[1] == "1" else dw_n
+                        btw = bw0 + gap + bw1
+                        bx = row_cx - btw // 2
+                        _paste(im, _render(board_map[bot[0]], bw0, dh, scale=bright), bx, by)
+                        _paste(im, _render(board_map[bot[1]], bw1, dh, scale=bright), bx + bw0 + gap, by)
+                    _draw_sup(im, ox, oy, cell_sz, sup, bright=bright)
+
+                def _draw_annotated(ci: int, digits: tuple[str, ...], sub_txt: str, sup: str) -> None:
+                    ox, oy = 1 + ci * cell_sz, 1
+                    if len(digits) == 1:
+                        dh = max(18, int(round(cell_sz * 0.48)))
+                        dw = max(10, int(round(cell_sz * 0.30)))
+                        _paste(
+                            im,
+                            _render(board_map[digits[0]], dw, dh),
+                            ox + max(4, int(round(cell_sz * 0.22))),
+                            oy + max(5, int(round(cell_sz * 0.20))),
+                        )
+                    else:
+                        dh = max(15, int(round(cell_sz * 0.38)))
+                        dw_1 = max(6, int(round(cell_sz * 0.14)))
+                        dw_n = max(10, int(round(cell_sz * 0.24)))
+                        w0 = dw_1 if digits[0] == "1" else dw_n
+                        w1 = dw_1 if digits[1] == "1" else dw_n
+                        gap = max(4, int(round(cell_sz * 0.10)))
+                        tx = ox + max(3, int(round(cell_sz * 0.10)))
+                        ty = oy + max(5, int(round(cell_sz * 0.20)))
+                        _paste(im, _render(board_map[digits[0]], w0, dh), tx, ty)
+                        _paste(im, _render(board_map[digits[1]], w1, dh), tx + w0 + gap, ty)
+                    sh = max(9, int(round(cell_sz * 0.22)))
+                    margin = 1 if cell_sz <= 50 else 2
+                    specs_s = [
+                        (
+                            ch,
+                            max(5, int(sh * (0.60 if ch == "1" else (1.05 if ch in ("M", "W") else 0.85)))),
+                        )
+                        for ch in sub_txt
+                    ]
+                    sgap = max(1, int(sh * 0.14))
+                    total_sw = sum(w for _, w in specs_s) + max(0, len(specs_s) - 1) * sgap
+                    sx = ox + cell_sz - margin - total_sw
+                    sy = oy + cell_sz - margin - sh
+                    for ch, gw in specs_s:
+                        _paste(im, _render(_sub_tmpl(ch), gw, sh), sx, sy)
+                        sx += gw + sgap
+                    _draw_sup(im, ox, oy, cell_sz, sup)
+
+                _draw_2row_wall(0, ("1",), ("1", "1"), "?", bright=1.0)
+                _draw_2row_wall(1, ("1",), ("1", "2"), "±", bright=1.0)
+                _draw_2row_wall(2, ("1",), ("2", "3"), "±", bright=1.0)
+                _draw_2row_wall(3, ("1",), ("1", "1"), "?", bright=0.58)
+                _draw_2row_wall(4, ("1", "1"), ("2",), "?", bright=1.0)
+                _draw_2row_wall(5, ("1", "1"), ("1", "1"), "?", bright=1.0)
+                _draw_annotated(6, ("2",), "2D", "?")
+                _draw_annotated(7, ("2",), "1P", "?")
+                _draw_annotated(8, ("1", "2"), "1W", "?")
+
+                ox9, oy9 = 1 + 9 * cell_sz, 1
+                qh = max(18, int(round(cell_sz * 0.48)))
+                qw = max(10, int(round(qh * board_map["?"].aspect)))
+                _paste(
+                    im,
+                    _render(board_map["?"], qw, qh, scale=0.65),
+                    ox9 + (cell_sz - qw) // 2,
+                    oy9 + (cell_sz - qh) // 2,
+                )
+
+                geom = GridGeometry(
+                    rows=1,
+                    cols=ncols,
+                    x_lines=[1 + ci * cell_sz for ci in range(ncols + 1)],
+                    y_lines=[1, 1 + cell_sz],
+                )
+                board = classify_board(
+                    im,
+                    geom,
+                    has_coloring=True,
+                    rules=[RuleId.R2L, RuleId.R2HASH, RuleId.HASH],
+                )
+
+                expected_walls = [
+                    (0, (1, 1, 1), False),
+                    (1, (1, 1, 2), True),
+                    (2, (1, 2, 3), True),
+                    (3, (1, 1, 1), False),
+                    (4, (1, 1, 2), False),
+                    (5, (1, 1, 1, 1), False),
+                    (8, (1, 2), False),
+                ]
+                for ci, exp_wt, exp_lm in expected_walls:
+                    cell = board.cell(0, ci)
+                    self.assertEqual(cell.state, CellState.CLUE, f"cell_sz={cell_sz} col={ci} raw={cell.raw_text!r}")
+                    self.assertEqual(cell.cell_rule, RuleId.W, f"cell_sz={cell_sz} col={ci} raw={cell.raw_text!r}")
+                    self.assertEqual(cell.wall_lengths, exp_wt, f"cell_sz={cell_sz} col={ci}")
+                    self.assertEqual(cell.liar_marked, exp_lm, f"cell_sz={cell_sz} col={ci}")
+
+                c6 = board.cell(0, 6)
+                self.assertEqual((c6.state, c6.cell_rule, c6.clue_value), (CellState.CLUE, RuleId.R2D, 2))
+                c7 = board.cell(0, 7)
+                self.assertEqual((c7.state, c7.cell_rule, c7.clue_value), (CellState.CLUE, RuleId.P, 2))
+                c9 = board.cell(0, 9)
+                self.assertEqual(c9.state, CellState.HIDDEN_CLUE)
+
+        # Also verify unannotated 1-over-2 encrypted Wall (`A / B C`) in `[2E][1#][2#]`.
+        cell_sz = 64
+        im_e = Image.new("RGB", (cell_sz + 2, cell_sz + 2), (0, 0, 0))
+        draw_e = ImageDraw.Draw(im_e)
+        draw_e.rectangle([1, 1, cell_sz, cell_sz], fill=(78, 78, 78))
+        draw_e.rectangle([1, 1, cell_sz + 1, cell_sz + 1], outline=(230, 230, 230), width=1)
+        dh = int(round(cell_sz * 0.36))
+        dw = int(round(cell_sz * 0.25))
+        gap = int(round(cell_sz * 0.16))
+        _paste(
+            im_e,
+            _render(letter_map["A"], dw, dh),
+            1 + (cell_sz - dw) // 2,
+            1 + int(round(cell_sz * 0.09)),
+        )
+        bx = 1 + (cell_sz - (2 * dw + gap)) // 2
+        by = 1 + int(round(cell_sz * 0.51))
+        _paste(im_e, _render(letter_map["B"], dw, dh), bx, by)
+        _paste(im_e, _render(letter_map["C"], dw, dh), bx + dw + gap, by)
+        geom_e = GridGeometry(rows=1, cols=1, x_lines=[1, 1 + cell_sz], y_lines=[1, 1 + cell_sz])
+        board_e = classify_board(
+            im_e, geom_e, has_coloring=True, rules=[RuleId.R2E, RuleId.HASH, RuleId.R2HASH], max_letters=8
+        )
+        ce = board_e.cell(0, 0)
+        self.assertEqual(ce.state, CellState.CLUE)
+        self.assertEqual(ce.cell_rule, RuleId.W)
+        self.assertEqual(ce.wall_tokens, ("A", "B", "C"))
+
+    def test_solver_2l_1hash_2hash_puzzle_603_regression(self) -> None:
+        """Exact initial board regression for `[2L][1#][2#][@c]5x10-10-603` with `1 1 1_W` at (1, 2)."""
+        cells = [
+            [
+                Cell(row=r, col=c, state=CellState.UNREVEALED, colored=((r + c) % 2 == 1))
+                for c in range(5)
+            ]
+            for r in range(5)
+        ]
+        cells[0][3] = Cell(row=0, col=3, state=CellState.HIDDEN_CLUE, raw_text="?", colored=True)
+        cells[0][4] = Cell(
+            row=0, col=4, state=CellState.CLUE, clue_value=1, cell_rule=RuleId.R2M, cell_rules=(RuleId.R2M,), colored=False
+        )
+        cells[1][2] = Cell(
+            row=1,
+            col=2,
+            state=CellState.CLUE,
+            wall_lengths=(1, 1, 1),
+            cell_rule=RuleId.W,
+            cell_rules=(RuleId.W,),
+            raw_text="1 1 1?_W",
+            colored=True,
+        )
+        cells[1][3] = Cell(
+            row=1, col=3, state=CellState.CLUE, clue_value=2, cell_rule=RuleId.R2D, cell_rules=(RuleId.R2D,), colored=False
+        )
+        cells[1][4] = Cell(
+            row=1, col=4, state=CellState.CLUE, clue_value=2, cell_rule=RuleId.V, cell_rules=(RuleId.V,), colored=True
+        )
+        cells[3][0] = Cell(row=3, col=0, state=CellState.HIDDEN_CLUE, raw_text="?", colored=True)
+        cells[3][3] = Cell(
+            row=3, col=3, state=CellState.CLUE, clue_value=2, cell_rule=RuleId.P, cell_rules=(RuleId.P,), colored=False
+        )
+        cells[4][0] = Cell(
+            row=4, col=0, state=CellState.CLUE, product_sq=9, cell_rule=RuleId.R2P, cell_rules=(RuleId.R2P,), colored=False
+        )
+        cells[4][4] = Cell(
+            row=4, col=4, state=CellState.CLUE, clue_value=2, cell_rule=RuleId.R2M, cell_rules=(RuleId.R2M,), colored=False
+        )
+        sec_cells = [
+            [Cell(row=r, col=c, state=CellState.SECONDARY_UNDECIDED) for c in range(5)]
+            for r in range(5)
+        ]
+        sec_cells[0][3] = Cell(row=0, col=3, state=CellState.SECONDARY_REJECTED)
+        sec_cells[3][0] = Cell(row=3, col=0, state=CellState.SECONDARY_REJECTED)
+
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=HudInfo(
+                total_mines=10,
+                remaining_mines=10,
+                remaining_cells=16,
+                rules=[RuleId.R2L, RuleId.R2HASH, RuleId.HASH],
+                puzzle_id="[2L][1#][2#][@c]5x10-10-603",
+                has_coloring=True,
+                grid_spec=(5, 10),
+            ),
+            board=Board(rows=5, cols=5, cells=cells, is_checkerboard=True),
+            secondary_board=Board(rows=5, cols=5, cells=sec_cells),
+        )
+        moves = self.engine.find_forced_moves(gs)
+        got = {(m.board_target, m.action, m.row, m.col) for m in moves}
+        # Key forced deductions directly enabled by the 1 1 1_W clue at (1, 2)
+        self.assertIn(("primary", Action.REVEAL, 0, 1), got)
+        self.assertIn(("primary", Action.REVEAL, 2, 2), got)
+        self.assertIn(("primary", Action.FLAG, 0, 2), got)
+        self.assertIn(("primary", Action.FLAG, 2, 3), got)
+        self.assertIn(("secondary", Action.SECONDARY_LOCK, 0, 4), got)
+        self.assertIn(("secondary", Action.SECONDARY_LOCK, 1, 3), got)
+        self.assertIn(("secondary", Action.SECONDARY_REJECT, 1, 2), got)
+
 
 if __name__ == "__main__":
     unittest.main()

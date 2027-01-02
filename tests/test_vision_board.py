@@ -1106,6 +1106,92 @@ class TestVisionBoard(unittest.TestCase):
         sec_b = classify_secondary_board(im, grid, rules=[RuleId.E, RuleId.R2E])
         self.assertEqual(sec_b.cipher_row_offset, 1)
 
+    def test_2p_square_free_validation_and_flush_border_radicals(self) -> None:
+        """Regression for [2G][2P]7x7-16-508: reject unsimplified radicals (e.g. `3√16`) and read border-flush `3√10`/`6√2`."""
+        from PIL import ImageDraw
+
+        from mv_solver.models import CellState, GridGeometry, RuleId
+        from mv_solver.vision.cell_classifier import (
+            _achievable_product_squares,
+            _parse_2p_string,
+            _parse_encrypted_2p_string,
+            classify_board,
+        )
+        from mv_solver.vision.glyphs import get_glyph_bank
+
+        ach7 = _achievable_product_squares(7, 7)
+
+        # Unsimplified / non-square-free radicands and non-canonical prefixes must be rejected
+        for bad in ("3√16", "√4", "√8", "√9", "√12", "2√8", "3√12", "1√2", "0√2", "02", "2√05"):
+            self.assertIsNone(_parse_2p_string(bad, ach7, allow_liar_offset=False), bad)
+        for bad_liar in ("1+3√16", "3√16-1", "1+√8", "√12-1", "1+1√2"):
+            self.assertIsNone(_parse_2p_string(bad_liar, ach7, allow_liar_offset=True), bad_liar)
+
+        # Valid simplified square-free [2P] and [2L][2P] expressions must be accepted
+        self.assertEqual(_parse_2p_string("3√10", ach7), (90, 0))
+        self.assertEqual(_parse_2p_string("6√2", ach7), (72, 0))
+        self.assertEqual(_parse_2p_string("√10", ach7), (10, 0))
+        self.assertEqual(_parse_2p_string("1+3√10", ach7, allow_liar_offset=True), (90, 1))
+        self.assertEqual(_parse_2p_string("3√10-1", ach7, allow_liar_offset=True), (90, -1))
+        self.assertEqual(_parse_2p_string("0", ach7, allow_liar_offset=True), (0, 0))
+
+        # [2E][2P]: unencrypted multi-digit radicands (>= max_letters) must be square-free,
+        # while single-digit cipher-alphabet radicands (< max_letters) still allow √4
+        self.assertIsNone(_parse_encrypted_2p_string("3√16", ach7, max_letters=7))
+        self.assertEqual(_parse_encrypted_2p_string("3√10", ach7, max_letters=7), (90, ("3", "10")))
+        self.assertEqual(_parse_encrypted_2p_string("√4", ach7, max_letters=7), (4, ("1", "4")))
+
+        # Synthetic 7x7 board with narrow 44px cells and asymmetric borders matching 1024x586:
+        # (0, 3) has `3√10` flush right up to the right border (0px margin), and (0, 4) has
+        # `6√2` next to a 2px-wide left border.
+        bank = get_glyph_bank()
+        bmap = {t.char: t for t in bank.board}
+
+        def _paste_glyph(dst: Image.Image, ch: str, x: int, y: int, w: int, h: int, lum: int = 250) -> None:
+            raw = bytes(min(255, max(0, int(round(v * lum)))) for v in bmap[ch].norm_vec)
+            g_im = Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+            dst.paste(Image.merge("RGB", (g_im, g_im, g_im)), (x, y))
+
+        xs = [20 + c * 44 for c in range(8)]
+        ys = [20 + r * 44 for r in range(8)]
+        im = Image.new("RGB", (xs[-1] + 20, ys[-1] + 20), (0, 0, 0))
+        draw = ImageDraw.Draw(im)
+        for x in xs:
+            draw.line([(x, ys[0]), (x, ys[-1])], fill=(255, 255, 255), width=2)
+        for y in ys:
+            draw.line([(xs[0], y), (xs[-1], y)], fill=(255, 255, 255), width=2)
+
+        # (0, 3): `3√10` spanning almost the entire interior right up to xs[4] - 1
+        x3, y0 = xs[3], ys[0]
+        _paste_glyph(im, "3", x3 + 2, y0 + 16, 8, 12)
+        _paste_glyph(im, "√", x3 + 12, y0 + 15, 10, 13)
+        _paste_glyph(im, "1", x3 + 24, y0 + 16, 5, 12)
+        _paste_glyph(im, "0", x3 + 31, y0 + 16, 11, 12)
+
+        # (0, 4): `6√2` next to a thicker 3px left border inside the cell
+        x4 = xs[4]
+        draw.line([(x4 + 1, ys[0]), (x4 + 1, ys[-1])], fill=(235, 235, 235), width=1)
+        draw.line([(x4 + 2, ys[0]), (x4 + 2, ys[-1])], fill=(90, 90, 90), width=1)
+        _paste_glyph(im, "6", x4 + 4, y0 + 14, 11, 16)
+        _paste_glyph(im, "√", x4 + 17, y0 + 13, 11, 17)
+        _paste_glyph(im, "2", x4 + 30, y0 + 14, 11, 16)
+
+        # (1, 5): dimmed `√10`
+        x5, y1 = xs[5], ys[1]
+        _paste_glyph(im, "√", x5 + 3, y1 + 14, 11, 16, lum=145)
+        _paste_glyph(im, "1", x5 + 16, y1 + 15, 7, 15, lum=145)
+        _paste_glyph(im, "0", x5 + 26, y1 + 15, 12, 15, lum=145)
+
+        grid = GridGeometry(rows=7, cols=7, x_lines=xs, y_lines=ys)
+        board = classify_board(im, grid, has_coloring=False, rules=[RuleId.R2G, RuleId.R2P])
+        self.assertEqual(board.count_state(CellState.UNKNOWN), 0)
+        self.assertEqual((board.cell(0, 3).product_sq, board.cell(0, 3).raw_text), (90, "3√10"))
+        self.assertEqual((board.cell(0, 4).product_sq, board.cell(0, 4).raw_text), (72, "6√2"))
+        self.assertEqual((board.cell(1, 5).product_sq, board.cell(1, 5).raw_text), (10, "√10"))
+        self.assertTrue(board.cell(1, 5).dimmed)
+
 
 if __name__ == "__main__":
     unittest.main()

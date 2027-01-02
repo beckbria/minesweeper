@@ -104,6 +104,18 @@ def _recognize_plus_minus_token(glyph: Image.Image, line_h: int) -> str:
     return ""
 
 
+def _is_square_free(n: int) -> bool:
+    """Return True iff `n >= 1` has no prime factor squared dividing it."""
+    if n < 1:
+        return False
+    d = 2
+    while d * d <= n:
+        if n % (d * d) == 0:
+            return False
+        d += 1
+    return True
+
+
 def _parse_2p_string(
     s: str,
     achievable: set[int],
@@ -114,6 +126,8 @@ def _parse_2p_string(
     if not s:
         return None
     if s.isdigit():
+        if len(s) > 1 and s[0] == "0":
+            return None
         a = int(s)
         if allow_liar_offset:
             if (
@@ -128,9 +142,12 @@ def _parse_2p_string(
 
     m = _RADICAL_RE.match(s)
     if m:
-        a = int(m.group(1)) if m.group(1) else 1
-        b = int(m.group(2))
-        if a >= 1 and b >= 2:
+        coeff_str, rad_str = m.group(1), m.group(2)
+        if (coeff_str and coeff_str[0] == "0") or rad_str[0] == "0":
+            return None
+        a = int(coeff_str) if coeff_str else 1
+        b = int(rad_str)
+        if (not coeff_str or a >= 2) and b >= 2 and _is_square_free(b):
             psq = a * a * b
             if psq in achievable:
                 return (psq, 0)
@@ -140,21 +157,35 @@ def _parse_2p_string(
         mp = _OFFSET_RADICAL_PREFIX_RE.match(s)
         if mp:
             off = int(mp.group(1))
-            a = int(mp.group(2)) if mp.group(2) else 1
-            b = int(mp.group(3))
-            if off in (-1, 1) and a >= 1 and b >= 2:
-                psq = a * a * b
-                if psq in achievable and math.isqrt(psq) ** 2 != psq:
-                    return (psq, off)
+            coeff_str, rad_str = mp.group(2), mp.group(3)
+            if not ((coeff_str and coeff_str[0] == "0") or rad_str[0] == "0"):
+                a = int(coeff_str) if coeff_str else 1
+                b = int(rad_str)
+                if (
+                    off in (-1, 1)
+                    and (not coeff_str or a >= 2)
+                    and b >= 2
+                    and _is_square_free(b)
+                ):
+                    psq = a * a * b
+                    if psq in achievable:
+                        return (psq, off)
         ms = _OFFSET_RADICAL_SUFFIX_RE.match(s)
         if ms:
-            a = int(ms.group(1)) if ms.group(1) else 1
-            b = int(ms.group(2))
+            coeff_str, rad_str = ms.group(1), ms.group(2)
             off = int(ms.group(3))
-            if off in (-1, 1) and a >= 1 and b >= 2:
-                psq = a * a * b
-                if psq in achievable and math.isqrt(psq) ** 2 != psq:
-                    return (psq, off)
+            if not ((coeff_str and coeff_str[0] == "0") or rad_str[0] == "0"):
+                a = int(coeff_str) if coeff_str else 1
+                b = int(rad_str)
+                if (
+                    off in (-1, 1)
+                    and (not coeff_str or a >= 2)
+                    and b >= 2
+                    and _is_square_free(b)
+                ):
+                    psq = a * a * b
+                    if psq in achievable:
+                        return (psq, off)
     return None
 
 
@@ -205,12 +236,15 @@ def _parse_encrypted_2p_string(
     else:
         return None
 
-    # Parse radicand `b` (MV2 [2E][2P] can display unsimplified radicals such as √D with D=4 -> √4 = 2)
+    # Parse radicand `b` (MV2 [2E][2P] can display unsimplified radicals such as √D with D=4 -> √4 = 2;
+    # unencrypted radicands outside the cipher alphabet `>= max_letters` are always square-free).
     if right.isdigit():
         if len(right) > 1 and right[0] == "0":
             return None
         b = int(right)
         if b < (1 if left == "" else 2):
+            return None
+        if b >= max_letters and not _is_square_free(b):
             return None
         rad_tok = right
         b_cands = [b]
@@ -248,18 +282,36 @@ def _tokenize_2p_line(
     max_boxes: int,
     allow_encrypted: bool = False,
     max_letters: int = 8,
-) -> str | None:
+) -> tuple[str, float, float] | None:
+    xbounds = _row_fg_x_bounds(line_im, thresh=55)
+    if xbounds is None:
+        return None
+    fg_x0, fg_x1 = xbounds
     boxes = segment_text_line(line_im, thresh=55, do_strip=False, split_thresh=split_th)
     if not (1 <= len(boxes) <= max_boxes):
         return None
     line_h = max(b[3] - b[1] for b in boxes)
+    # Guard against a high split_th dropping an entire dim/thin glyph at an edge or interior.
+    edge_tol = max(3, int(line_h * 0.25))
+    if boxes[0][0] > fg_x0 + edge_tol or boxes[-1][2] < fg_x1 - edge_tol:
+        return None
+    min_drop_w = max(3, int(line_h * 0.16))
+    lh = line_im.size[1]
+    for i in range(len(boxes) - 1):
+        gx0, gx1 = boxes[i][2], boxes[i + 1][0]
+        if gx1 - gx0 >= min_drop_w:
+            gap_bounds = _row_fg_x_bounds(line_im.crop((gx0, 0, gx1, lh)), thresh=85)
+            if gap_bounds is not None and (gap_bounds[1] - gap_bounds[0]) >= min_drop_w:
+                return None
     chars: list[str] = []
+    scores: list[float] = []
     for box in boxes:
         crop = line_im.crop(box)
         if allow_liar_offset:
             op = _recognize_plus_minus_token(crop, line_h)
             if op:
                 chars.append(op)
+                scores.append(0.85)
                 continue
         if allow_encrypted:
             ch_b, sc_b = recognize_board_encrypted_glyph(
@@ -275,7 +327,8 @@ def _tokenize_2p_line(
         if not ch_b or sc_b <= 0.32:
             return None
         chars.append(ch_b)
-    return "".join(chars)
+        scores.append(sc_b)
+    return "".join(chars), min(scores), sum(scores) / len(scores)
 
 
 def _parse_encrypted_2p_expression(
@@ -284,8 +337,9 @@ def _parse_encrypted_2p_expression(
     max_letters: int,
 ) -> tuple[int | None, tuple[str, str], str] | None:
     """Parse a [2E][2P] clue crop into `(product_sq_or_None, product_tokens, text)`."""
+    best: tuple[tuple[float, float], tuple[int | None, tuple[str, str], str]] | None = None
     for split_th in (65, 95, 120, 145, 170):
-        s = _tokenize_2p_line(
+        tok = _tokenize_2p_line(
             fg_img,
             split_th,
             allow_liar_offset=False,
@@ -293,13 +347,16 @@ def _parse_encrypted_2p_expression(
             allow_encrypted=True,
             max_letters=max_letters,
         )
-        if s is None:
+        if tok is None:
             continue
+        s, min_sc, mean_sc = tok
         parsed = _parse_encrypted_2p_string(s, achievable, max_letters=max_letters)
         if parsed is not None:
-            psq, ptoks = parsed
-            return (psq, ptoks, s)
-    return None
+            key = (min_sc, mean_sc)
+            if best is None or key > best[0]:
+                psq, ptoks = parsed
+                best = (key, (psq, ptoks, s))
+    return best[1] if best is not None else None
 
 
 def _parse_2p_expression(
@@ -310,15 +367,21 @@ def _parse_2p_expression(
 ) -> tuple[int, int, str] | None:
     """Parse a [2P] or [2L][2P] clue crop into `(product_sq, product_offset, text)`."""
     max_boxes = 6 if allow_liar_offset else 4
+    best: tuple[tuple[float, float], tuple[int, int, str]] | None = None
     for split_th in (65, 95, 120, 145, 170):
-        s = _tokenize_2p_line(
+        tok = _tokenize_2p_line(
             fg_img, split_th, allow_liar_offset=allow_liar_offset, max_boxes=max_boxes
         )
-        if s is None:
+        if tok is None:
             continue
+        s, min_sc, mean_sc = tok
         parsed = _parse_2p_string(s, achievable, allow_liar_offset=allow_liar_offset)
         if parsed is not None:
-            return (parsed[0], parsed[1], s)
+            key = (min_sc, mean_sc)
+            if best is None or key > best[0]:
+                best = (key, (parsed[0], parsed[1], s))
+    if best is not None:
+        return best[1]
 
     if allow_liar_offset:
         fw, fh = fg_img.size
@@ -328,24 +391,31 @@ def _parse_2p_expression(
         if len(row_spans) == 2:
             top_im = fg_img.crop((0, row_spans[0][0], fw, row_spans[0][1]))
             bot_im = fg_img.crop((0, row_spans[1][0], fw, row_spans[1][1]))
+            best2: tuple[tuple[float, float], tuple[int, int, str]] | None = None
             for st_top in (65, 95, 120, 145):
-                s_top = _tokenize_2p_line(
+                tok_top = _tokenize_2p_line(
                     top_im, st_top, allow_liar_offset=True, max_boxes=4
                 )
-                if s_top is None:
+                if tok_top is None:
                     continue
+                s_top, min_top, mean_top = tok_top
                 for st_bot in (65, 95, 120, 145):
-                    s_bot = _tokenize_2p_line(
+                    tok_bot = _tokenize_2p_line(
                         bot_im, st_bot, allow_liar_offset=True, max_boxes=4
                     )
-                    if s_bot is None:
+                    if tok_bot is None:
                         continue
+                    s_bot, min_bot, mean_bot = tok_bot
                     comb = s_top + s_bot
                     parsed = _parse_2p_string(
                         comb, achievable, allow_liar_offset=True
                     )
                     if parsed is not None:
-                        return (parsed[0], parsed[1], comb)
+                        key2 = (min(min_top, min_bot), 0.5 * (mean_top + mean_bot))
+                        if best2 is None or key2 > best2[0]:
+                            best2 = (key2, (parsed[0], parsed[1], comb))
+            if best2 is not None:
+                return best2[1]
     return None
 
 
@@ -1811,6 +1881,47 @@ def _measure_hash_right_bottom_pad(rgb_im: Image.Image, rect: Rect) -> tuple[int
     return pad_right, pad_bottom
 
 
+def _measure_cell_lr_pad(rgb_im: Image.Image, rect: Rect) -> tuple[int, int]:
+    """Measure exact left/right grid-border thickness so wide [2P] clues aren't clipped."""
+    w, h = rect.w, rect.h
+    max_p = max(3, int(w * 0.08))
+    if w <= 2 * max_p + 6 or h <= 10:
+        fallback = max(2, int(w * 0.04))
+        return fallback, fallback
+    gray = rgb_im.crop((rect.x, rect.y, rect.x + w, rect.y + h)).convert("L")
+    y0 = max(2, int(h * 0.12))
+    y1 = min(h - 2, int(h * 0.88))
+    if y1 - y0 < 4:
+        fallback = max(2, int(w * 0.04))
+        return fallback, fallback
+
+    strip = max(2, int(h * 0.12))
+    bg_ys = list(range(y0, min(y1, y0 + strip))) + list(range(max(y0, y1 - strip), y1))
+    bg_samples = sorted(
+        gray.getpixel((x, y))
+        for y in bg_ys
+        for x in range(max_p, w - max_p)
+    )
+    bg = bg_samples[len(bg_samples) // 4] if bg_samples else 0
+
+    pad_left = max_p
+    for x in range(0, max_p + 1):
+        vals = sorted(gray.getpixel((x, y)) for y in range(y0, y1))
+        if vals[len(vals) // 6] <= bg + 20:
+            pad_left = x
+            break
+
+    pad_right = max_p
+    for p in range(0, max_p + 1):
+        x = w - 1 - p
+        vals = sorted(gray.getpixel((x, y)) for y in range(y0, y1))
+        if vals[len(vals) // 6] <= bg + 20:
+            pad_right = p
+            break
+
+    return pad_left, pad_right
+
+
 def _classify_cell(
     rgb_im: Image.Image,
     grid: GridGeometry,
@@ -1862,10 +1973,10 @@ def _classify_cell(
         pad_left = pad_right = max(3, int(rect.w * 0.05))
         pad_y = max(3, int(rect.h * 0.05))
     elif is_2p and is_2l:
-        pad_left = pad_right = max(2, int(rect.w * 0.04))
+        pad_left, pad_right = _measure_cell_lr_pad(rgb_im, rect)
         pad_y = max(2, int(rect.h * 0.06))
     elif is_2p:
-        pad_left = pad_right = max(2, int(rect.w * 0.04))
+        pad_left, pad_right = _measure_cell_lr_pad(rgb_im, rect)
         pad_y = max(2, int(rect.h * 0.08))
     elif is_2l or (is_2x and is_2e):
         pad_left = pad_right = max(2, int(rect.w * 0.06))
@@ -1880,9 +1991,12 @@ def _classify_cell(
         pad_y = max(2, int(rect.h * 0.11))
     # At lower resolutions (e.g. 1280x720), small fractional padding can touch the
     # anti-aliased grid border line; ensure at least 3px inset when cell is wide enough.
+    # For [2P], left/right borders were already measured exactly above so wide 4-char
+    # clues (e.g. `3√10`, `6√2`) are never clipped on the edges.
     if not (is_hash or is_2hash) and (is_2p or is_2l or (is_2x and is_2e)) and rect.w >= 40:
-        pad_left = max(pad_left, 3)
-        pad_right = max(pad_right, 3)
+        if not is_2p:
+            pad_left = max(pad_left, 3)
+            pad_right = max(pad_right, 3)
         pad_y = max(pad_y, 3)
     if pad_top is None:
         pad_top = pad_y

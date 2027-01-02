@@ -831,7 +831,7 @@ class TestFullautoMock(unittest.TestCase):
         )
         self.assertEqual(
             backend.nav_clicks,
-            ["nav1_ll_mixed", "nav3_grid", "nav4_unswitchable", "nav5_unlocked"],
+            ["nav1_ll_mixed", "nav3_grid", "nav5_unlocked", "nav4_unswitchable"],
         )
         self.assertNotIn("nav2_yellow", backend.nav_clicks)
         self.assertNotIn("nav6_locked", backend.nav_clicks)
@@ -983,7 +983,7 @@ class TestFullautoMock(unittest.TestCase):
             if s.status == MenuEntryStatus.ELIGIBLE and not s.selected
         )
         grid_nav_idxs = [i for i, s in enumerate(menu_initial.nav_sections) if s.is_grid_nav]
-        self.assertEqual(grid_nav_idxs, [6, 7, 8, 9, 10, 12])
+        self.assertEqual(grid_nav_idxs, [4, 5, 6, 7, 10, 11])
 
         def _recolor_nav_sidebar(base_im: Image.Image, selected_idx: int) -> Image.Image:
             out = base_im.copy()
@@ -1063,7 +1063,7 @@ class TestFullautoMock(unittest.TestCase):
 
         self.assertEqual(res.outcome, "FULLAUTO_DONE")
         self.assertTrue(backend.switched_to_done)
-        # Start (0) -> first_unsolved_nav (1) -> all 6 numeric grid sections (6, 7, 8, 9, 10, 12)
+        # Start (0) -> first_unsolved_nav (1) -> all 6 numeric grid sections in column-major order (4, 5, 6, 7, 10, 11)
         expected_clicks = [first_unsolved_idx, *grid_nav_idxs]
         self.assertEqual(len(backend.clicks), len(expected_clicks))
         for step_i, (click, idx) in enumerate(zip(backend.clicks, expected_clicks)):
@@ -1257,7 +1257,7 @@ class TestFullautoMock(unittest.TestCase):
         self.assertEqual(m_grid.kind, MenuScreenKind.GRID)
         self.assertEqual(
             [i for i, s in enumerate(m_l0.nav_sections) if s.is_grid_nav],
-            [8, 9, 10, 12, 13],
+            [5, 6, 7, 8, 12],
         )
 
         # Helper to mark all menu entries yellow except a specified set of indices
@@ -1326,20 +1326,20 @@ class TestFullautoMock(unittest.TestCase):
             if e.status == MenuEntryStatus.ELIGIBLE and e.is_hashtag
         )
 
-        # In sidebar: mark all non-locked sections yellow EXCEPT idx 5 (&') and idx 8 (5);
-        # idx 6 (&'!) is yellow + has_optional_levels and idx 9 (5+) is yellow + is_grid_nav
-        # so Phase 2 must verify BOTH of them (catching leftover darker-grey levels even when yellow).
-        yellow_nav = {0, 1, 2, 3, 4, 6, 7, 9, 10, 12, 13}
+        # In sidebar (column-major): mark all non-locked sections yellow EXCEPT idx 3 (&') and idx 5 (5);
+        # idx 10 (&'!) is yellow + has_optional_levels and idx 12 (5+) is yellow + is_grid_nav
+        # so Phase 2 must verify BOTH of them (in column-major order: 6, 7, 8, &'!=10, 5+=12).
+        yellow_nav = {0, 1, 2, 4, 6, 7, 8, 9, 10, 11, 12}
 
         pages_base = {
             0: (mv2_l0, m_l0.entries, m_l0.nav_sections, {l0_idx}),
-            5: (mv2_l2, m_l2.entries, m_l2.nav_sections, {l2_dim_idx, l2_bright_after_dim_idx}),
-            6: (mv2_l2, m_l2.entries, m_l2.nav_sections, {l2_dim_idx}),
-            8: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_pri_idx, grid_sec_idx}),
-            9: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_sec_idx}),
-            10: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
-            12: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
-            13: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
+            3: (mv2_l2, m_l2.entries, m_l2.nav_sections, {l2_dim_idx, l2_bright_after_dim_idx}),
+            5: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_pri_idx, grid_sec_idx}),
+            6: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
+            7: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
+            8: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
+            10: (mv2_l2, m_l2.entries, m_l2.nav_sections, {l2_dim_idx}),
+            12: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_sec_idx}),
         }
 
         class _Mv2FullautoBackend:
@@ -1409,8 +1409,8 @@ class TestFullautoMock(unittest.TestCase):
             )
 
         self.assertEqual(res.outcome, "FULLAUTO_DONE")
-        # Visited: start (0) -> eligible (&'=5, 5=8) -> Phase 2 verification (&'!=6, 5+=9, 6=10, 7=12, 8=13)
-        self.assertEqual(backend.nav_visited, [0, 5, 8, 6, 9, 10, 12, 13])
+        # Visited (column-major): start (0) -> eligible (&'=3, 5=5) -> Phase 2 verification (6, 7, 8, &'!=10, 5+=12)
+        self.assertEqual(backend.nav_visited, [0, 3, 5, 6, 7, 8, 10, 12])
         # Solved entries in expected order:
         # - mv2-levels0 entry
         # - mv2-levels2 earlier darker-grey entry before lower white entry (row-major, not skipped!)
@@ -1421,12 +1421,12 @@ class TestFullautoMock(unittest.TestCase):
             backend.clicked_entries,
             [
                 (0, l0_idx),
-                (5, l2_dim_idx),
-                (5, l2_bright_after_dim_idx),
-                (8, grid_pri_idx),
-                (8, grid_sec_idx),
-                (6, l2_dim_idx),
-                (9, grid_sec_idx),
+                (3, l2_dim_idx),
+                (3, l2_bright_after_dim_idx),
+                (5, grid_pri_idx),
+                (5, grid_sec_idx),
+                (10, l2_dim_idx),
+                (12, grid_sec_idx),
             ],
         )
         self.assertEqual(res.sections_completed, 7)
@@ -1447,9 +1447,11 @@ class TestFullautoMock(unittest.TestCase):
         m_l2 = detect_menu(mv2_l2)
         m_grid = detect_menu(mv2_grid)
         self.assertEqual(len(m_l1.nav_sections), 18)
-        # 4 distinct columns in mv2-levels1 sidebar:
-        # idx 1 = col 2 (Flag_1, selected), idx 2 = col 3 (Flag_1!),
-        # idx 7 = col 1 (&'!), idx 9 = col 0 (5), idx 10 = col 2 (5+)
+        # 4 distinct columns in mv2-levels1 sidebar (column-major):
+        # col 0: 0..8 (flag, !, +', &', ?, 5, 6, 7, 8)
+        # col 1: 9..10 (!!, &'!)
+        # col 2: 11..15 (Flag_1 [selected], 5+, 6+, 7+, 8+)
+        # col 3: 16..17 (Flag_1!, 5+!)
 
         # Paint the 4-column sidebar from mv2-levels1 onto every test page so all 4 columns stay visible
         sidebar_x0 = min(s.rect.x for s in m_l1.nav_sections) - 8
@@ -1510,30 +1512,30 @@ class TestFullautoMock(unittest.TestCase):
         grid_elig = next(i for i, e in enumerate(m_grid.entries) if e.status == MenuEntryStatus.ELIGIBLE)
 
         # Leave one eligible section in each of the 4 columns:
-        # start at idx 1 (col 2: Flag_1) -> idx 2 (col 3: Flag_1!) -> idx 7 (col 1: &'!) -> idx 9 (col 0: 5)
-        # Plus Phase 2 verifies yellow optional/grid navs: idx 6 (&'), 10 (col 2: 5+), 12 (6), 14 (7), 16 (8)
-        yellow_nav = {0, 1, 3, 4, 5, 6, 8, 10, 12, 14, 16}
+        # start at idx 11 (col 2: Flag_1) -> idx 5 (col 0: 5) -> idx 10 (col 1: &'!) -> idx 16 (col 3: Flag_1!)
+        # Plus Phase 2 verifies yellow optional/grid navs column-by-column: idx 3 (&'), 6 (6), 7 (7), 8 (8), 12 (col 2: 5+)
+        yellow_nav = {0, 1, 2, 3, 4, 6, 7, 8, 9, 11, 12}
 
         l2_4c = _with_4col_sidebar(mv2_l2)
         grid_4c = _with_4col_sidebar(mv2_grid)
         pages = {
-            1: (mv2_l1, m_l1.entries, {l1_elig}),
-            2: (mv2_l1, m_l1.entries, {l1_elig}),
-            6: (l2_4c, m_l2.entries, set()),
-            7: (l2_4c, m_l2.entries, {l2_elig}),
-            9: (grid_4c, m_grid.entries, {grid_elig}),
-            10: (grid_4c, m_grid.entries, set()),
+            3: (l2_4c, m_l2.entries, set()),
+            5: (grid_4c, m_grid.entries, {grid_elig}),
+            6: (grid_4c, m_grid.entries, set()),
+            7: (grid_4c, m_grid.entries, set()),
+            8: (grid_4c, m_grid.entries, set()),
+            10: (l2_4c, m_l2.entries, {l2_elig}),
+            11: (mv2_l1, m_l1.entries, {l1_elig}),
             12: (grid_4c, m_grid.entries, set()),
-            14: (grid_4c, m_grid.entries, set()),
-            16: (grid_4c, m_grid.entries, set()),
+            16: (mv2_l1, m_l1.entries, {l1_elig}),
         }
 
         class _FourColBackend:
             def __init__(self) -> None:
-                self.current_nav = 1
+                self.current_nav = 11
                 self.phase = "menu"
                 self.remaining = {k: set(v[2]) for k, v in pages.items()}
-                self.nav_visited = [1]
+                self.nav_visited = [11]
                 self.clicked_entries: list[tuple[int, int]] = []
                 self._cache: dict[tuple[int, frozenset[int]], Image.Image] = {}
 
@@ -1593,14 +1595,103 @@ class TestFullautoMock(unittest.TestCase):
             )
 
         self.assertEqual(res.outcome, "FULLAUTO_DONE")
-        # Navigated across all 4 columns: col 2 (1) -> col 3 (2) -> col 1 (7) -> col 0 (9) -> Phase 2 verification (6, 10, 12, 14, 16)
-        self.assertEqual(backend.nav_visited, [1, 2, 7, 9, 6, 10, 12, 14, 16])
+        # Navigated column-by-column across all 4 columns:
+        # start col 2 (11) -> col 0 (5) -> col 1 (10) -> col 3 (16) -> Phase 2 verification (3, 6, 7, 8, 12)
+        self.assertEqual(backend.nav_visited, [11, 5, 10, 16, 3, 6, 7, 8, 12])
         self.assertEqual(
             backend.clicked_entries,
-            [(1, l1_elig), (2, l1_elig), (7, l2_elig), (9, grid_elig)],
+            [(11, l1_elig), (5, grid_elig), (10, l2_elig), (16, l1_elig)],
         )
         self.assertEqual(res.sections_completed, 4)
         self.assertEqual(res.sections_failed, 0)
+
+    def test_real_screenshot_mv2_fullauto_column_by_column_order(self) -> None:
+        """Starting on MV2 flag, fullauto visits col 0 (flag, !, +', &', ?, 5, 6, 7, 8) before col 1/2/3."""
+        mv2_l0 = Image.open(UX / "mv2-levels0.png").convert("RGB")
+        m_l0 = detect_menu(mv2_l0)
+        self.assertEqual(len(m_l0.nav_sections), 14)
+
+        # Paint every level entry yellow so each page completes in 0 puzzle clicks and immediately advances
+        all_yellow_l0 = mv2_l0.copy()
+        px = all_yellow_l0.load()
+        assert px is not None
+        for e in m_l0.entries:
+            if e.status == MenuEntryStatus.ELIGIBLE:
+                r = e.rect
+                cx, cy = r.center
+                half = max(6, min(r.w, r.h) // 6)
+                for y in range(cy - half, cy + half):
+                    for x in range(cx - half, cx + half):
+                        px[x, y] = (230, 230, 0)
+
+        def _with_selected_nav(selected_idx: int) -> Image.Image:
+            out = all_yellow_l0.copy()
+            p = out.load()
+            assert p is not None
+            for i, s in enumerate(m_l0.nav_sections):
+                r = s.rect
+                pad = max(3, int(min(r.w, r.h) * 0.10))
+                is_sel = i == selected_idx
+                for y in range(r.y + pad, r.y + r.h - pad):
+                    for x in range(r.x + pad, r.x + r.w - pad):
+                        pr, pg, _pb = p[x, y]
+                        if pr > 150 and pg > 150:
+                            continue
+                        p[x, y] = (80, 80, 10) if is_sel else (0, 0, 0)
+            return out
+
+        frames = {i: _with_selected_nav(i) for i in range(13)}
+
+        class _ColumnOrderBackend:
+            def __init__(self) -> None:
+                self.current_nav = 0
+                self.visited_coords: list[tuple[int, int]] = [m_l0.nav_sections[0].rect.center]
+                self.visited_idxs: list[int] = [0]
+
+            def capture(self) -> Image.Image:
+                return frames[self.current_nav]
+
+            def click(self, x: int, y: int, button: str) -> None:
+                if button != "left":
+                    return
+                for i, s in enumerate(m_l0.nav_sections):
+                    if _hit(s.rect, x, y) and i in frames:
+                        self.current_nav = i
+                        self.visited_idxs.append(i)
+                        self.visited_coords.append(s.rect.center)
+                        return
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _ColumnOrderBackend()
+        ctrl = SolverController(backend=backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl.run_fullauto(
+                mode="batch",
+                click_delay=0.0,
+                menu_transition_delay=0.0,
+            )
+
+        self.assertEqual(res.outcome, "FULLAUTO_DONE")
+        # All 13 unlocked tabs visited strictly column-by-column:
+        # col 0: flag(0), !(1), +'(2), &'(3), ?(4), 5(5), 6(6), 7(7), 8(8)
+        # col 1: !!(9), &'!(10)
+        # col 2: flag_1(11), 5+(12)
+        self.assertEqual(backend.visited_idxs, list(range(13)))
+        # Specifically verify flag(0) -> !(1) -> +'(2) -> &'(3) all share col 0's x and descend in y
+        # before flag_1(11) in col 2 is ever visited.
+        xs = [c[0] for c in backend.visited_coords]
+        ys = [c[1] for c in backend.visited_coords]
+        for i in range(8):
+            self.assertEqual(xs[i], xs[i + 1])
+            self.assertLess(ys[i], ys[i + 1])
+        self.assertGreater(xs[9], xs[8])
+        self.assertEqual(xs[9], xs[10])
+        self.assertLess(ys[9], ys[10])
+        self.assertGreater(xs[11], xs[10])
+        self.assertEqual(xs[11], xs[12])
+        self.assertLess(ys[11], ys[12])
 
 
 if __name__ == "__main__":

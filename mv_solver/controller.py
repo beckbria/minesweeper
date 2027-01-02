@@ -33,7 +33,12 @@ from mv_solver.solver.engine import SolverEngine
 from mv_solver.vision.board_detector import normalize_canvas
 from mv_solver.vision.cell_classifier import classify_secondary_cell, tracking_board_rules
 from mv_solver.vision.dialog import has_modal_dialog, is_finish_button_yellow
-from mv_solver.vision.menu import detect_exit_button, detect_menu, entries_match
+from mv_solver.vision.menu import (
+    detect_exit_button,
+    detect_menu,
+    entries_match,
+    order_entries_column_major,
+)
 from mv_solver.vision.reader import ScreenReader
 from mv_solver.win32.hotkey import DEFAULT_ABORT_HOTKEY, GlobalHotkeyListener, parse_hotkey
 
@@ -2542,9 +2547,10 @@ class SolverController:
                 if self.backend.should_abort():
                     return _make_result("ABORTED", self._abort_message())
 
+                ordered_nav = order_entries_column_major(menu.nav_sections)
                 next_nav_candidates = [
                     s
-                    for s in menu.nav_sections
+                    for s in ordered_nav
                     if s.status == MenuEntryStatus.ELIGIBLE
                     and not s.selected
                     and not any(entries_match(s, v) for v in visited_nav)
@@ -2553,7 +2559,7 @@ class SolverController:
                 if not next_nav_candidates:
                     next_nav_candidates = [
                         s
-                        for s in menu.nav_sections
+                        for s in ordered_nav
                         if (s.is_grid_nav or s.has_optional_levels)
                         and s.status == MenuEntryStatus.COMPLETED
                         and not s.selected

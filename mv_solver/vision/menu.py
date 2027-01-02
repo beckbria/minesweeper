@@ -751,10 +751,36 @@ def _detect_level_list_boxes(canvas: Image.Image) -> list[MenuEntry]:
     return _detect_atomic_boxes(canvas, int(w * 0.05), int(w * 0.81), detect_selected=False)
 
 
+def order_entries_column_major(entries: list[MenuEntry]) -> list[MenuEntry]:
+    """Order menu entries column-by-column (left-to-right columns, top-to-bottom within each column)."""
+    if len(entries) <= 1:
+        return list(entries)
+    widths = sorted(e.rect.w for e in entries)
+    median_w = widths[len(widths) // 2]
+    col_tol = max(1.0, 0.4 * median_w)
+
+    by_x = sorted(entries, key=lambda e: (e.rect.center[0], e.rect.center[1]))
+    cols_grouped: list[list[MenuEntry]] = []
+    for entry in by_x:
+        cx = entry.rect.center[0]
+        if not cols_grouped or abs(cx - cols_grouped[-1][0].rect.center[0]) > col_tol:
+            cols_grouped.append([entry])
+        else:
+            cols_grouped[-1].append(entry)
+
+    ordered: list[MenuEntry] = []
+    for col_entries in cols_grouped:
+        col_entries.sort(key=lambda e: (e.rect.center[1], e.rect.center[0]))
+        ordered.extend(col_entries)
+    return ordered
+
+
 def _detect_section_nav_boxes(canvas: Image.Image) -> list[MenuEntry]:
-    """Detect the right-hand section navigation grid boxes on menu screens."""
+    """Detect the right-hand section navigation grid boxes on menu screens in column-major order."""
     w, _h = canvas.size
-    return _detect_atomic_boxes(canvas, int(w * 0.81), w, detect_selected=True)
+    return order_entries_column_major(
+        _detect_atomic_boxes(canvas, int(w * 0.81), w, detect_selected=True)
+    )
 
 
 def _offset_entry(entry: MenuEntry, dx: int, dy: int) -> MenuEntry:

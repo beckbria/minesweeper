@@ -736,6 +736,46 @@ def _is_ampersand_nav_box(rgb: Image.Image, rect: Rect, status: MenuEntryStatus)
     return True
 
 
+def _is_double_bang_nav_box(rgb: Image.Image, rect: Rect, status: MenuEntryStatus) -> bool:
+    """Return True if a sidebar navigation box displays MV2's `!!` label.
+
+    Unlike other non-grid (`LEVEL_LIST`) pages (including `!`), squares on the `!!`
+    page require only a single solve rather than 10.
+    """
+    if status == MenuEntryStatus.LOCKED:
+        return False
+    pad = max(2, int(min(rect.w, rect.h) * 0.08))
+    x0 = rect.x + pad
+    y0 = rect.y + pad
+    x1 = rect.x + rect.w - pad
+    y1 = rect.y + rect.h - pad
+    if x1 <= x0 or y1 <= y0:
+        return False
+    crop_rgb = rgb.crop((x0, y0, x1, y1))
+    cw, ch = crop_rgb.size
+    raw = crop_rgb.tobytes()
+    fg_bytes = bytearray(cw * ch)
+    for idx in range(cw * ch):
+        pr, pg, pb = raw[idx * 3], raw[idx * 3 + 1], raw[idx * 3 + 2]
+        if max(pr, pg, pb) > 155:
+            fg_bytes[idx] = int(0.299 * pr + 0.587 * pg + 0.114 * pb)
+    fg_im = Image.frombytes("L", (cw, ch), bytes(fg_bytes))
+    boxes = segment_text_line(fg_im, thresh=100, do_strip=False, split_thresh=140)
+    if len(boxes) != 2:
+        return False
+    (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = boxes
+    aw, ah = ax1 - ax0, ay1 - ay0
+    bw, bh = bx1 - bx0, by1 - by0
+    if ah < ch * 0.35 or bh < ch * 0.35:
+        return False
+    if aw / max(1, ah) >= 0.40 or bw / max(1, bh) >= 0.40:
+        return False
+    if min(ah, bh) / max(1, max(ah, bh)) < 0.80:
+        return False
+    v_tol = max(2, int(ch * 0.10))
+    return abs(ay0 - by0) <= v_tol and abs(ay1 - by1) <= v_tol
+
+
 def _has_selected_background(rgb: Image.Image, rect: Rect, pad_frac: float = 0.14) -> bool:
     """Return True if a box interior has the olive-yellow active-section highlight background."""
     pad = max(3, int(min(rect.w, rect.h) * pad_frac))
@@ -925,6 +965,7 @@ def _classify_atomic_boxes(
             is_selected = _has_selected_background(rgb, rect, pad_frac=0.14) if detect_selected else False
             is_grid_nav = _is_grid_nav_box(rgb, rect, status) if detect_selected else False
             has_optional = _is_ampersand_nav_box(rgb, rect, status) if detect_selected else False
+            is_double_bang = _is_double_bang_nav_box(rgb, rect, status) if detect_selected else False
             rx0, ry0 = rect.x, rect.y
             rx1, ry1 = rect.x + rect.w, rect.y + rect.h
             mid_x, mid_y = (rx0 + rx1) // 2, (ry0 + ry1) // 2
@@ -946,6 +987,7 @@ def _classify_atomic_boxes(
                     selected=is_selected,
                     is_grid_nav=is_grid_nav,
                     has_optional_levels=has_optional,
+                    is_double_bang_nav=is_double_bang,
                 )
             )
     return entries
@@ -1018,6 +1060,7 @@ def _offset_entry(entry: MenuEntry, dx: int, dy: int) -> MenuEntry:
         is_hashtag=entry.is_hashtag,
         is_grid_nav=entry.is_grid_nav,
         has_optional_levels=entry.has_optional_levels,
+        is_double_bang_nav=entry.is_double_bang_nav,
         solve_to_target=entry.solve_to_target,
     )
 

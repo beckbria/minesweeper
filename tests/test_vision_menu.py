@@ -356,21 +356,25 @@ class TestVisionMenu(unittest.TestCase):
                     [s.has_optional_levels for s in shifted.nav_sections],
                     [s.has_optional_levels for s in native.nav_sections],
                 )
+                self.assertEqual(
+                    [s.is_double_bang_nav for s in shifted.nav_sections],
+                    [s.is_double_bang_nav for s in native.nav_sections],
+                )
 
     def test_section_navigation_sidebar_detection(self) -> None:
         cases = [
-            ("level-list-full.png", 14, 5, 2, 7, 0, [4, 5, 6, 7, 10, 11], [], 2),
-            ("level-list-unsolved.png", 9, 0, 7, 2, 0, [], [], 2),
-            ("extra-levels.png", 14, 5, 2, 7, 3, [4, 5, 6, 7, 10, 11], [], 2),
-            ("grid-unsolved.png", 14, 5, 2, 7, 10, [4, 5, 6, 7, 10, 11], [], 2),
-            ("grid-solved.png", 14, 5, 2, 7, 4, [4, 5, 6, 7, 10, 11], [], 2),
-            ("mv2-levels0.png", 14, 0, 1, 13, 0, [5, 6, 7, 8, 12], [3, 10], 3),
-            ("mv2-levels1.png", 18, 0, 4, 14, 11, [5, 6, 7, 8, 12], [3, 10], 4),
-            ("mv2-levels2.png", 14, 0, 1, 13, 3, [5, 6, 7, 8, 12], [3, 10], 3),
-            ("mv2-grid.png", 14, 0, 1, 13, 5, [5, 6, 7, 8, 12], [3, 10], 3),
-            ("mv2-grid2.png", 22, 3, 3, 16, 14, [5, 6, 7, 8, 13, 14, 15, 16, 18], [3, 10], 4),
+            ("level-list-full.png", 14, 5, 2, 7, 0, [4, 5, 6, 7, 10, 11], [], [], 2),
+            ("level-list-unsolved.png", 9, 0, 7, 2, 0, [], [], [], 2),
+            ("extra-levels.png", 14, 5, 2, 7, 3, [4, 5, 6, 7, 10, 11], [], [], 2),
+            ("grid-unsolved.png", 14, 5, 2, 7, 10, [4, 5, 6, 7, 10, 11], [], [], 2),
+            ("grid-solved.png", 14, 5, 2, 7, 4, [4, 5, 6, 7, 10, 11], [], [], 2),
+            ("mv2-levels0.png", 14, 0, 1, 13, 0, [5, 6, 7, 8, 12], [3, 10], [9], 3),
+            ("mv2-levels1.png", 18, 0, 4, 14, 11, [5, 6, 7, 8, 12], [3, 10], [9], 4),
+            ("mv2-levels2.png", 14, 0, 1, 13, 3, [5, 6, 7, 8, 12], [3, 10], [9], 3),
+            ("mv2-grid.png", 14, 0, 1, 13, 5, [5, 6, 7, 8, 12], [3, 10], [9], 3),
+            ("mv2-grid2.png", 22, 3, 3, 16, 14, [5, 6, 7, 8, 13, 14, 15, 16, 18], [3, 10], [9], 4),
         ]
-        for fname, total, comp, locked, elig, sel_idx, grid_nav_idxs, opt_nav_idxs, exp_cols in cases:
+        for fname, total, comp, locked, elig, sel_idx, grid_nav_idxs, opt_nav_idxs, double_bang_idxs, exp_cols in cases:
             base = Image.open(UX / fname).convert("RGB")
             for sz in [None, (1920, 1080), (1280, 720), (908, 511)]:
                 im = base if sz is None else base.resize(sz, Image.Resampling.LANCZOS)
@@ -387,6 +391,8 @@ class TestVisionMenu(unittest.TestCase):
                     self.assertEqual(actual_grid_nav, grid_nav_idxs)
                     actual_opt_nav = [i for i, s in enumerate(ms.nav_sections) if s.has_optional_levels]
                     self.assertEqual(actual_opt_nav, opt_nav_idxs)
+                    actual_db_nav = [i for i, s in enumerate(ms.nav_sections) if s.is_double_bang_nav]
+                    self.assertEqual(actual_db_nav, double_bang_idxs)
                     # Verify distinct sidebar x-columns are all detected in strict column-major order
                     col_centers: list[float] = []
                     prev_col_idx = -1
@@ -435,6 +441,45 @@ class TestVisionMenu(unittest.TestCase):
                 s17 = m.nav_sections[17]
                 self.assertEqual(s17.status, MenuEntryStatus.ELIGIBLE)
                 self.assertTrue(s17.is_grid_nav)
+                self.assertFalse(s17.is_double_bang_nav)
+
+    def test_double_bang_nav_selected_and_completed_variants(self) -> None:
+        base = Image.open(UX / "mv2-levels0.png").convert("RGB")
+        ms0 = detect_menu(base)
+
+        def _recolor_nav(selected_idx: int, yellow_idxs: set[int]) -> Image.Image:
+            out = base.copy()
+            px = out.load()
+            assert px is not None
+            for i, s in enumerate(ms0.nav_sections):
+                r = s.rect
+                pad = max(3, int(min(r.w, r.h) * 0.10))
+                is_sel = i == selected_idx
+                is_yellow = i in yellow_idxs and s.status != MenuEntryStatus.LOCKED
+                for y in range(r.y + pad, r.y + r.h - pad):
+                    for x in range(r.x + pad, r.x + r.w - pad):
+                        pr, pg, pb = px[x, y]
+                        if max(pr, pg, pb) > 150:
+                            px[x, y] = (230, 230, 0) if is_yellow else (255, 255, 255)
+                        else:
+                            px[x, y] = (80, 80, 10) if is_sel else (0, 0, 0)
+            return out
+
+        variants = [
+            ("selected_eligible_double_bang", 9, set(), MenuEntryStatus.ELIGIBLE),
+            ("selected_completed_double_bang", 9, {9}, MenuEntryStatus.COMPLETED),
+            ("selected_single_bang", 1, {9}, MenuEntryStatus.COMPLETED),
+        ]
+        for label, sel_idx, yellow_idxs, exp_db_status in variants:
+            patched = _recolor_nav(sel_idx, yellow_idxs)
+            for sz in [None, (1920, 1080), (1280, 720), (908, 511)]:
+                im = patched if sz is None else patched.resize(sz, Image.Resampling.LANCZOS)
+                with self.subTest(variant=label, size=sz or patched.size):
+                    ms = detect_menu(im)
+                    self.assertEqual([i for i, s in enumerate(ms.nav_sections) if s.selected], [sel_idx])
+                    self.assertEqual([i for i, s in enumerate(ms.nav_sections) if s.is_double_bang_nav], [9])
+                    self.assertEqual(ms.nav_sections[9].status, exp_db_status)
+                    self.assertFalse(ms.nav_sections[1].is_double_bang_nav)
 
     def test_synthetic_locked_cell_in_grid(self) -> None:
         base = Image.open(UX / "grid-unsolved.png").convert("RGB")

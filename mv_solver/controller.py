@@ -2322,12 +2322,15 @@ class SolverController:
                     sections_failed += 1
                     continue
 
+            is_single_solve_page = any(
+                s.selected and s.is_double_bang_nav for s in menu.nav_sections
+            )
             if target.solve_to_target is not None:
                 solve_kwargs: dict[str, object] = {
                     "solve_to": target.solve_to_target,
                     "solve_count": None,
                 }
-            elif expected_kind == MenuScreenKind.LEVEL_LIST:
+            elif expected_kind == MenuScreenKind.LEVEL_LIST and not is_single_solve_page:
                 solve_kwargs = {"solve_to": level_list_target, "solve_count": None}
             else:
                 solve_kwargs = {"solve_count": 1, "solve_to": None}

@@ -66,12 +66,14 @@ class _FakeAutocompleteBackend:
         sections: dict[str, _SectionSpec],
         initially_locked: set[str] | None = None,
         abort_on_click: int | None = None,
+        nav_sections: list[MenuEntry] | None = None,
     ) -> None:
         self.menu_kind = menu_kind
         self.sections = sections
         self.locked = set(initially_locked or ())
         self.completed: set[str] = set()
         self.abort_on_click = abort_on_click
+        self.nav_sections = list(nav_sections or ())
         self.screen = "menu"  # menu | rules | board | perfect | failure
         self.active_id: str | None = None
         self.revealed: set[tuple[int, int]] = set()
@@ -121,6 +123,8 @@ class _FakeAutocompleteBackend:
                     bright_border=base.bright_border,
                     is_hashtag=base.is_hashtag,
                     is_grid_nav=base.is_grid_nav,
+                    has_optional_levels=base.has_optional_levels,
+                    is_double_bang_nav=base.is_double_bang_nav,
                     solve_to_target=base.solve_to_target,
                 )
             )
@@ -129,6 +133,7 @@ class _FakeAutocompleteBackend:
             entries=entries,
             grid_shape=(5, 5) if self.menu_kind == MenuScreenKind.GRID else None,
             image_size=(800, 700),
+            nav_sections=list(self.nav_sections),
         )
 
     def game_state(self) -> GameState:
@@ -543,6 +548,75 @@ class TestAutocompleteMock(unittest.TestCase):
         self.assertEqual(backend.back_clicks, 2)
         self.assertEqual(backend.exit_x_clicks, 1)
 
+    def test_double_bang_page_autocomplete_solves_once_while_other_level_lists_solve_to_10(self) -> None:
+        def _nav(y: int, *, selected: bool = False, is_double_bang: bool = False) -> MenuEntry:
+            r = Rect(700, y, 50, 50)
+            cx, cy = r.center
+            return MenuEntry(
+                rect=r,
+                status=MenuEntryStatus.ELIGIBLE,
+                norm_center=(cx / 800.0, cy / 700.0),
+                norm_size=(50 / 800.0, 50 / 700.0),
+                selected=selected,
+                is_double_bang_nav=is_double_bang,
+            )
+
+        # Selected "!!" page -> 1 solve per square (even starting from 0 clears with level_list_target=10)
+        db_sections = {
+            "sq1": _SectionSpec(_ll_entry(0), "pass", initial_clears=0),
+            "sq2": _SectionSpec(_ll_entry(1), "pass", initial_clears=0),
+        }
+        db_nav = [
+            _nav(100, selected=False, is_double_bang=False),  # "!"
+            _nav(160, selected=True, is_double_bang=True),    # "!!"
+        ]
+        db_backend = _FakeAutocompleteBackend(
+            MenuScreenKind.LEVEL_LIST, db_sections, nav_sections=db_nav
+        )
+        db_ctrl = _FakeMenuController.make(db_backend)
+        with mock.patch.object(db_ctrl, "_sleep_abortable", return_value=False):
+            db_res = db_ctrl.run_autocomplete(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+                level_list_target=10,
+            )
+        self.assertEqual(db_res.outcome, "AUTOCOMPLETE_DONE")
+        self.assertEqual(db_backend.selected_ids, ["sq1", "sq2"])
+        self.assertEqual(db_res.sections_completed, 2)
+        self.assertEqual(db_res.puzzles_cleared, 2)  # 1 clear per square, NOT 10
+
+        # Selected "!" page (with "!!" unselected in sidebar) -> still solves to 10
+        bang_sections = {
+            "sq1": _SectionSpec(_ll_entry(0), "pass", initial_clears=7),
+            "sq2": _SectionSpec(_ll_entry(1), "pass", initial_clears=8),
+        }
+        bang_nav = [
+            _nav(100, selected=True, is_double_bang=False),   # "!"
+            _nav(160, selected=False, is_double_bang=True),   # "!!"
+        ]
+        bang_backend = _FakeAutocompleteBackend(
+            MenuScreenKind.LEVEL_LIST, bang_sections, nav_sections=bang_nav
+        )
+        bang_ctrl = _FakeMenuController.make(bang_backend)
+        with mock.patch.object(bang_ctrl, "_sleep_abortable", return_value=False):
+            bang_res = bang_ctrl.run_autocomplete(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+                level_list_target=10,
+            )
+        self.assertEqual(bang_res.outcome, "AUTOCOMPLETE_DONE")
+        self.assertEqual(bang_backend.selected_ids, ["sq1", "sq2"])
+        self.assertEqual(bang_res.sections_completed, 2)
+        self.assertEqual(bang_res.puzzles_cleared, 5)  # (10 - 7) + (10 - 8) = 5 clears
+
     def test_esc_abort_stops_cleanly(self) -> None:
         sections = {
             "s1": _SectionSpec(_ll_entry(0), "pass"),
@@ -640,6 +714,7 @@ class _NavSectionSpec:
     unlocks_nav: list[str] | None = None
     unswitchable: bool = False
     is_grid_nav: bool = False
+    is_double_bang_nav: bool = False
 
 
 class _FakeFullautoBackend:
@@ -705,6 +780,7 @@ class _FakeFullautoBackend:
                     norm_size=(r.w / 800.0, r.h / 700.0),
                     selected=(nid == self.current_nav_id),
                     is_grid_nav=spec.is_grid_nav,
+                    is_double_bang_nav=spec.is_double_bang_nav,
                 )
             )
         base.nav_sections = nav_entries
@@ -2106,6 +2182,204 @@ class TestFullautoMock(unittest.TestCase):
         self.assertEqual(res.sections_completed, 8)
         self.assertEqual(res.sections_failed, 0)
         self.assertEqual(res.puzzles_cleared, 9)
+
+    def test_real_screenshot_double_bang_autocomplete_and_fullauto_single_vs_ten(self) -> None:
+        """On real MV2 menus, only the `!!` page solves 1 per square while `!` and other non-grid pages solve to 10."""
+        mv2_l0 = Image.open(UX / "mv2-levels0.png").convert("RGB")
+        finish_im = Image.open(UX / "auto-finish-checkmark.png").convert("RGB")
+        pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
+        reader = ScreenReader()
+        finish_btn = reader.read(finish_im).finish_button
+        assert finish_btn is not None
+        pc_dialog = reader.read(pc_im).dialog
+        pc_back_btn = pc_dialog.buttons["Back"]
+        pc_next_btn = pc_dialog.buttons["Next Level"]
+
+        m_l0 = detect_menu(mv2_l0)
+        self.assertEqual(m_l0.kind, MenuScreenKind.LEVEL_LIST)
+        self.assertEqual([i for i, s in enumerate(m_l0.nav_sections) if s.is_double_bang_nav], [9])
+        elig_idxs = [i for i, e in enumerate(m_l0.entries) if e.status == MenuEntryStatus.ELIGIBLE][:2]
+        self.assertEqual(len(elig_idxs), 2)
+
+        def _render_page(keep_indices: set[int], selected_nav: int, yellow_nav: set[int]) -> Image.Image:
+            out = mv2_l0.copy()
+            px = out.load()
+            assert px is not None
+            for i, e in enumerate(m_l0.entries):
+                if i in keep_indices or e.status != MenuEntryStatus.ELIGIBLE:
+                    continue
+                cx, cy = e.rect.center
+                half = max(6, min(e.rect.w, e.rect.h) // 6)
+                for y in range(cy - half, cy + half):
+                    for x in range(cx - half, cx + half):
+                        px[x, y] = (230, 230, 0)
+            for i, s in enumerate(m_l0.nav_sections):
+                r = s.rect
+                pad = max(3, int(min(r.w, r.h) * 0.10))
+                is_sel = i == selected_nav
+                is_yellow = i in yellow_nav and s.status != MenuEntryStatus.LOCKED
+                for y in range(r.y + pad, r.y + r.h - pad):
+                    for x in range(r.x + pad, r.x + r.w - pad):
+                        pr, pg, pb = px[x, y]
+                        if max(pr, pg, pb) > 150:
+                            px[x, y] = (230, 230, 0) if is_yellow else (255, 255, 255)
+                        else:
+                            px[x, y] = (80, 80, 10) if is_sel else (0, 0, 0)
+            return out
+
+        # Leave idx 1 ("!"), idx 9 ("!!"), and idx 10 ("&'!") eligible; mark all other unlocked tabs yellow.
+        # Note: idx 3 (&'), 5..8 (5..8), 12 (5+) are yellow grid/optional tabs visited in Phase 2 with 0 entries.
+        yellow_nav = {0, 2, 3, 4, 5, 6, 7, 8, 11, 12}
+        pages: dict[int, set[int]] = {
+            1: {elig_idxs[0]},                 # "!" -> non-grid, solve to 10 (start at 8 -> 2 clears)
+            9: {elig_idxs[0], elig_idxs[1]},   # "!!" -> non-grid, solve ONCE each (start at 0 -> 1 clear each)
+            10: {elig_idxs[0]},                # "&'!" -> non-grid, solve to 10 (start at 7 -> 3 clears)
+            3: set(),
+            5: set(),
+            6: set(),
+            7: set(),
+            8: set(),
+            12: set(),
+        }
+
+        class _DoubleBangBackend:
+            def __init__(self, start_nav: int, page_map: dict[int, set[int]]) -> None:
+                self.current_nav = start_nav
+                self.phase = "menu"
+                self.active_entry_idx: int | None = None
+                self.active_clears = 0
+                self.remaining = {k: set(v) for k, v in page_map.items()}
+                self.nav_visited = [start_nav]
+                self.clears_by_entry: dict[tuple[int, int], int] = {}
+                self._cache: dict[tuple[int, frozenset[int]], Image.Image] = {}
+
+            def capture(self) -> Image.Image:
+                if self.phase == "finish":
+                    return finish_im
+                if self.phase == "perfect":
+                    return pc_im
+                key = (self.current_nav, frozenset(self.remaining[self.current_nav]))
+                cached = self._cache.get(key)
+                if cached is not None:
+                    return cached
+                frame = _render_page(self.remaining[self.current_nav], self.current_nav, yellow_nav)
+                self._cache[key] = frame
+                return frame
+
+            def click(self, x: int, y: int, button: str) -> None:
+                if button != "left":
+                    return
+                if self.phase == "finish":
+                    if _hit(finish_btn, x, y):
+                        self.active_clears += 1
+                        assert self.active_entry_idx is not None
+                        k = (self.current_nav, self.active_entry_idx)
+                        self.clears_by_entry[k] = self.clears_by_entry.get(k, 0) + 1
+                        self.phase = "perfect"
+                    return
+                if self.phase == "perfect":
+                    if _hit(pc_next_btn, x, y):
+                        self.phase = "finish"
+                    elif _hit(pc_back_btn, x, y):
+                        self.phase = "menu"
+                        self.active_entry_idx = None
+                    return
+                for idx, s in enumerate(m_l0.nav_sections):
+                    if _hit(s.rect, x, y) and idx in self.remaining:
+                        self.current_nav = idx
+                        self.nav_visited.append(idx)
+                        return
+                for idx in list(self.remaining[self.current_nav]):
+                    if _hit(m_l0.entries[idx].rect, x, y):
+                        self.remaining[self.current_nav].remove(idx)
+                        self.active_entry_idx = idx
+                        if self.current_nav == 1:
+                            self.active_clears = 8
+                        elif self.current_nav == 10:
+                            self.active_clears = 7
+                        else:
+                            self.active_clears = 0
+                        self.phase = "finish"
+                        return
+
+            def should_abort(self) -> bool:
+                return False
+
+        def _make_ctrl(b: _DoubleBangBackend) -> SolverController:
+            class _CounterReader:
+                def read(self, im: Image.Image) -> GameState:
+                    st = reader.read(im)
+                    if b.phase in ("finish", "perfect"):
+                        # Simulate "!!" having no lower-right counter (solve_count=1 does not need it),
+                        # while "!" and "&'!" report perfect_clears toward 10.
+                        if b.current_nav == 9:
+                            st.hud.perfect_clears = None
+                            st.hud.perfect_clears_target = None
+                        else:
+                            st.hud.perfect_clears = b.active_clears
+                            st.hud.perfect_clears_target = 10
+                    return st
+
+            return SolverController(backend=b, reader=_CounterReader())  # type: ignore[arg-type]
+
+        # 1) Direct autocomplete on "!!" solves each of its 2 squares once (even with no counter)
+        b_auto_db = _DoubleBangBackend(9, {9: {elig_idxs[0], elig_idxs[1]}})
+        ctrl_auto_db = _make_ctrl(b_auto_db)
+        with mock.patch.object(ctrl_auto_db, "_sleep_abortable", return_value=False):
+            res_auto_db = ctrl_auto_db.run_autocomplete(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+            )
+        self.assertEqual(res_auto_db.outcome, "AUTOCOMPLETE_DONE")
+        self.assertEqual(b_auto_db.clears_by_entry, {(9, elig_idxs[0]): 1, (9, elig_idxs[1]): 1})
+        self.assertEqual(res_auto_db.puzzles_cleared, 2)
+
+        # 2) Direct autocomplete on "!" still solves to 10 (8 -> 10 = 2 clears)
+        b_auto_bang = _DoubleBangBackend(1, {1: {elig_idxs[0]}})
+        ctrl_auto_bang = _make_ctrl(b_auto_bang)
+        with mock.patch.object(ctrl_auto_bang, "_sleep_abortable", return_value=False):
+            res_auto_bang = ctrl_auto_bang.run_autocomplete(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+            )
+        self.assertEqual(res_auto_bang.outcome, "AUTOCOMPLETE_DONE")
+        self.assertEqual(b_auto_bang.clears_by_entry, {(1, elig_idxs[0]): 2})
+        self.assertEqual(res_auto_bang.puzzles_cleared, 2)
+
+        # 3) Fullauto starting on "!" -> visits "!!" (1 clear each) and "&'!" (3 clears from 7 -> 10)
+        b_full = _DoubleBangBackend(1, pages)
+        ctrl_full = _make_ctrl(b_full)
+        with mock.patch.object(ctrl_full, "_sleep_abortable", return_value=False):
+            res_full = ctrl_full.run_fullauto(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+            )
+        self.assertEqual(res_full.outcome, "FULLAUTO_DONE")
+        self.assertEqual(b_full.nav_visited[:3], [1, 9, 10])
+        self.assertEqual(
+            b_full.clears_by_entry,
+            {
+                (1, elig_idxs[0]): 2,
+                (9, elig_idxs[0]): 1,
+                (9, elig_idxs[1]): 1,
+                (10, elig_idxs[0]): 3,
+            },
+        )
+        self.assertEqual(res_full.sections_completed, 4)
+        self.assertEqual(res_full.sections_failed, 0)
+        self.assertEqual(res_full.puzzles_cleared, 7)
 
 
 if __name__ == "__main__":

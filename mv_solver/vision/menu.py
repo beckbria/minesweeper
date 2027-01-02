@@ -214,191 +214,348 @@ def _classify_grid_cell(
     )
 
 
-def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEntry]] | None:
-    """Detect the primary grid and any right-hand secondary grid rectangles on Grid menu screens."""
-    w, h = canvas.size
-    rgb = canvas.convert("RGB")
-    gray = canvas.convert("L")
-    data = gray.tobytes()
-    max_gap = max(2, int(round(h / 350)))
-    y_lo, y_hi = int(h * 0.03), int(h * 0.96)
-    x_lo, x_hi = int(w * 0.04), int(w * 0.81)
-
-    # Vertical lines spanning >= 45% of height with lum > 70 (catches white and dimmed gray borders)
-    min_v = h * 0.45
-    vcols = [
-        x
-        for x in range(x_lo, x_hi)
-        if sum(1 for y in range(y_lo, y_hi) if data[y * w + x] > 70) >= min_v
-    ]
-    vxs = _group_centers(vcols, max_gap=max_gap)
-    if len(vxs) < 6:
-        return None
-
-    band = max(2, int(round(h / 500)))
-    extent_tol = max(4, int(round(h * 0.02)))
-
-    def _vline_extent(x: int) -> tuple[int, int] | None:
-        tx0, tx1 = max(0, x - band), min(w, x + band + 1)
-        top: int | None = None
-        bot: int | None = None
-        for y in range(y_lo, y_hi):
-            roff = y * w
-            if any(data[roff + tx] > 70 for tx in range(tx0, tx1)):
-                top = y
-                break
-        if top is None:
-            return None
-        for y in range(y_hi - 1, top - 1, -1):
-            roff = y * w
-            if any(data[roff + tx] > 70 for tx in range(tx0, tx1)):
-                bot = y
-                break
-        return (top, bot) if bot is not None else None
-
-    def _has_h_bridge(xa: int, xb: int, y_ref: int) -> bool:
-        gap = xb - xa
-        mid_lo = xa + max(2, int(gap * 0.15))
-        mid_hi = xb - max(2, int(gap * 0.15))
-        span_mid = max(1, mid_hi - mid_lo)
-        ty0, ty1 = max(0, y_ref - band), min(h, y_ref + band + 1)
-        bright_cnt = sum(
-            1
-            for mx in range(mid_lo, mid_hi)
-            if any(data[ty * w + mx] > 70 for ty in range(ty0, ty1))
+def _has_floating_header_strip(
+    rgb: Image.Image,
+    rects: list[Rect],
+    dx: int,
+    dy: int,
+) -> bool:
+    """Return True if at least half of `rects` have floating unboxed header text shifted by `(dx, dy)`."""
+    if not rects:
+        return False
+    w, h = rgb.size
+    hits = 0
+    checked = 0
+    for r in rects:
+        px = r.x + dx
+        py = r.y + dy
+        if px < 0 or py < 0 or px + r.w > w or py + r.h > h:
+            continue
+        checked += 1
+        bright_frac, _yellow_frac, _cw, _ch, _mask = _extract_interior_features(
+            rgb, Rect(px, py, r.w, r.h), pad_frac=0.12, bright_thresh=90
         )
-        return bright_cnt >= span_mid * 0.70
+        if bright_frac >= 0.04:
+            hits += 1
+    return checked > 0 and hits * 2 >= checked
 
-    v_extents = {x: _vline_extent(x) for x in vxs}
 
-    # Split vxs into clusters separated by gaps without connecting top/bottom horizontal borders
-    clusters: list[list[int]] = [[vxs[0]]]
-    for x in vxs[1:]:
-        prev_x = clusters[-1][-1]
-        prev_ext = v_extents[prev_x]
-        cur_ext = v_extents[x]
-        connected = False
-        if (
-            prev_ext is not None
-            and cur_ext is not None
-            and abs(prev_ext[0] - cur_ext[0]) <= extent_tol
-            and abs(prev_ext[1] - cur_ext[1]) <= extent_tol
-        ):
-            y_top_ref = (prev_ext[0] + cur_ext[0]) // 2
-            y_bot_ref = (prev_ext[1] + cur_ext[1]) // 2
-            connected = _has_h_bridge(prev_x, x, y_top_ref) and _has_h_bridge(prev_x, x, y_bot_ref)
-        if connected:
-            clusters[-1].append(x)
+def _is_boxed_header_line(rgb: Image.Image, rects: list[Rect]) -> bool:
+    """Return True if a row or column of boxed cells contains rule header labels rather than puzzle squares."""
+    if not rects:
+        return False
+    header_like = 0
+    for r in rects:
+        bright_frac, yellow_frac, cw, ch, mask = _extract_interior_features(
+            rgb, r, pad_frac=0.14, bright_thresh=80
+        )
+        if bright_frac < 0.015:
+            return False
+        bright_count = int(round(bright_frac * cw * ch))
+        if _is_lock_shape(mask, cw, ch, bright_count):
+            return False
+        if yellow_frac <= 0.015:
+            header_like += 1
         else:
-            clusters.append([x])
+            mx0, mx1 = cw, -1
+            for py in range(ch):
+                row = mask[py]
+                for px in range(cw):
+                    if row[px]:
+                        if px < mx0:
+                            mx0 = px
+                        if px > mx1:
+                            mx1 = px
+            wfrac = (mx1 - mx0 + 1) / max(1, cw) if mx1 >= mx0 else 0.0
+            if wfrac >= 0.68:
+                header_like += 1
+    return header_like * 2 >= len(rects)
 
-    # Pick the left-most cluster with >= 5 cols and >= 5 rows of roughly square cells
-    chosen: tuple[list[int], list[int]] | None = None
-    for cl in clusters:
-        cols = len(cl) - 1
-        if cols < 5:
-            continue
-        span_x = cl[-1] - cl[0]
-        hrows = [
-            y
-            for y in range(y_lo, y_hi)
-            if sum(1 for x in range(cl[0], cl[-1] + 1) if data[y * w + x] > 70) >= span_x * 0.85
-        ]
-        ys = _group_centers(hrows, max_gap=max_gap)
-        rows = len(ys) - 1
-        if rows < 5 or not (0.55 <= cols / rows <= 1.80):
-            continue
-        cw = span_x / cols
-        ch = (ys[-1] - ys[0]) / rows
-        if 0.80 <= cw / max(1e-6, ch) <= 1.25:
-            chosen = (cl, ys)
-            break
 
-    if chosen is None:
+def _detect_menu_grid_from_rects(
+    canvas: Image.Image,
+    rects: list[Rect],
+    *,
+    rgb: Image.Image | None = None,
+    data: bytes | None = None,
+) -> tuple[tuple[int, int], list[MenuEntry]] | None:
+    """Cluster detected square cells into grid blocks and extract puzzle cells on Grid menu screens.
+
+    Supports both classic single-band boxed-header grids (MV1 `5`..`8`, MV2 `5`..`8`) and
+    multi-band unboxed-header crossover grids (MV2 `5+`..`8+`, such as `mv2-grid2.png`).
+    """
+    if len(rects) < 25:
+        return None
+    w, h = canvas.size
+    if rgb is None:
+        rgb = canvas.convert("RGB")
+    if data is None:
+        data = canvas.convert("L").tobytes()
+
+    widths = sorted(r.w for r in rects)
+    heights = sorted(r.h for r in rects)
+    median_w = widths[len(widths) // 2]
+    median_h = heights[len(heights) // 2]
+    row_tol = max(1.0, 0.4 * median_h)
+    col_tol = max(1.0, 0.4 * median_w)
+    edge_tol_x = max(4.0, 0.18 * median_w)
+    edge_tol_y = max(4.0, 0.18 * median_h)
+
+    # Build adjacency graph between rects sharing a horizontal or vertical grid border
+    n = len(rects)
+    adj: list[list[int]] = [[] for _ in range(n)]
+    centers = [r.center for r in rects]
+    for i in range(n):
+        ra = rects[i]
+        ax, ay = centers[i]
+        ax2 = ra.x + ra.w
+        ay2 = ra.y + ra.h
+        for j in range(i + 1, n):
+            rb = rects[j]
+            bx, by = centers[j]
+            horiz = abs(ay - by) <= row_tol and (
+                abs(ax2 - rb.x) <= edge_tol_x or abs((rb.x + rb.w) - ra.x) <= edge_tol_x
+            )
+            vert = abs(ax - bx) <= col_tol and (
+                abs(ay2 - rb.y) <= edge_tol_y or abs((rb.y + rb.h) - ra.y) <= edge_tol_y
+            )
+            if horiz or vert:
+                adj[i].append(j)
+                adj[j].append(i)
+
+    # Connected components -> rectangular grid blocks
+    visited = [False] * n
+    blocks: list[dict[str, object]] = []
+    has_primary_grid = False
+
+    for i in range(n):
+        if visited[i]:
+            continue
+        stack = [i]
+        visited[i] = True
+        comp: list[Rect] = []
+        while stack:
+            cur = stack.pop()
+            comp.append(rects[cur])
+            for nxt in adj[cur]:
+                if not visited[nxt]:
+                    visited[nxt] = True
+                    stack.append(nxt)
+
+        # Group component rects into local rows and columns
+        row_centers: list[float] = []
+        for r in sorted(comp, key=lambda b: b.center[1]):
+            cy = r.center[1]
+            if not row_centers or abs(cy - row_centers[-1]) > row_tol:
+                row_centers.append(float(cy))
+        col_centers: list[float] = []
+        for r in sorted(comp, key=lambda b: b.center[0]):
+            cx = r.center[0]
+            if not col_centers or abs(cx - col_centers[-1]) > col_tol:
+                col_centers.append(float(cx))
+
+        n_rows = len(row_centers)
+        n_cols = len(col_centers)
+        if n_rows < 2 or n_cols < 1 or len(comp) != n_rows * n_cols:
+            continue
+
+        cells: dict[tuple[int, int], Rect] = {}
+        valid = True
+        for r in comp:
+            cx, cy = r.center
+            ri = min(range(n_rows), key=lambda k: abs(cy - row_centers[k]))
+            ci = min(range(n_cols), key=lambda k: abs(cx - col_centers[k]))
+            if (ri, ci) in cells:
+                valid = False
+                break
+            cells[(ri, ci)] = r
+        if not valid or len(cells) != n_rows * n_cols:
+            continue
+
+        x0 = min(r.x for r in comp)
+        y0 = min(r.y for r in comp)
+        x1 = max(r.x + r.w for r in comp)
+        y1 = max(r.y + r.h for r in comp)
+        if n_rows >= 5 and n_cols >= 5 and 0.55 <= n_cols / n_rows <= 1.80:
+            has_primary_grid = True
+        blocks.append(
+            {
+                "n_rows": n_rows,
+                "n_cols": n_cols,
+                "cells": cells,
+                "row_ys": row_centers,
+                "col_xs": col_centers,
+                "x0": x0,
+                "y0": y0,
+                "x1": x1,
+                "y1": y1,
+            }
+        )
+
+    if not has_primary_grid or not blocks:
         return None
 
-    xs, ys = chosen
-    rows = len(ys) - 1
-    cols = len(xs) - 1
-    primary_entries: list[MenuEntry] = []
+    # Group blocks into horizontal bands (top-to-bottom), then sort left-to-right within each band
+    blocks.sort(key=lambda b: (int(b["y0"]), int(b["x0"])))  # type: ignore[arg-type]
+    bands: list[list[dict[str, object]]] = []
+    for blk in blocks:
+        by0 = int(blk["y0"])  # type: ignore[arg-type]
+        if not bands or abs(by0 - int(bands[-1][0]["y0"])) > 0.5 * median_h:  # type: ignore[arg-type]
+            bands.append([blk])
+        else:
+            bands[-1].append(blk)
+    for band in bands:
+        band.sort(key=lambda b: int(b["x0"]))  # type: ignore[arg-type]
 
-    for r in range(1, rows):
-        y0, y1 = ys[r], ys[r + 1]
-        for c in range(1, cols):
-            x0, x1 = xs[c], xs[c + 1]
-            primary_entries.append(
-                _classify_grid_cell(rgb, data, w, h, x0, y0, x1, y1, (r, c), is_hashtag=False)
+    # Determine boxed header offsets (start_row, start_col) for each block
+    cell_w_step = int(round(median_w))
+    cell_h_step = int(round(median_h))
+    processed_blocks: list[tuple[int, dict[str, object]]] = []
+
+    for band_idx, band in enumerate(bands):
+        for blk in band:
+            n_rows = int(blk["n_rows"])  # type: ignore[arg-type]
+            n_cols = int(blk["n_cols"])  # type: ignore[arg-type]
+            cells = blk["cells"]  # type: ignore[assignment]
+            col_xs: list[float] = blk["col_xs"]  # type: ignore[assignment]
+            bx0 = int(blk["x0"])  # type: ignore[arg-type]
+            bx1 = int(blk["x1"])  # type: ignore[arg-type]
+
+            # Find closest earlier-band block overlapping horizontally directly above this block
+            upper_blk: dict[str, object] | None = None
+            if band_idx > 0:
+                for prev_band_idx, prev_blk in processed_blocks:
+                    if prev_band_idx >= band_idx:
+                        continue
+                    px0 = int(prev_blk["puzzle_x0"])  # type: ignore[arg-type]
+                    px1 = int(prev_blk["puzzle_x1"])  # type: ignore[arg-type]
+                    overlap = min(px1, bx1) - max(px0, bx0)
+                    if overlap >= 0.5 * median_w:
+                        if upper_blk is None or int(prev_blk["y1"]) > int(upper_blk["y1"]):  # type: ignore[arg-type]
+                            upper_blk = prev_blk
+
+            row0_rects = [cells[(0, c)] for c in range(n_cols)]
+            if upper_blk is not None:
+                start_row = 0
+            elif n_rows >= 2 and not _has_floating_header_strip(rgb, row0_rects, 0, -cell_h_step):
+                start_row = 1 if _is_boxed_header_line(rgb, row0_rects) else 0
+            else:
+                start_row = 0
+
+            col0_rects = [cells[(r, 0)] for r in range(start_row, n_rows)]
+            if n_cols < 2:
+                start_col = 0
+            elif upper_blk is not None:
+                up_col_xs: list[float] = upper_blk["puzzle_col_xs"]  # type: ignore[assignment]
+                if up_col_xs and (up_col_xs[0] - col_xs[0]) >= 0.5 * median_w:
+                    start_col = 1
+                elif _has_floating_header_strip(rgb, col0_rects, -cell_w_step, 0):
+                    start_col = 0
+                else:
+                    start_col = 1 if _is_boxed_header_line(rgb, col0_rects) else 0
+            elif _has_floating_header_strip(rgb, col0_rects, -cell_w_step, 0):
+                start_col = 0
+            else:
+                start_col = 1 if _is_boxed_header_line(rgb, col0_rects) else 0
+
+            blk["start_row"] = start_row
+            blk["start_col"] = start_col
+            blk["puzzle_col_xs"] = col_xs[start_col:]
+            blk["puzzle_x0"] = min(cells[(start_row, c)].x for c in range(start_col, n_cols))
+            blk["puzzle_x1"] = max(
+                cells[(start_row, c)].x + cells[(start_row, c)].w for c in range(start_col, n_cols)
             )
+            processed_blocks.append((band_idx, blk))
+
+    primary_blk = bands[0][0]
+    p_rows = int(primary_blk["n_rows"])  # type: ignore[arg-type]
+    p_cols = int(primary_blk["n_cols"])  # type: ignore[arg-type]
+
+    global_col_xs: dict[int, float] = {}
+    next_col_offset = p_cols
+    primary_entries: list[MenuEntry] = []
+    secondary_tagged: list[tuple[int, int, MenuEntry]] = []
+
+    row_offset = 0
+    for band_idx, band in enumerate(bands):
+        band_max_row = row_offset
+        for block_idx, blk in enumerate(band):
+            is_primary = band_idx == 0 and block_idx == 0
+            n_rows = int(blk["n_rows"])  # type: ignore[arg-type]
+            n_cols = int(blk["n_cols"])  # type: ignore[arg-type]
+            start_row = int(blk["start_row"])  # type: ignore[arg-type]
+            start_col = int(blk["start_col"])  # type: ignore[arg-type]
+            cells = blk["cells"]  # type: ignore[assignment]
+            col_xs = blk["col_xs"]  # type: ignore[assignment]
+
+            col_map: dict[int, int] = {}
+            for c in range(start_col, n_cols):
+                if is_primary:
+                    col_map[c] = c
+                    global_col_xs[c] = col_xs[c]
+                else:
+                    matched_gc = next(
+                        (gc for gc, gx in global_col_xs.items() if abs(col_xs[c] - gx) <= col_tol),
+                        None,
+                    )
+                    if matched_gc is not None:
+                        col_map[c] = matched_gc
+                    else:
+                        col_map[c] = next_col_offset
+                        global_col_xs[next_col_offset] = col_xs[c]
+                        next_col_offset += 1
+
+            for r in range(start_row, n_rows):
+                gr = row_offset + r
+                if gr > band_max_row:
+                    band_max_row = gr
+                for c in range(start_col, n_cols):
+                    rect = cells[(r, c)]
+                    entry = _classify_grid_cell(
+                        rgb,
+                        data,
+                        w,
+                        h,
+                        rect.x,
+                        rect.y,
+                        rect.x + rect.w,
+                        rect.y + rect.h,
+                        (gr, col_map[c]),
+                        is_hashtag=not is_primary,
+                    )
+                    if is_primary:
+                        primary_entries.append(entry)
+                    else:
+                        secondary_tagged.append((band_idx, block_idx, entry))
+        row_offset = band_max_row + 1
 
     # Sort bright-bordered primary cells first, then row-major (r, c)
     primary_entries.sort(key=lambda e: (not e.bright_border, e.grid_pos or (0, 0)))
 
-    # Detect additional grid rectangles to the right of the primary grid (e.g. MV1 #/#' columns
-    # or MV2's second puzzle rectangle), spanning [ys[0], ys[-1]] with row 0 as column headers.
-    grid_h = ys[-1] - ys[0]
-    p_cw = (xs[-1] - xs[0]) / max(1, cols)
-    p_ch = grid_h / max(1, rows)
-    hvcols = [
-        x
-        for x in range(xs[-1] + max(2, int(p_cw * 0.3)), x_hi)
-        if sum(1 for y in range(ys[0], ys[-1] + 1) if data[y * w + x] > 70) >= grid_h * 0.85
-    ]
-    hvxs = _group_centers(hvcols, max_gap=max_gap)
-    hclusters: list[list[int]] = []
-    for x in hvxs:
-        if not hclusters:
-            hclusters.append([x])
-            continue
-        prev_x = hclusters[-1][-1]
-        gap = x - prev_x
-        if _has_h_bridge(prev_x, x, ys[0]) and 0.75 <= gap / max(1e-6, p_cw) <= 1.25:
-            hclusters[-1].append(x)
-        else:
-            hclusters.append([x])
-
-    hashtag_entries: list[MenuEntry] = []
-    next_col_offset = cols
-    for hcl in hclusters:
-        if len(hcl) - 1 < 1:
-            continue
-        hspan_x = hcl[-1] - hcl[0]
-        hhrows = [
-            y
-            for y in range(y_lo, y_hi)
-            if sum(1 for x in range(hcl[0], hcl[-1] + 1) if data[y * w + x] > 70) >= hspan_x * 0.85
-        ]
-        hys = _group_centers(hhrows, max_gap=max_gap)
-        if (
-            len(hys) == len(ys)
-            and abs(hys[0] - ys[0]) <= p_ch * 0.35
-            and abs(hys[-1] - ys[-1]) <= p_ch * 0.35
-        ):
-            for r in range(1, len(hys) - 1):
-                y0, y1 = hys[r], hys[r + 1]
-                for hc in range(0, len(hcl) - 1):
-                    x0, x1 = hcl[hc], hcl[hc + 1]
-                    hashtag_entries.append(
-                        _classify_grid_cell(
-                            rgb,
-                            data,
-                            w,
-                            h,
-                            x0,
-                            y0,
-                            x1,
-                            y1,
-                            (r, next_col_offset + hc),
-                            is_hashtag=True,
-                        )
-                    )
-            next_col_offset += len(hcl) - 1
-
-    if hashtag_entries:
-        hashtag_entries.sort(
-            key=lambda e: (not e.bright_border, (e.grid_pos[1], e.grid_pos[0]) if e.grid_pos else (0, 0))
+    # Sort secondary/hashtag blocks: bright-bordered first, then band/block order
+    # (column-major in band 0 to preserve MV1 #/#' & MV2 right-grid behavior; row-major in lower bands)
+    secondary_tagged.sort(
+        key=lambda item: (
+            not item[2].bright_border,
+            item[0],
+            item[1],
+            (item[2].grid_pos[1], item[2].grid_pos[0])
+            if (item[0] == 0 and item[2].grid_pos is not None)
+            else (item[2].grid_pos or (0, 0)),
         )
+    )
+    secondary_entries = [item[2] for item in secondary_tagged]
 
-    return (rows, cols), primary_entries + hashtag_entries
+    return (p_rows, p_cols), primary_entries + secondary_entries
+
+
+def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEntry]] | None:
+    """Detect the primary grid and any secondary grid rectangles on Grid menu screens."""
+    w, _h = canvas.size
+    rgb = canvas.convert("RGB")
+    data = canvas.convert("L").tobytes()
+    rects = _find_atomic_rects(canvas, int(w * 0.04), int(w * 0.81), gray_data=data)
+    return _detect_menu_grid_from_rects(canvas, rects, rgb=rgb, data=data)
 
 
 def _is_plus_glyph(glyph: Image.Image, cell_h: int) -> bool:
@@ -564,18 +721,16 @@ def _has_selected_background(rgb: Image.Image, rect: Rect, pad_frac: float = 0.1
     return (olive / max(1, total)) > 0.30
 
 
-def _detect_atomic_boxes(
+def _find_atomic_rects(
     canvas: Image.Image,
     x_lo: int,
     x_hi: int,
     *,
-    detect_selected: bool = False,
-) -> list[MenuEntry]:
-    """Detect closed atomic square boxes in `[x_lo, x_hi)` and classify each by interior glyph."""
+    gray_data: bytes | None = None,
+) -> list[Rect]:
+    """Detect closed atomic square box rectangles in `[x_lo, x_hi)`."""
     w, h = canvas.size
-    rgb = canvas.convert("RGB")
-    gray = canvas.convert("L")
-    data = gray.tobytes()
+    data = gray_data if gray_data is not None else canvas.convert("L").tobytes()
     border_thresh = 80
     y_lo, y_hi = int(h * 0.02), int(h * 0.97)
     max_gap = max(2, int(round(h / 350)))
@@ -681,9 +836,24 @@ def _detect_atomic_boxes(
                     break
             if found is not None:
                 boxes.append(found)
+    return boxes
 
+
+def _classify_atomic_boxes(
+    canvas: Image.Image,
+    boxes: list[Rect],
+    *,
+    detect_selected: bool = False,
+    rgb: Image.Image | None = None,
+    gray_data: bytes | None = None,
+) -> list[MenuEntry]:
+    """Classify a list of atomic box rectangles in row-major order."""
     if not boxes:
         return []
+    w, h = canvas.size
+    if rgb is None:
+        rgb = canvas.convert("RGB")
+    data = gray_data if gray_data is not None else canvas.convert("L").tobytes()
 
     heights = sorted(b.h for b in boxes)
     median_h = heights[len(heights) // 2]
@@ -743,6 +913,20 @@ def _detect_atomic_boxes(
                 )
             )
     return entries
+
+
+def _detect_atomic_boxes(
+    canvas: Image.Image,
+    x_lo: int,
+    x_hi: int,
+    *,
+    detect_selected: bool = False,
+) -> list[MenuEntry]:
+    """Detect closed atomic square boxes in `[x_lo, x_hi)` and classify each by interior glyph."""
+    rgb = canvas.convert("RGB")
+    data = canvas.convert("L").tobytes()
+    boxes = _find_atomic_rects(canvas, x_lo, x_hi, gray_data=data)
+    return _classify_atomic_boxes(canvas, boxes, detect_selected=detect_selected, rgb=rgb, gray_data=data)
 
 
 def _detect_level_list_boxes(canvas: Image.Image) -> list[MenuEntry]:
@@ -817,7 +1001,12 @@ def detect_menu(im: Image.Image) -> MenuState:
             canvas_offset=(off_x, off_y),
         )
 
-    grid_res = _detect_menu_grid(canvas)
+    w, _h = canvas.size
+    rgb = canvas.convert("RGB")
+    data = canvas.convert("L").tobytes()
+    main_rects = _find_atomic_rects(canvas, int(w * 0.04), int(w * 0.81), gray_data=data)
+
+    grid_res = _detect_menu_grid_from_rects(canvas, main_rects, rgb=rgb, data=data)
     if grid_res is not None:
         grid_shape, entries = grid_res
         nav_sections = _detect_section_nav_boxes(canvas)
@@ -833,7 +1022,7 @@ def detect_menu(im: Image.Image) -> MenuState:
             nav_sections=nav_sections,
         )
 
-    boxes = _detect_level_list_boxes(canvas)
+    boxes = _classify_atomic_boxes(canvas, main_rects, detect_selected=False, rgb=rgb, gray_data=data)
     if boxes:
         nav_sections = _detect_section_nav_boxes(canvas)
         if off_x or off_y:

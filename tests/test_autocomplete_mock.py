@@ -1625,8 +1625,10 @@ class TestFullautoMock(unittest.TestCase):
         grid_elig = next(i for i, e in enumerate(m_grid.entries) if e.status == MenuEntryStatus.ELIGIBLE)
 
         # Leave one eligible section in each of the 4 columns:
-        # start at idx 11 (col 2: Flag_1) -> idx 5 (col 0: 5) -> idx 10 (col 1: &'!) -> idx 16 (col 3: Flag_1!)
-        # Plus Phase 2 verifies yellow optional/grid navs column-by-column: idx 3 (&'), 6 (6), 7 (7), 8 (8), 12 (col 2: 5+)
+        # start at idx 11 (col 2: Flag_1) -> proceed forward to idx 16 (col 3: Flag_1!)
+        # -> wrap around to idx 5 (col 0: 5) -> idx 10 (col 1: &'!)
+        # -> Phase 2 verifies yellow optional/grid navs starting after idx 10: idx 12 (col 2: 5+)
+        # -> wrap around to idx 3 (&'), 6 (6), 7 (7), 8 (8).
         yellow_nav = {0, 1, 2, 3, 4, 6, 7, 8, 9, 11, 12}
 
         l2_4c = _with_4col_sidebar(mv2_l2)
@@ -1708,15 +1710,73 @@ class TestFullautoMock(unittest.TestCase):
             )
 
         self.assertEqual(res.outcome, "FULLAUTO_DONE")
-        # Navigated column-by-column across all 4 columns:
-        # start col 2 (11) -> col 0 (5) -> col 1 (10) -> col 3 (16) -> Phase 2 verification (3, 6, 7, 8, 12)
-        self.assertEqual(backend.nav_visited, [11, 5, 10, 16, 3, 6, 7, 8, 12])
+        # Navigated forward from current page (col 2: 11), wrapping around column-by-column:
+        # start col 2 (11) -> col 3 (16) -> wrap col 0 (5) -> col 1 (10)
+        # -> Phase 2 verification forward from 10: col 2 (12) -> wrap col 0 (3, 6, 7, 8)
+        self.assertEqual(backend.nav_visited, [11, 16, 5, 10, 12, 3, 6, 7, 8])
         self.assertEqual(
             backend.clicked_entries,
-            [(11, l1_elig), (5, grid_elig), (10, l2_elig), (16, l1_elig)],
+            [(11, l1_elig), (16, l1_elig), (5, grid_elig), (10, l2_elig)],
         )
         self.assertEqual(res.sections_completed, 4)
         self.assertEqual(res.sections_failed, 0)
+
+    def test_real_screenshot_fullauto_proceeds_to_next_page_after_current(self) -> None:
+        """Fullauto proceeds to the next unsolved page after the current (yellow-highlighted) page."""
+        cases = [
+            # (screenshot, current_selected_idx, expected_next_idx)
+            ("mv2-grid2.png", 14, 15),   # 6+ -> 7+ (not ! at idx 1)
+            ("mv2-grid.png", 5, 6),      # 5 -> 6 (not Flag at idx 0)
+            ("grid-solved.png", 4, 8),   # 5 -> +'! (6..8 completed, not ! at idx 1)
+        ]
+        for fname, exp_start_idx, exp_next_idx in cases:
+            with self.subTest(file=fname):
+                base_im = Image.open(UX / fname).convert("RGB")
+                m_base = detect_menu(base_im)
+                self.assertTrue(m_base.nav_sections[exp_start_idx].selected)
+                self.assertEqual(m_base.nav_sections[exp_next_idx].status, MenuEntryStatus.ELIGIBLE)
+
+                # Paint all grid entries yellow so current page finishes with 0 puzzle clicks and advances
+                all_yellow = base_im.copy()
+                px = all_yellow.load()
+                assert px is not None
+                for e in m_base.entries:
+                    if e.status == MenuEntryStatus.ELIGIBLE:
+                        cx, cy = e.rect.center
+                        half = max(6, min(e.rect.w, e.rect.h) // 6)
+                        for y in range(cy - half, cy + half):
+                            for x in range(cx - half, cx + half):
+                                px[x, y] = (230, 230, 0)
+
+                class _NextPageBackend:
+                    def __init__(self) -> None:
+                        self.clicked_nav_idxs: list[int] = []
+
+                    def capture(self) -> Image.Image:
+                        return all_yellow
+
+                    def click(self, x: int, y: int, button: str) -> None:
+                        if button != "left":
+                            return
+                        for i, s in enumerate(m_base.nav_sections):
+                            if _hit(s.rect, x, y):
+                                self.clicked_nav_idxs.append(i)
+                                return
+
+                    def should_abort(self) -> bool:
+                        # Stop right after recording the first navigation click
+                        return len(self.clicked_nav_idxs) >= 1
+
+                backend = _NextPageBackend()
+                ctrl = SolverController(backend=backend)
+                with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+                    res = ctrl.run_fullauto(
+                        mode="batch",
+                        click_delay=0.0,
+                        menu_transition_delay=0.0,
+                    )
+                self.assertEqual(res.outcome, "ABORTED")
+                self.assertEqual(backend.clicked_nav_idxs, [exp_next_idx])
 
     def test_real_screenshot_mv2_fullauto_column_by_column_order(self) -> None:
         """Starting on MV2 flag, fullauto visits col 0 (flag, !, +', &', ?, 5, 6, 7, 8) before col 1/2/3."""

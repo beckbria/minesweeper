@@ -2548,6 +2548,9 @@ class SolverController:
                     return _make_result("ABORTED", self._abort_message())
 
                 ordered_nav = order_entries_column_major(menu.nav_sections)
+                sel_idx = next((i for i, s in enumerate(ordered_nav) if s.selected), None)
+                if sel_idx is not None:
+                    ordered_nav = ordered_nav[sel_idx + 1 :] + ordered_nav[: sel_idx + 1]
                 next_nav_candidates = [
                     s
                     for s in ordered_nav

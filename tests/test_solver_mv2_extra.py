@@ -223,24 +223,24 @@ class TestRuleDiagramsAndUnitSemantics(unittest.TestCase):
         # Right (valid): [1,2], [1], [], [3,1], [2]
         valid = {(0, 0), (0, 2), (0, 3), (1, 2), (3, 0), (3, 1), (3, 2), (3, 4), (4, 1), (4, 2)}
         self.assertTrue(cons.check_complete(_state_from_grid(5, 5, valid)))
-        # Width 6 circularly consecutive equal lengths [1, 2, 1] is INVALID (wraps first==last)
+        # Width 6 duplicate non-adjacent lengths [1, 2, 1] is INVALID (all runs in a row must be distinct)
         cons6 = SegmentPrime2SConstraint(1, 6)
         self.assertFalse(cons6.check_complete(_state_from_grid(1, 6, {(0, 0), (0, 2), (0, 3), (0, 5)})))
-        # Width 8 distinct [1, 2, 3] is VALID
+        # Width 8 pairwise distinct [1, 2, 3] is VALID
         cons8 = SegmentPrime2SConstraint(1, 8)
         self.assertTrue(
             cons8.check_complete(
                 _state_from_grid(1, 8, {(0, 0), (0, 2), (0, 3), (0, 5), (0, 6), (0, 7)})
             )
         )
-        # Width 9 alternating [1, 2, 1, 2] is VALID (circularly consecutive pairs all differ)
+        # Width 9 alternating [1, 2, 1, 2] is INVALID (duplicate lengths 1 and 2)
         cons9 = SegmentPrime2SConstraint(1, 9)
-        self.assertTrue(
+        self.assertFalse(
             cons9.check_complete(
                 _state_from_grid(1, 9, {(0, 0), (0, 2), (0, 3), (0, 5), (0, 7), (0, 8)})
             )
         )
-        # Width 10 [1, 2, 3, 1] is INVALID (first and last both have length 1)
+        # Width 10 [1, 2, 3, 1] is INVALID (duplicate length 1)
         cons10 = SegmentPrime2SConstraint(1, 10)
         self.assertFalse(
             cons10.check_complete(
@@ -249,7 +249,7 @@ class TestRuleDiagramsAndUnitSemantics(unittest.TestCase):
         )
 
     def test_2sprime_7x7_20_905_regression(self) -> None:
-        """Regression for [2S']7x7-20-905: circular wrap-around forbids row 5 [1, 2, 1], forcing (5, 6) safe and (6, 3) mine."""
+        """Regression for [2S']7x7-20-905: pairwise distinct lengths forbid row 5 [1, 2, 1], forcing (5, 6) safe and (6, 3) mine."""
         board_str = [
             "?  0  ?  F  F  F  1",
             "0  ?  2  F  ?  ?  2",

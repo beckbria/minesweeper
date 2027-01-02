@@ -1465,6 +1465,206 @@ class TestCrossover2Plus1Ampersand(unittest.TestCase):
         self.assertIn(("primary", Action.FLAG, 0, 1), hash_got)
         self.assertIn(("primary", Action.FLAG, 2, 2), hash_got)
 
+    def test_vision_mixed_1_2_hash_unannotated_multi_row_wall_clues(self) -> None:
+        """Regression for [1#][2#][@c]8x8-26-589: unannotated 3- and 4-segment [1W] clues."""
+        from PIL import Image, ImageDraw
+        from mv_solver.models import GridGeometry
+        from mv_solver.vision.cell_classifier import classify_board
+        from mv_solver.vision.glyphs import get_glyph_bank
+
+        bank = get_glyph_bank()
+        board_map = {t.char: t for t in bank.board}
+        letter_map = {t.char: t for t in bank.board_letters}
+        sub_map = {t.char: t for t in bank.hash_subscripts}
+
+        def _sub_tmpl(ch: str):
+            if ch in sub_map:
+                return sub_map[ch]
+            if ch in letter_map:
+                return letter_map[ch]
+            return board_map[ch]
+
+        def _render(tmpl, w: int, h: int, scale: float = 1.0) -> Image.Image:
+            raw = bytes(min(255, max(0, int(round(v * 255 * scale)))) for v in tmpl.norm_vec)
+            return Image.frombytes("L", (bank.size, bank.size), raw).resize(
+                (w, h), Image.Resampling.BILINEAR
+            )
+
+        def _paste(im: Image.Image, src: Image.Image, gx: int, gy: int) -> None:
+            for py in range(src.size[1]):
+                for px in range(src.size[0]):
+                    v = src.getpixel((px, py))
+                    if v > 35:
+                        cur = im.getpixel((gx + px, gy + py))[0]
+                        nv = max(cur, v)
+                        im.putpixel((gx + px, gy + py), (nv, nv, nv))
+
+        # Test both compact 45px cells (exact 8x8 screenshot scale) and large 96px cells.
+        for cell_sz in (45, 96):
+            with self.subTest(cell_sz=cell_sz):
+                # Columns:
+                # 0: unannotated `1 1 / 2` (bright, gray bg - matches (1,6) in [1#][2#][@c]8x8-26-589)
+                # 1: unannotated `1 1 / 1` (bright, black bg)
+                # 2: unannotated `1 1 / 3` (dimmed, gray bg)
+                # 3: unannotated `1 2 / 2` (bright, black bg)
+                # 4: unannotated `1 1 / 1 1` (bright, gray bg)
+                # 5: control annotated `1 2_1W` (must remain 2-segment Wall (1, 2))
+                # 6: control annotated `11_2A` (must remain Area 11, NOT unannotated Wall)
+                # 7: control annotated `12_2X` (must remain Cross (1, 2), NOT unannotated Wall)
+                # 8: control `?` hidden clue
+                ncols = 9
+                im = Image.new("RGB", (ncols * cell_sz + 2, cell_sz + 2), (0, 0, 0))
+                draw = ImageDraw.Draw(im)
+                for ci in range(ncols):
+                    ox, oy = 1 + ci * cell_sz, 1
+                    bg = (78, 78, 78) if ci % 2 == 0 else (0, 0, 0)
+                    draw.rectangle([ox, oy, ox + cell_sz - 1, oy + cell_sz - 1], fill=bg)
+                for ci in range(ncols + 1):
+                    x = 1 + ci * cell_sz
+                    draw.line([(x, 1), (x, 1 + cell_sz)], fill=(230, 230, 230), width=1)
+                draw.line([(1, 1), (1 + ncols * cell_sz, 1)], fill=(230, 230, 230), width=1)
+                draw.line(
+                    [(1, 1 + cell_sz), (1 + ncols * cell_sz, 1 + cell_sz)],
+                    fill=(230, 230, 230),
+                    width=1,
+                )
+
+                def _draw_2row_wall(ci: int, top: tuple[str, str], bot: tuple[str, ...], bright: float = 1.0) -> None:
+                    ox, oy = 1 + ci * cell_sz, 1
+                    dh = max(14, int(round(cell_sz * 0.36)))
+                    dw_1 = max(6, int(round(cell_sz * 0.14)))
+                    dw_n = max(10, int(round(cell_sz * 0.28)))
+                    w0 = dw_1 if top[0] == "1" else dw_n
+                    w1 = dw_1 if top[1] == "1" else dw_n
+                    gap = max(6, int(round(cell_sz * 0.22)))
+                    tw = w0 + gap + w1
+                    tx = ox + (cell_sz - tw) // 2
+                    ty = oy + max(4, int(round(cell_sz * 0.09)))
+                    _paste(im, _render(board_map[top[0]], w0, dh, scale=bright), tx, ty)
+                    _paste(im, _render(board_map[top[1]], w1, dh, scale=bright), tx + w0 + gap, ty)
+
+                    by = oy + int(round(cell_sz * 0.51))
+                    if len(bot) == 1:
+                        bw = dw_1 if bot[0] == "1" else dw_n
+                        bx = ox + (cell_sz - bw) // 2
+                        _paste(im, _render(board_map[bot[0]], bw, dh, scale=bright), bx, by)
+                    else:
+                        bw0 = dw_1 if bot[0] == "1" else dw_n
+                        bw1 = dw_1 if bot[1] == "1" else dw_n
+                        btw = bw0 + gap + bw1
+                        bx = ox + (cell_sz - btw) // 2
+                        _paste(im, _render(board_map[bot[0]], bw0, dh, scale=bright), bx, by)
+                        _paste(im, _render(board_map[bot[1]], bw1, dh, scale=bright), bx + bw0 + gap, by)
+
+                def _draw_annotated_2digit(ci: int, d0: str, d1: str, sub_txt: str) -> None:
+                    ox, oy = 1 + ci * cell_sz, 1
+                    dh = max(15, int(round(cell_sz * 0.38)))
+                    dw_1 = max(6, int(round(cell_sz * 0.14)))
+                    dw_n = max(10, int(round(cell_sz * 0.26)))
+                    w0 = dw_1 if d0 == "1" else dw_n
+                    w1 = dw_1 if d1 == "1" else dw_n
+                    gap = max(4, int(round(cell_sz * 0.12)))
+                    tx = ox + max(3, int(round(cell_sz * 0.12)))
+                    ty = oy + max(5, int(round(cell_sz * 0.18)))
+                    _paste(im, _render(board_map[d0], w0, dh), tx, ty)
+                    _paste(im, _render(board_map[d1], w1, dh), tx + w0 + gap, ty)
+
+                    sh = max(9, int(round(cell_sz * 0.22)))
+                    margin = 1 if cell_sz <= 50 else 2
+                    specs_s = [
+                        (
+                            ch,
+                            max(5, int(sh * (0.60 if ch == "1" else (1.05 if ch in ("M", "W") else 0.85)))),
+                        )
+                        for ch in sub_txt
+                    ]
+                    sgap = max(1, int(sh * 0.14))
+                    total_sw = sum(w for _, w in specs_s) + max(0, len(specs_s) - 1) * sgap
+                    sx = ox + cell_sz - margin - total_sw
+                    sy = oy + cell_sz - margin - sh
+                    for ch, gw in specs_s:
+                        _paste(im, _render(_sub_tmpl(ch), gw, sh), sx, sy)
+                        sx += gw + sgap
+
+                _draw_2row_wall(0, ("1", "1"), ("2",), bright=1.0)
+                _draw_2row_wall(1, ("1", "1"), ("1",), bright=1.0)
+                _draw_2row_wall(2, ("1", "1"), ("3",), bright=0.58)
+                _draw_2row_wall(3, ("1", "2"), ("2",), bright=1.0)
+                _draw_2row_wall(4, ("1", "1"), ("1", "1"), bright=1.0)
+                _draw_annotated_2digit(5, "1", "2", "1W")
+                _draw_annotated_2digit(6, "1", "1", "2A")
+                _draw_annotated_2digit(7, "1", "2", "2X")
+
+                # Col 8: '?' hidden clue
+                ox8, oy8 = 1 + 8 * cell_sz, 1
+                qh = max(18, int(round(cell_sz * 0.48)))
+                qw = max(10, int(round(qh * board_map["?"].aspect)))
+                _paste(
+                    im,
+                    _render(board_map["?"], qw, qh, scale=0.65),
+                    ox8 + (cell_sz - qw) // 2,
+                    oy8 + (cell_sz - qh) // 2,
+                )
+
+                geom = GridGeometry(
+                    rows=1,
+                    cols=ncols,
+                    x_lines=[1 + ci * cell_sz for ci in range(ncols + 1)],
+                    y_lines=[1, 1 + cell_sz],
+                )
+                board = classify_board(
+                    im, geom, has_coloring=True, rules=[RuleId.HASH, RuleId.R2HASH]
+                )
+
+                expected_walls = [
+                    (0, (1, 1, 2)),
+                    (1, (1, 1, 1)),
+                    (2, (1, 1, 3)),
+                    (3, (1, 2, 2)),
+                    (4, (1, 1, 1, 1)),
+                    (5, (1, 2)),
+                ]
+                for ci, exp_wt in expected_walls:
+                    cell = board.cell(0, ci)
+                    self.assertEqual(cell.state, CellState.CLUE, f"cell_sz={cell_sz} col={ci} raw={cell.raw_text!r}")
+                    self.assertEqual(cell.cell_rule, RuleId.W, f"cell_sz={cell_sz} col={ci} raw={cell.raw_text!r}")
+                    self.assertEqual(cell.wall_lengths, exp_wt, f"cell_sz={cell_sz} col={ci}")
+
+                c6 = board.cell(0, 6)
+                self.assertEqual((c6.state, c6.cell_rule, c6.clue_value), (CellState.CLUE, RuleId.R2A, 11))
+                c7 = board.cell(0, 7)
+                self.assertEqual((c7.state, c7.cell_rule, c7.clue_pair), (CellState.CLUE, RuleId.R2X, (1, 2)))
+                c8 = board.cell(0, 8)
+                self.assertEqual(c8.state, CellState.HIDDEN_CLUE)
+
+        # Also verify unannotated 3-segment encrypted Wall (`A A / B`) in `[2E][1#][2#]`.
+        cell_sz = 64
+        im_e = Image.new("RGB", (cell_sz + 2, cell_sz + 2), (0, 0, 0))
+        draw_e = ImageDraw.Draw(im_e)
+        draw_e.rectangle([1, 1, cell_sz, cell_sz], fill=(78, 78, 78))
+        draw_e.rectangle([1, 1, cell_sz + 1, cell_sz + 1], outline=(230, 230, 230), width=1)
+        dh = int(round(cell_sz * 0.36))
+        dw = int(round(cell_sz * 0.25))
+        gap = int(round(cell_sz * 0.16))
+        tx = 1 + (cell_sz - (2 * dw + gap)) // 2
+        ty = 1 + int(round(cell_sz * 0.09))
+        _paste(im_e, _render(letter_map["A"], dw, dh), tx, ty)
+        _paste(im_e, _render(letter_map["A"], dw, dh), tx + dw + gap, ty)
+        _paste(
+            im_e,
+            _render(letter_map["B"], dw, dh),
+            1 + (cell_sz - dw) // 2,
+            1 + int(round(cell_sz * 0.51)),
+        )
+        geom_e = GridGeometry(rows=1, cols=1, x_lines=[1, 1 + cell_sz], y_lines=[1, 1 + cell_sz])
+        board_e = classify_board(
+            im_e, geom_e, has_coloring=True, rules=[RuleId.R2E, RuleId.HASH, RuleId.R2HASH], max_letters=8
+        )
+        ce = board_e.cell(0, 0)
+        self.assertEqual(ce.state, CellState.CLUE)
+        self.assertEqual(ce.cell_rule, RuleId.W)
+        self.assertEqual(ce.wall_tokens, ("A", "A", "B"))
+
 
 if __name__ == "__main__":
     unittest.main()

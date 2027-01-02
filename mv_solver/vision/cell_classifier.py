@@ -649,34 +649,193 @@ def _parse_encrypted_eyesight_prime_clue(
     return None
 
 
-def _is_unannotated_hash_wall_1111(fg_tight: Image.Image) -> bool:
-    """Return True if a `[#]` cell foreground is an unannotated 2x2 `1 1 / 1 1` `[W]` clue."""
+def _row_fg_x_bounds(row_im: Image.Image, thresh: int = 50) -> tuple[int, int] | None:
+    """Return horizontal `(min_x, max_x_exclusive)` of foreground pixels above `thresh`."""
+    rw, rh = row_im.size
+    if rw <= 0 or rh <= 0:
+        return None
+    raw = row_im.tobytes()
+    min_x, max_x = rw, -1
+    for y in range(rh):
+        roff = y * rw
+        for x in range(rw):
+            if raw[roff + x] > thresh:
+                if x < min_x:
+                    min_x = x
+                if x > max_x:
+                    max_x = x
+    if max_x < min_x:
+        return None
+    return (min_x, max_x + 1)
+
+
+def _parse_unannotated_hash_wall(fg_tight: Image.Image) -> tuple[int, ...] | None:
+    """Parse an unannotated 2-row `[W]`/`[1W]` Wall clue inside `[#]` / `[1#][2#]`.
+
+    Handles both 4-segment (`1 1 / 1 1`) and 3-segment (`1 1 / 1`, `1 1 / 2`,
+    `1 1 / 3`, `1 2 / 2`) layouts that omit their bottom-right `W` / `1W`
+    subscript because two equal-height digit rows fill the cell.
+    """
     fw, fh = fg_tight.size
     if fw < 6 or fh < 10:
-        return False
+        return None
     min_digit_h = max(4, int(fh * 0.22))
     row_spans = find_text_lines(fg_tight, thresh=55, min_line_height=min_digit_h)
     if len(row_spans) != 2:
-        return False
-    for ry0, ry1 in row_spans:
-        row_im = fg_tight.crop((0, ry0, fw, ry1))
-        matched_pair = False
-        for split_th in (65, 90, 115, 140):
-            boxes = segment_text_line(
-                row_im, thresh=50, do_strip=False, split_thresh=split_th
-            )
-            if len(boxes) != 2:
+        return None
+    h0 = row_spans[0][1] - row_spans[0][0]
+    h1 = row_spans[1][1] - row_spans[1][0]
+    # Both rows of a 2-row Wall clue share the same digit font size, whereas
+    # a bottom-right rule subscript under a 2-digit clue is noticeably shorter.
+    if h1 < h0 * 0.75 or h1 > h0 * 1.35:
+        return None
+
+    row0_im = fg_tight.crop((0, row_spans[0][0], fw, row_spans[0][1]))
+    top_digits: tuple[int, int] | None = None
+    for split_th in (65, 90, 115, 140):
+        boxes = segment_text_line(row0_im, thresh=50, do_strip=False, split_thresh=split_th)
+        if len(boxes) != 2:
+            continue
+        if any((b[3] - b[1]) < min_digit_h or (b[3] - b[1]) < h0 * 0.75 for b in boxes):
+            continue
+        d0, s0 = recognize_board_glyph(row0_im.crop(boxes[0]), allow_question=False)
+        d1, s1 = recognize_board_glyph(row0_im.crop(boxes[1]), allow_question=False)
+        if d0.isdigit() and d1.isdigit() and s0 > 0.35 and s1 > 0.35:
+            top_digits = (int(d0), int(d1))
+            break
+    if top_digits is None:
+        return None
+
+    row1_im = fg_tight.crop((0, row_spans[1][0], fw, row_spans[1][1]))
+    row1_xbounds = _row_fg_x_bounds(row1_im, thresh=50)
+    if row1_xbounds is None:
+        return None
+    r1_min_x, r1_max_x = row1_xbounds
+
+    for split_th in (65, 90, 115, 140):
+        boxes = segment_text_line(row1_im, thresh=50, do_strip=False, split_thresh=split_th)
+        if len(boxes) == 2:
+            if any((b[3] - b[1]) < min_digit_h or (b[3] - b[1]) < h0 * 0.75 for b in boxes):
                 continue
-            if any((b[3] - b[1]) < min_digit_h for b in boxes):
+            d2, s2 = recognize_board_glyph(row1_im.crop(boxes[0]), allow_question=False)
+            d3, s3 = recognize_board_glyph(row1_im.crop(boxes[1]), allow_question=False)
+            if d2.isdigit() and d3.isdigit() and s2 > 0.35 and s3 > 0.35:
+                wt = tuple(sorted((top_digits[0], top_digits[1], int(d2), int(d3))))
+                if wt in VALID_WALL_TUPLES:
+                    return wt
+        elif len(boxes) == 1:
+            bx0, by0, bx1, by1 = boxes[0]
+            bh = by1 - by0
+            if bh < min_digit_h or bh < h0 * 0.75:
                 continue
-            d0, s0 = recognize_board_glyph(row_im.crop(boxes[0]), allow_question=False)
-            d1, s1 = recognize_board_glyph(row_im.crop(boxes[1]), allow_question=False)
-            if d0 == "1" and d1 == "1" and s0 > 0.35 and s1 > 0.35:
-                matched_pair = True
-                break
-        if not matched_pair:
+            # Ensure no extra subscript glyph on row 1 was dropped at a high split threshold.
+            if bx0 > r1_min_x + 2 or bx1 < r1_max_x - 2:
+                continue
+            # A 3-segment Wall's bottom digit is centered horizontally, unlike a
+            # right-aligned bottom-right rule subscript.
+            cx = 0.5 * (bx0 + bx1)
+            if not (0.30 * fw <= cx <= 0.70 * fw):
+                continue
+            d2, s2 = recognize_board_glyph(row1_im.crop(boxes[0]), allow_question=False)
+            if d2.isdigit() and s2 > 0.35:
+                wt = tuple(sorted((top_digits[0], top_digits[1], int(d2))))
+                if wt in VALID_WALL_TUPLES:
+                    return wt
+    return None
+
+
+def _parse_unannotated_encrypted_hash_wall(
+    fg_tight: Image.Image, max_letters: int
+) -> tuple[str, ...] | None:
+    """Parse an unannotated 2-row encrypted `[W]`/`[1W]` Wall clue inside `[2E]`+`[1#]`."""
+    fw, fh = fg_tight.size
+    if fw < 6 or fh < 10:
+        return None
+    min_digit_h = max(4, int(fh * 0.22))
+    row_spans = find_text_lines(fg_tight, thresh=55, min_line_height=min_digit_h)
+    if len(row_spans) != 2:
+        return None
+    h0 = row_spans[0][1] - row_spans[0][0]
+    h1 = row_spans[1][1] - row_spans[1][0]
+    if h1 < h0 * 0.75 or h1 > h0 * 1.35:
+        return None
+
+    def _valid_wall_tok(ch: str, sc: float, *, max_d: int) -> bool:
+        if not ch or sc <= 0.35:
             return False
-    return True
+        if ch.isdigit():
+            return 1 <= int(ch) <= max_d
+        return ch.isalpha()
+
+    row0_im = fg_tight.crop((0, row_spans[0][0], fw, row_spans[0][1]))
+    top_toks: tuple[str, str] | None = None
+    for split_th in (65, 90, 115, 140):
+        boxes = segment_text_line(row0_im, thresh=50, do_strip=False, split_thresh=split_th)
+        if len(boxes) != 2:
+            continue
+        if any((b[3] - b[1]) < min_digit_h or (b[3] - b[1]) < h0 * 0.75 for b in boxes):
+            continue
+        t0, s0 = recognize_board_encrypted_glyph(
+            row0_im.crop(boxes[0]), max_letters=max_letters, allow_all_digits=True
+        )
+        t1, s1 = recognize_board_encrypted_glyph(
+            row0_im.crop(boxes[1]), max_letters=max_letters, allow_all_digits=True
+        )
+        if _valid_wall_tok(t0, s0, max_d=3) and _valid_wall_tok(t1, s1, max_d=3):
+            top_toks = (t0, t1)
+            break
+    if top_toks is None:
+        return None
+
+    row1_im = fg_tight.crop((0, row_spans[1][0], fw, row_spans[1][1]))
+    row1_xbounds = _row_fg_x_bounds(row1_im, thresh=50)
+    if row1_xbounds is None:
+        return None
+    r1_min_x, r1_max_x = row1_xbounds
+
+    for split_th in (65, 90, 115, 140):
+        boxes = segment_text_line(row1_im, thresh=50, do_strip=False, split_thresh=split_th)
+        if len(boxes) == 2:
+            if any((b[3] - b[1]) < min_digit_h or (b[3] - b[1]) < h0 * 0.75 for b in boxes):
+                continue
+            t2, s2 = recognize_board_encrypted_glyph(
+                row1_im.crop(boxes[0]), max_letters=max_letters, allow_all_digits=True
+            )
+            t3, s3 = recognize_board_encrypted_glyph(
+                row1_im.crop(boxes[1]), max_letters=max_letters, allow_all_digits=True
+            )
+            if _valid_wall_tok(t2, s2, max_d=1) and _valid_wall_tok(t3, s3, max_d=1):
+                toks = (top_toks[0], top_toks[1], t2, t3)
+                if all(t.isdigit() for t in toks):
+                    wt = tuple(sorted(int(t) for t in toks))
+                    if wt not in VALID_WALL_TUPLES:
+                        continue
+                    return tuple(str(d) for d in wt)
+                if any(t.isdigit() and t != "1" for t in toks):
+                    continue
+                return toks
+        elif len(boxes) == 1:
+            bx0, by0, bx1, by1 = boxes[0]
+            bh = by1 - by0
+            if bh < min_digit_h or bh < h0 * 0.75:
+                continue
+            if bx0 > r1_min_x + 2 or bx1 < r1_max_x - 2:
+                continue
+            cx = 0.5 * (bx0 + bx1)
+            if not (0.30 * fw <= cx <= 0.70 * fw):
+                continue
+            t2, s2 = recognize_board_encrypted_glyph(
+                row1_im.crop(boxes[0]), max_letters=max_letters, allow_all_digits=True
+            )
+            if _valid_wall_tok(t2, s2, max_d=3):
+                toks = (top_toks[0], top_toks[1], t2)
+                if all(t.isdigit() for t in toks):
+                    wt = tuple(sorted(int(t) for t in toks))
+                    if wt not in VALID_WALL_TUPLES:
+                        continue
+                    return tuple(str(d) for d in wt)
+                return toks
+    return None
 
 
 def _is_vertical_double_arrow(img: Image.Image) -> bool:
@@ -1805,41 +1964,91 @@ def _classify_cell(
     # Hashtag modes: MV1 `[#]` / `[#']`, MV2 `[2#]`, and mixed MV1+MV2 `[1#][2#]`
     # (standalone or combined with [2E]/[2E^] Encrypted, [2L]/[2L'] Liar, or global rules).
     if is_hash or is_2hash:
-        if is_hash and not is_2e and not is_2l:
-            # Special case: a 4-segment [W] Wall clue (`1 1` / `1 1`) fills the cell
-            # in a 2x2 layout and may omit its bottom-right `W` / `1W` annotation.
-            if _is_unannotated_hash_wall_1111(fg_tight):
-                return Cell(
-                    row=r,
-                    col=c,
-                    state=CellState.CLUE,
-                    wall_lengths=(1, 1, 1, 1),
-                    cell_rule=RuleId.W,
-                    cell_rules=(RuleId.W,),
-                    raw_text="1 1 1 1_W",
-                    colored=colored,
-                    dimmed=dimmed,
+        # If combined with [2L] Liar, peel off any upper-right `?`/`±` superscript before
+        # checking unannotated clues or extracting the bottom-right rule subscript.
+        sup_detected = ""
+        work_full = fg_full
+        work_tight = fg_tight
+        if is_2l:
+            sup_crop, main_no_sup = _extract_2l_superscript_and_main(fg_full)
+            if sup_crop is not None and main_no_sup is not None:
+                cand_sup = _classify_2l_superscript(sup_crop)
+                if cand_sup in ("±", "?"):
+                    sup_detected = cand_sup
+                    sup_full_bytes = bytearray(fg_bytes)
+                    sx0_sup = int(cw * 0.68)
+                    sy1_sup = min(ch, max(int(ch * 0.22) + 2, int(ch * 0.35)))
+                    for gy in range(sy1_sup):
+                        roff = gy * cw
+                        for gx in range(sx0_sup, cw):
+                            sup_full_bytes[roff + gx] = 0
+                    work_full = Image.frombytes("L", (cw, ch), bytes(sup_full_bytes))
+                    work_tight = _crop_tight_fg(work_full, thresh=1) or fg_tight
+        liar_marked = sup_detected == "±"
+
+        if is_hash:
+            # Special case: 2-row 3- or 4-segment [W]/[1W] Wall clues (`1 1 / 2`,
+            # `1 1 / 1 1`, etc.) fill the cell and may omit their bottom-right
+            # `W` / `1W` annotation (especially in `[1#][2#]` where `1W` is wide).
+            if is_2e:
+                wtoks_u = _parse_unannotated_encrypted_hash_wall(
+                    work_tight, max_letters=max_letters
                 )
-            # Special case: arrowed [E'] Eyesight' clues (`↔d` / `↕d`) omit their
-            # bottom-right `E'` annotation in `[#]` / `[#']` (and `[+#]` / `[+#']`).
-            ep_res = _parse_eyesight_prime_clue(
-                fg_tight, max_diff=max(grid.rows, grid.cols) * 2, require_arrow=True
-            )
-            if ep_res is not None:
-                val, cdir = ep_res
-                prefix = "↕" if cdir == "V" else "↔"
-                return Cell(
-                    row=r,
-                    col=c,
-                    state=CellState.CLUE,
-                    clue_value=val,
-                    clue_dir=cdir,
-                    cell_rule=RuleId.E_PRIME,
-                    cell_rules=(RuleId.E_PRIME,),
-                    raw_text=f"{prefix}{val}_E'",
-                    colored=colored,
-                    dimmed=dimmed,
+                if wtoks_u is not None:
+                    wlen_u = (
+                        tuple(sorted(int(t) for t in wtoks_u))
+                        if all(t.isdigit() for t in wtoks_u)
+                        else None
+                    )
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        wall_lengths=wlen_u,
+                        wall_tokens=wtoks_u,
+                        cell_rule=RuleId.W,
+                        cell_rules=(RuleId.W,),
+                        raw_text=f"{' '.join(wtoks_u)}{sup_detected}_W",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+            else:
+                wt_u = _parse_unannotated_hash_wall(work_tight)
+                if wt_u is not None:
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        wall_lengths=wt_u,
+                        cell_rule=RuleId.W,
+                        cell_rules=(RuleId.W,),
+                        raw_text=f"{' '.join(str(d) for d in wt_u)}{sup_detected}_W",
+                        colored=colored,
+                        dimmed=dimmed,
+                        liar_marked=liar_marked,
+                    )
+            if not is_2e and not is_2l:
+                # Special case: arrowed [E'] Eyesight' clues (`↔d` / `↕d`) omit their
+                # bottom-right `E'` annotation in `[#]` / `[#']` (and `[+#]` / `[+#']`).
+                ep_res = _parse_eyesight_prime_clue(
+                    fg_tight, max_diff=max(grid.rows, grid.cols) * 2, require_arrow=True
                 )
+                if ep_res is not None:
+                    val, cdir = ep_res
+                    prefix = "↕" if cdir == "V" else "↔"
+                    return Cell(
+                        row=r,
+                        col=c,
+                        state=CellState.CLUE,
+                        clue_value=val,
+                        clue_dir=cdir,
+                        cell_rule=RuleId.E_PRIME,
+                        cell_rules=(RuleId.E_PRIME,),
+                        raw_text=f"{prefix}{val}_E'",
+                        colored=colored,
+                        dimmed=dimmed,
+                    )
         corner_x0, corner_y0 = int(cw * 0.65), int(ch * 0.75)
         corner_px = sum(
             1
@@ -1866,25 +2075,6 @@ def _classify_cell(
                 colored=colored,
                 dimmed=dimmed,
             )
-
-        # If combined with [2L] Liar, peel off any upper-right `?`/`±` superscript before
-        # extracting the bottom-right rule subscript and main glyph.
-        sup_detected = ""
-        work_full = fg_full
-        if is_2l:
-            sup_crop, main_no_sup = _extract_2l_superscript_and_main(fg_full)
-            if sup_crop is not None and main_no_sup is not None:
-                cand_sup = _classify_2l_superscript(sup_crop)
-                if cand_sup in ("±", "?"):
-                    sup_detected = cand_sup
-                    sup_full_bytes = bytearray(fg_bytes)
-                    sx0_sup = int(cw * 0.68)
-                    sy1_sup = min(ch, max(int(ch * 0.22) + 2, int(ch * 0.35)))
-                    for gy in range(sy1_sup):
-                        roff = gy * cw
-                        for gx in range(sx0_sup, cw):
-                            sup_full_bytes[roff + gx] = 0
-                    work_full = Image.frombytes("L", (cw, ch), bytes(sup_full_bytes))
 
         sub_crop, main_tight = _extract_hash_subscript_and_main(work_full)
         if sub_crop is None or main_tight is None:
@@ -1915,7 +2105,6 @@ def _classify_cell(
             )
         single_rule = cell_rules[0] if len(cell_rules) == 1 else None
         rule_set = set(cell_rules)
-        liar_marked = sup_detected == "±"
 
         if RuleId.R2X in rule_set:
             for split_th in (70, 80, 110, 135):

@@ -223,9 +223,73 @@ class TestRuleDiagramsAndUnitSemantics(unittest.TestCase):
         # Right (valid): [1,2], [1], [], [3,1], [2]
         valid = {(0, 0), (0, 2), (0, 3), (1, 2), (3, 0), (3, 1), (3, 2), (3, 4), (4, 1), (4, 2)}
         self.assertTrue(cons.check_complete(_state_from_grid(5, 5, valid)))
-        # Width 6 non-adjacent equal lengths [1, 2, 1] is VALID (only consecutive must differ)
+        # Width 6 circularly consecutive equal lengths [1, 2, 1] is INVALID (wraps first==last)
         cons6 = SegmentPrime2SConstraint(1, 6)
-        self.assertTrue(cons6.check_complete(_state_from_grid(1, 6, {(0, 0), (0, 2), (0, 3), (0, 5)})))
+        self.assertFalse(cons6.check_complete(_state_from_grid(1, 6, {(0, 0), (0, 2), (0, 3), (0, 5)})))
+        # Width 8 distinct [1, 2, 3] is VALID
+        cons8 = SegmentPrime2SConstraint(1, 8)
+        self.assertTrue(
+            cons8.check_complete(
+                _state_from_grid(1, 8, {(0, 0), (0, 2), (0, 3), (0, 5), (0, 6), (0, 7)})
+            )
+        )
+        # Width 9 alternating [1, 2, 1, 2] is VALID (circularly consecutive pairs all differ)
+        cons9 = SegmentPrime2SConstraint(1, 9)
+        self.assertTrue(
+            cons9.check_complete(
+                _state_from_grid(1, 9, {(0, 0), (0, 2), (0, 3), (0, 5), (0, 7), (0, 8)})
+            )
+        )
+        # Width 10 [1, 2, 3, 1] is INVALID (first and last both have length 1)
+        cons10 = SegmentPrime2SConstraint(1, 10)
+        self.assertFalse(
+            cons10.check_complete(
+                _state_from_grid(1, 10, {(0, 0), (0, 2), (0, 3), (0, 5), (0, 6), (0, 7), (0, 9)})
+            )
+        )
+
+    def test_2sprime_7x7_20_905_regression(self) -> None:
+        """Regression for [2S']7x7-20-905: circular wrap-around forbids row 5 [1, 2, 1], forcing (5, 6) safe and (6, 3) mine."""
+        board_str = [
+            "?  0  ?  F  F  F  1",
+            "0  ?  2  F  ?  ?  2",
+            "0  ?  2  3  3  3  F",
+            "2  2  2  F  F  ?  F",
+            "F  F  3  5  F  .  .",
+            "F  5  ?  F  F  ?  .",
+            "?  F  F  .  .  .  .",
+        ]
+        grid = [row.split() for row in board_str]
+        cells: list[list[Cell]] = []
+        for r, row in enumerate(grid):
+            cell_row: list[Cell] = []
+            for c, tok in enumerate(row):
+                if tok == ".":
+                    cell_row.append(Cell(r, c, CellState.UNREVEALED))
+                elif tok == "F":
+                    cell_row.append(Cell(r, c, CellState.FLAG))
+                elif tok == "?":
+                    cell_row.append(Cell(r, c, CellState.HIDDEN_CLUE, raw_text="?"))
+                else:
+                    cell_row.append(Cell(r, c, CellState.CLUE, clue_value=int(tok), raw_text=tok))
+            cells.append(cell_row)
+        board = Board(rows=7, cols=7, cells=cells)
+        hud = HudInfo(
+            rules=[RuleId.R2S_PRIME],
+            total_mines=20,
+            remaining_mines=4,
+            remaining_cells=7,
+        )
+        gs = GameState(
+            status=GameStatus.PLAYING,
+            dialog=DialogInfo(),
+            hud=hud,
+            board=board,
+        )
+        moves = SolverEngine().find_forced_moves(gs, find_all=True)
+        moves_by_pos = {(m.row, m.col): m.action for m in moves}
+        self.assertEqual(moves_by_pos.get((5, 6)), Action.REVEAL)
+        self.assertEqual(moves_by_pos.get((6, 3)), Action.FLAG)
 
     def test_2z_rule_diagrams(self) -> None:
         cmask = [(r + c) % 2 == 1 for r in range(5) for c in range(5)]

@@ -150,24 +150,36 @@ class Segment2SConstraint(RuleConstraint):
 
 
 def _valid_segment_prime_mask(mask: int, cols: int) -> bool:
-    """Return True iff no two consecutive mine runs in `mask` have equal length."""
+    """Return True iff no two circularly consecutive mine runs in `mask` have equal length."""
+    first_len = 0
     prev_len = 0
     cur_len = 0
+    run_count = 0
     for c in range(cols):
         if (mask >> c) & 1:
             cur_len += 1
         elif cur_len:
             if cur_len == prev_len:
                 return False
+            if run_count == 0:
+                first_len = cur_len
             prev_len = cur_len
+            run_count += 1
             cur_len = 0
-    if cur_len and cur_len == prev_len:
+    if cur_len:
+        if cur_len == prev_len:
+            return False
+        if run_count == 0:
+            first_len = cur_len
+        prev_len = cur_len
+        run_count += 1
+    if run_count >= 2 and prev_len == first_len:
         return False
     return True
 
 
 class SegmentPrime2SConstraint(RuleConstraint):
-    """Rule [2S'] Segment': no two consecutive mine segments in the same row have equal length."""
+    """Rule [2S'] Segment': no two circularly consecutive mine segments in the same row have equal length."""
 
     rule_id = RuleId.R2S_PRIME
     is_clue_rule = False

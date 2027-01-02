@@ -124,13 +124,24 @@ class TestVisionMenu(unittest.TestCase):
                     self.assertEqual(h_cnts[MenuEntryStatus.LOCKED], h_locked)
                     self.assertEqual(h_cnts[MenuEntryStatus.ELIGIBLE], h_elig)
 
-                    # All primary entries must precede all right-rectangle entries
-                    seen_hashtag = False
-                    for e in ms.entries:
-                        if e.is_hashtag:
-                            seen_hashtag = True
-                        else:
-                            self.assertFalse(seen_hashtag)
+                    # Entries must be ordered in 4 priority tiers:
+                    # primary bright -> secondary bright -> primary dim -> secondary dim
+                    tiers = [(not e.bright_border, e.is_hashtag) for e in ms.entries]
+                    self.assertEqual(tiers, sorted(tiers))
+
+                    if fname == "mv2-grid.png":
+                        self.assertEqual(
+                            {e.grid_pos for e in ms.entries[:49]},
+                            {(r, c) for r in range(1, 8) for c in range(1, 8)},
+                        )
+                        self.assertTrue(all(e.bright_border and not e.is_hashtag for e in ms.entries[:49]))
+                        self.assertEqual(
+                            {e.grid_pos for e in ms.entries[49:63]},
+                            {(r, c) for r in range(1, 8) for c in (11, 12)},
+                        )
+                        self.assertTrue(all(e.bright_border and e.is_hashtag for e in ms.entries[49:63]))
+                        self.assertTrue(all(not e.bright_border and not e.is_hashtag for e in ms.entries[63:124]))
+                        self.assertTrue(all(not e.bright_border and e.is_hashtag for e in ms.entries[124:]))
 
                     # Header row 0 and primary col 0 must be excluded
                     for e in primary:

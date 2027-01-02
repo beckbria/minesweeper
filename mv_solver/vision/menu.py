@@ -529,7 +529,7 @@ def _detect_menu_grid_from_rects(
                         secondary_tagged.append((band_idx, block_idx, entry))
         row_offset = band_max_row + 1
 
-    # Sort bright-bordered primary cells first, then row-major (r, c)
+    # Sort primary cells: bright-bordered first, then row-major (r, c)
     primary_entries.sort(key=lambda e: (not e.bright_border, e.grid_pos or (0, 0)))
 
     # Sort secondary/hashtag blocks: bright-bordered first, then band/block order
@@ -546,7 +546,17 @@ def _detect_menu_grid_from_rects(
     )
     secondary_entries = [item[2] for item in secondary_tagged]
 
-    return (p_rows, p_cols), primary_entries + secondary_entries
+    # Prioritize all bright-bordered squares before dimmed ones:
+    # primary bright (left 7x7) -> secondary bright (e.g. MV2 right 2x7 / MV1 # 1x7)
+    # -> primary dim -> secondary dim.
+    ordered_entries = (
+        [e for e in primary_entries if e.bright_border]
+        + [e for e in secondary_entries if e.bright_border]
+        + [e for e in primary_entries if not e.bright_border]
+        + [e for e in secondary_entries if not e.bright_border]
+    )
+
+    return (p_rows, p_cols), ordered_entries
 
 
 def _detect_menu_grid(canvas: Image.Image) -> tuple[tuple[int, int], list[MenuEntry]] | None:

@@ -1307,7 +1307,7 @@ class TestFullautoMock(unittest.TestCase):
             return out
 
         # Pick 1 eligible entry on mv2-levels0, an earlier dimmed entry (EM5) + a later white entry (UEL&5) on mv2-levels2,
-        # and 1 primary-rectangle + 1 right-rectangle entry on mv2-grid.
+        # and 1 dimmed primary-rectangle + 1 bright right-rectangle (2x7) + 1 dimmed right-rectangle entry on mv2-grid.
         l0_idx = next(i for i, e in enumerate(m_l0.entries) if e.status == MenuEntryStatus.ELIGIBLE)
         l2_dim_idx = next(
             i for i, e in enumerate(m_l2.entries)
@@ -1317,13 +1317,17 @@ class TestFullautoMock(unittest.TestCase):
             i for i, e in enumerate(m_l2.entries)
             if i > l2_dim_idx and e.status == MenuEntryStatus.ELIGIBLE and e.bright_border
         )
-        grid_pri_idx = next(
+        grid_pri_dim_idx = next(
             i for i, e in enumerate(m_grid.entries)
-            if e.status == MenuEntryStatus.ELIGIBLE and not e.is_hashtag
+            if e.status == MenuEntryStatus.ELIGIBLE and not e.is_hashtag and not e.bright_border
         )
-        grid_sec_idx = next(
+        grid_sec_bright_idx = next(
             i for i, e in enumerate(m_grid.entries)
-            if e.status == MenuEntryStatus.ELIGIBLE and e.is_hashtag
+            if e.status == MenuEntryStatus.ELIGIBLE and e.is_hashtag and e.bright_border
+        )
+        grid_sec_dim_idx = next(
+            i for i, e in enumerate(m_grid.entries)
+            if e.status == MenuEntryStatus.ELIGIBLE and e.is_hashtag and not e.bright_border
         )
 
         # In sidebar (column-major): mark all non-locked sections yellow EXCEPT idx 3 (&') and idx 5 (5);
@@ -1334,12 +1338,12 @@ class TestFullautoMock(unittest.TestCase):
         pages_base = {
             0: (mv2_l0, m_l0.entries, m_l0.nav_sections, {l0_idx}),
             3: (mv2_l2, m_l2.entries, m_l2.nav_sections, {l2_dim_idx, l2_bright_after_dim_idx}),
-            5: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_pri_idx, grid_sec_idx}),
+            5: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_pri_dim_idx, grid_sec_bright_idx, grid_sec_dim_idx}),
             6: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
             7: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
             8: (mv2_grid, m_grid.entries, m_grid.nav_sections, set()),
             10: (mv2_l2, m_l2.entries, m_l2.nav_sections, {l2_dim_idx}),
-            12: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_sec_idx}),
+            12: (mv2_grid, m_grid.entries, m_grid.nav_sections, {grid_sec_bright_idx}),
         }
 
         class _Mv2FullautoBackend:
@@ -1414,22 +1418,131 @@ class TestFullautoMock(unittest.TestCase):
         # Solved entries in expected order:
         # - mv2-levels0 entry
         # - mv2-levels2 earlier darker-grey entry before lower white entry (row-major, not skipped!)
-        # - mv2-grid primary rectangle entry before right-rectangle entry
+        # - mv2-grid bright right-rectangle (2x7) before dimmed left-rectangle before dimmed right-rectangle
         # - &'! verified yellow page darker-grey entry
-        # - 5+ verified grid right-rectangle entry
+        # - 5+ verified grid bright right-rectangle entry
         self.assertEqual(
             backend.clicked_entries,
             [
                 (0, l0_idx),
                 (3, l2_dim_idx),
                 (3, l2_bright_after_dim_idx),
-                (5, grid_pri_idx),
-                (5, grid_sec_idx),
+                (5, grid_sec_bright_idx),
+                (5, grid_pri_dim_idx),
+                (5, grid_sec_dim_idx),
                 (10, l2_dim_idx),
-                (12, grid_sec_idx),
+                (12, grid_sec_bright_idx),
             ],
         )
-        self.assertEqual(res.sections_completed, 7)
+        self.assertEqual(res.sections_completed, 8)
+        self.assertEqual(res.sections_failed, 0)
+
+    def test_real_screenshot_mv2_grid_four_tier_bright_priority(self) -> None:
+        """On mv2-grid, autocomplete solves left 7x7 bright -> right 2x7 bright -> left dim -> right dim."""
+        mv2_grid = Image.open(UX / "mv2-grid.png").convert("RGB")
+        finish_im = Image.open(UX / "auto-finish-checkmark.png").convert("RGB")
+        pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
+        reader = ScreenReader()
+        finish_btn = reader.read(finish_im).finish_button
+        assert finish_btn is not None
+        pc_back_btn = reader.read(pc_im).dialog.buttons["Back"]
+
+        m_orig = detect_menu(mv2_grid)
+        # Clear the interior of one completed bright 7x7 left-grid cell so all 4 tiers have an eligible square
+        pri_bright_entry = next(e for e in m_orig.entries if not e.is_hashtag and e.bright_border)
+        base_im = mv2_grid.copy()
+        px = base_im.load()
+        assert px is not None
+        pad = max(4, int(min(pri_bright_entry.rect.w, pri_bright_entry.rect.h) * 0.16))
+        for y in range(pri_bright_entry.rect.y + pad, pri_bright_entry.rect.y + pri_bright_entry.rect.h - pad):
+            for x in range(pri_bright_entry.rect.x + pad, pri_bright_entry.rect.x + pri_bright_entry.rect.w - pad):
+                px[x, y] = (0, 0, 0)
+
+        m_grid = detect_menu(base_im)
+        pri_bright_idx = next(
+            i for i, e in enumerate(m_grid.entries)
+            if e.status == MenuEntryStatus.ELIGIBLE and not e.is_hashtag and e.bright_border
+        )
+        sec_bright_idx = next(
+            i for i, e in enumerate(m_grid.entries)
+            if e.status == MenuEntryStatus.ELIGIBLE and e.is_hashtag and e.bright_border
+        )
+        pri_dim_idx = next(
+            i for i, e in enumerate(m_grid.entries)
+            if e.status == MenuEntryStatus.ELIGIBLE and not e.is_hashtag and not e.bright_border
+        )
+        sec_dim_idx = next(
+            i for i, e in enumerate(m_grid.entries)
+            if e.status == MenuEntryStatus.ELIGIBLE and e.is_hashtag and not e.bright_border
+        )
+        keep = {pri_bright_idx, sec_bright_idx, pri_dim_idx, sec_dim_idx}
+
+        def _paint_others_yellow(active_keep: set[int]) -> Image.Image:
+            out = base_im.copy()
+            opx = out.load()
+            assert opx is not None
+            for i, e in enumerate(m_grid.entries):
+                if i in active_keep or e.status != MenuEntryStatus.ELIGIBLE:
+                    continue
+                cx, cy = e.rect.center
+                half = max(6, min(e.rect.w, e.rect.h) // 6)
+                for y in range(cy - half, cy + half):
+                    for x in range(cx - half, cx + half):
+                        opx[x, y] = (230, 230, 0)
+            return out
+
+        class _FourTierBackend:
+            def __init__(self) -> None:
+                self.phase = "menu"
+                self.remaining = set(keep)
+                self.clicked_order: list[int] = []
+
+            def capture(self) -> Image.Image:
+                if self.phase == "finish":
+                    return finish_im
+                if self.phase == "perfect":
+                    return pc_im
+                return _paint_others_yellow(self.remaining)
+
+            def click(self, x: int, y: int, button: str) -> None:
+                if button != "left":
+                    return
+                if self.phase == "finish":
+                    if _hit(finish_btn, x, y):
+                        self.phase = "perfect"
+                    return
+                if self.phase == "perfect":
+                    if _hit(pc_back_btn, x, y):
+                        self.phase = "menu"
+                    return
+                for idx in list(self.remaining):
+                    if _hit(m_grid.entries[idx].rect, x, y):
+                        self.remaining.remove(idx)
+                        self.clicked_order.append(idx)
+                        self.phase = "finish"
+                        return
+
+            def should_abort(self) -> bool:
+                return False
+
+        backend = _FourTierBackend()
+        ctrl = SolverController(backend=backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl.run_autocomplete(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+            )
+
+        self.assertEqual(res.outcome, "AUTOCOMPLETE_DONE")
+        self.assertEqual(
+            backend.clicked_order,
+            [pri_bright_idx, sec_bright_idx, pri_dim_idx, sec_dim_idx],
+        )
+        self.assertEqual(res.sections_completed, 4)
         self.assertEqual(res.sections_failed, 0)
 
     def test_real_screenshot_mv2_four_column_sidebar_navigation(self) -> None:

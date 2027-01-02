@@ -2322,11 +2322,15 @@ class SolverController:
                     sections_failed += 1
                     continue
 
-            solve_kwargs: dict[str, object] = (
-                {"solve_to": level_list_target, "solve_count": None}
-                if expected_kind == MenuScreenKind.LEVEL_LIST
-                else {"solve_count": 1, "solve_to": None}
-            )
+            if target.solve_to_target is not None:
+                solve_kwargs: dict[str, object] = {
+                    "solve_to": target.solve_to_target,
+                    "solve_count": None,
+                }
+            elif expected_kind == MenuScreenKind.LEVEL_LIST:
+                solve_kwargs = {"solve_to": level_list_target, "solve_count": None}
+            else:
+                solve_kwargs = {"solve_count": 1, "solve_to": None}
             res = self.run(
                 mode=mode,
                 dry_run=False,

@@ -124,6 +124,9 @@ class TestVisionMenu(unittest.TestCase):
                     self.assertEqual(h_cnts[MenuEntryStatus.LOCKED], h_locked)
                     self.assertEqual(h_cnts[MenuEntryStatus.ELIGIBLE], h_elig)
 
+                    # Classic single-band boxed-header grids never emit solve_to_target entries
+                    self.assertTrue(all(e.solve_to_target is None for e in ms.entries))
+
                     # Entries must be ordered in 4 priority tiers:
                     # primary bright -> secondary bright -> primary dim -> secondary dim
                     tiers = [(not e.bright_border, e.is_hashtag) for e in ms.entries]
@@ -196,10 +199,10 @@ class TestVisionMenu(unittest.TestCase):
                 ms = detect_menu(im)
                 self.assertEqual(ms.kind, MenuScreenKind.GRID)
                 self.assertEqual(ms.grid_shape, (7, 7))
-                self.assertEqual(len(ms.entries), 154)
+                self.assertEqual(len(ms.entries), 157)
                 cnts = self._counts(ms.entries)
                 self.assertEqual(cnts[MenuEntryStatus.COMPLETED], 36)
-                self.assertEqual(cnts[MenuEntryStatus.ELIGIBLE], 118)
+                self.assertEqual(cnts[MenuEntryStatus.ELIGIBLE], 121)
                 self.assertEqual(cnts[MenuEntryStatus.LOCKED], 0)
 
                 # Unique grid_pos across all 5 blocks; primary (top-left 7x7) precedes secondary blocks
@@ -212,11 +215,25 @@ class TestVisionMenu(unittest.TestCase):
                         seen_secondary = True
                     else:
                         self.assertFalse(seen_secondary)
-                    # Boxed bottom-left row headers (#, E2#, L2#) sit around x ~ 0.07..0.107; must be excluded
-                    self.assertGreater(e.rect.center[0], im.width * 0.105)
+                    self.assertGreater(e.rect.center[0], im.width * 0.06)
                     self.assertLess(e.rect.center[0], im.width * 0.80)
 
-                # Exact block-by-block counts: top-left (49), top-mid (49), top-right (14), bot-left (21), bot-mid (21)
+                # Lower-left boxed #, E2#, L2# squares are clickable entries solved to count 10
+                solve10 = [e for e in ms.entries if e.solve_to_target == 10]
+                regular = [e for e in ms.entries if e.solve_to_target is None]
+                self.assertEqual(len(solve10), 3)
+                self.assertEqual(len(regular), 154)
+                self.assertEqual([e.grid_pos for e in solve10], [(7, -1), (8, -1), (9, -1)])
+                for e in solve10:
+                    self.assertEqual(e.status, MenuEntryStatus.ELIGIBLE)
+                    self.assertTrue(e.is_hashtag)
+                    self.assertTrue(e.bright_border)
+                    self.assertLess(e.rect.center[0], im.width * 0.115)
+                for e in regular:
+                    self.assertGreater(e.rect.center[0], im.width * 0.105)
+
+                # Exact block-by-block counts:
+                # top-left (49), top-mid (49), top-right (14), bot-left (24 = 3 solve10 + 21), bot-mid (21)
                 top_left = [e for e in ms.entries if e.grid_pos is not None and e.grid_pos[0] < 7 and e.grid_pos[1] < 7]
                 top_mid = [e for e in ms.entries if e.grid_pos is not None and e.grid_pos[0] < 7 and 7 <= e.grid_pos[1] < 14]
                 top_right = [e for e in ms.entries if e.grid_pos is not None and e.grid_pos[0] < 7 and e.grid_pos[1] >= 14]
@@ -228,35 +245,76 @@ class TestVisionMenu(unittest.TestCase):
                 self.assertEqual(self._counts(top_mid)[MenuEntryStatus.COMPLETED], 10)
                 self.assertEqual(len(top_right), 14)
                 self.assertEqual(self._counts(top_right)[MenuEntryStatus.COMPLETED], 10)
-                self.assertEqual(len(bot_left), 21)
+                self.assertEqual(len(bot_left), 24)
                 self.assertEqual(self._counts(bot_left)[MenuEntryStatus.COMPLETED], 2)
                 self.assertEqual(len(bot_mid), 21)
                 self.assertEqual(self._counts(bot_mid)[MenuEntryStatus.COMPLETED], 4)
 
-        # Edge cases: even when all 154 puzzle cells are completed (yellow) or #, E2#, L2# turn yellow,
-        # the exact 154 puzzle squares are detected and #, E2#, L2# stay excluded.
+        # Edge cases:
+        # 1) All 154 regular squares yellow while #, E2#, L2# remain white -> 154 completed, 3 eligible (solve_to_target=10)
         native_ms = detect_menu(base)
-        all_yellow = base.copy()
-        px = all_yellow.load()
+        reg_yellow = base.copy()
+        px = reg_yellow.load()
         assert px is not None
         for e in native_ms.entries:
-            if e.status != MenuEntryStatus.COMPLETED:
+            if e.solve_to_target is None and e.status != MenuEntryStatus.COMPLETED:
                 cx, cy = e.rect.center
                 half = max(6, min(e.rect.w, e.rect.h) // 6)
                 for y in range(cy - half, cy + half):
                     for x in range(cx - half, cx + half):
                         px[x, y] = (230, 230, 0)
+        ms_reg_y = detect_menu(reg_yellow)
+        self.assertEqual(ms_reg_y.kind, MenuScreenKind.GRID)
+        self.assertEqual(len(ms_reg_y.entries), 157)
+        self.assertEqual(self._counts(ms_reg_y.entries)[MenuEntryStatus.COMPLETED], 154)
+        self.assertEqual(self._counts(ms_reg_y.entries)[MenuEntryStatus.ELIGIBLE], 3)
+        self.assertEqual(
+            [e.grid_pos for e in ms_reg_y.entries if e.status == MenuEntryStatus.ELIGIBLE],
+            [(7, -1), (8, -1), (9, -1)],
+        )
+
+        # 2) Painting #, E2#, L2# glyphs yellow marks all 157 entries completed
+        all_yellow = reg_yellow.copy()
+        px_all = all_yellow.load()
+        assert px_all is not None
         for y in range(1006, 1252):
             for x in range(183, 260):
-                r, g, b = px[x, y]
+                r, g, b = px_all[x, y]
                 if r > 150 and g > 150 and b > 150:
-                    px[x, y] = (230, 230, 0)
+                    px_all[x, y] = (230, 230, 0)
         ms_all_y = detect_menu(all_yellow)
         self.assertEqual(ms_all_y.kind, MenuScreenKind.GRID)
-        self.assertEqual(len(ms_all_y.entries), 154)
-        self.assertEqual(self._counts(ms_all_y.entries)[MenuEntryStatus.COMPLETED], 154)
+        self.assertEqual(len(ms_all_y.entries), 157)
+        self.assertEqual(self._counts(ms_all_y.entries)[MenuEntryStatus.COMPLETED], 157)
         self.assertEqual(self._counts(ms_all_y.entries)[MenuEntryStatus.ELIGIBLE], 0)
-        self.assertGreater(min(e.rect.center[0] for e in ms_all_y.entries), base.width * 0.105)
+        self.assertEqual(sum(1 for e in ms_all_y.entries if e.solve_to_target == 10), 3)
+
+        # 3) A lock icon pasted over E2# classifies it as LOCKED while keeping solve_to_target=10
+        ll_im = Image.open(UX / "level-list-unsolved.png").convert("RGB")
+        lock_entry = next(e for e in detect_menu(ll_im).entries if e.status == MenuEntryStatus.LOCKED)
+        lpad = max(3, int(min(lock_entry.rect.w, lock_entry.rect.h) * 0.14))
+        lock_crop = ll_im.crop((
+            lock_entry.rect.x + lpad,
+            lock_entry.rect.y + lpad,
+            lock_entry.rect.x + lock_entry.rect.w - lpad,
+            lock_entry.rect.y + lock_entry.rect.h - lpad,
+        ))
+        e2_hash = next(e for e in native_ms.entries if e.grid_pos == (8, -1))
+        with_lock = base.copy()
+        draw = ImageDraw.Draw(with_lock)
+        tp = max(3, int(min(e2_hash.rect.w, e2_hash.rect.h) * 0.16))
+        draw.rectangle(
+            (e2_hash.rect.x + tp, e2_hash.rect.y + tp, e2_hash.rect.x + e2_hash.rect.w - tp, e2_hash.rect.y + e2_hash.rect.h - tp),
+            fill=(0, 0, 0),
+        )
+        with_lock.paste(
+            lock_crop.resize((e2_hash.rect.w - 2 * tp, e2_hash.rect.h - 2 * tp), Image.Resampling.LANCZOS),
+            (e2_hash.rect.x + tp, e2_hash.rect.y + tp),
+        )
+        ms_lock = detect_menu(with_lock)
+        e2_after = next(e for e in ms_lock.entries if e.grid_pos == (8, -1))
+        self.assertEqual(e2_after.status, MenuEntryStatus.LOCKED)
+        self.assertEqual(e2_after.solve_to_target, 10)
 
     def test_title_bar_offset_shifts_menu_rects(self) -> None:
         bar_h = 40
@@ -281,6 +339,10 @@ class TestVisionMenu(unittest.TestCase):
                 self.assertEqual(
                     [e.is_hashtag for e in shifted.entries],
                     [e.is_hashtag for e in native.entries],
+                )
+                self.assertEqual(
+                    [e.solve_to_target for e in shifted.entries],
+                    [e.solve_to_target for e in native.entries],
                 )
                 self.assertEqual(len(shifted.nav_sections), len(native.nav_sections))
                 self.assertEqual(

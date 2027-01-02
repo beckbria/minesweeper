@@ -377,6 +377,7 @@ class MenuEntry:
     is_hashtag: bool = False
     is_grid_nav: bool = False
     has_optional_levels: bool = False
+    solve_to_target: int | None = None
 
 
 @dataclass

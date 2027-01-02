@@ -121,6 +121,7 @@ class _FakeAutocompleteBackend:
                     bright_border=base.bright_border,
                     is_hashtag=base.is_hashtag,
                     is_grid_nav=base.is_grid_nav,
+                    solve_to_target=base.solve_to_target,
                 )
             )
         return MenuState(
@@ -329,6 +330,7 @@ def _grid_entry(
     *,
     is_hashtag: bool = False,
     bright_border: bool = True,
+    solve_to_target: int | None = None,
 ) -> MenuEntry:
     x = 100 + c * 60
     y = 100 + r * 60
@@ -340,6 +342,7 @@ def _grid_entry(
         grid_pos=(r, c),
         bright_border=bright_border,
         is_hashtag=is_hashtag,
+        solve_to_target=solve_to_target,
     )
 
 
@@ -498,6 +501,47 @@ class TestAutocompleteMock(unittest.TestCase):
         self.assertEqual(res.sections_attempted, 5)
         self.assertEqual(res.sections_completed, 5)
         self.assertEqual(res.sections_failed, 0)
+
+    def test_grid_autocomplete_solves_solve_to_target_entries_to_10(self) -> None:
+        sections = {
+            "regular": _SectionSpec(
+                _grid_entry(1, 1, bright_border=True),
+                "pass",
+                initial_clears=0,
+            ),
+            "hash_need3": _SectionSpec(
+                _grid_entry(7, 0, is_hashtag=True, bright_border=True, solve_to_target=10),
+                "pass",
+                initial_clears=7,
+            ),
+            "hash_done": _SectionSpec(
+                _grid_entry(8, 0, is_hashtag=True, bright_border=True, solve_to_target=10),
+                "pass",
+                initial_clears=10,
+            ),
+        }
+        backend = _FakeAutocompleteBackend(MenuScreenKind.GRID, sections)
+        ctrl = _FakeMenuController.make(backend)
+        with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
+            res = ctrl.run_autocomplete(
+                mode="batch",
+                click_delay=0.0,
+                frame_wait_timeout=0.05,
+                menu_transition_delay=0.0,
+                rules_start_delay=0.0,
+                next_level_delay=0.0,
+                level_list_target=4,
+            )
+
+        self.assertEqual(res.outcome, "AUTOCOMPLETE_DONE")
+        self.assertEqual(backend.selected_ids, ["regular", "hash_need3", "hash_done"])
+        self.assertEqual(res.sections_attempted, 3)
+        self.assertEqual(res.sections_completed, 3)
+        self.assertEqual(res.sections_failed, 0)
+        # regular: 1 clear (solve_count=1); hash_need3: 3 clears (7 -> 8 -> 9 -> 10); hash_done: 0 clears (already at 10)
+        self.assertEqual(res.puzzles_cleared, 4)
+        self.assertEqual(backend.back_clicks, 2)
+        self.assertEqual(backend.exit_x_clicks, 1)
 
     def test_esc_abort_stops_cleanly(self) -> None:
         sections = {
@@ -1867,38 +1911,40 @@ class TestFullautoMock(unittest.TestCase):
         self.assertLess(ys[11], ys[12])
 
     def test_real_screenshot_mv2_grid2_autocomplete_and_fullauto(self) -> None:
-        """Autocomplete solves all 5 blocks of mv2-grid2 (skipping #, E2#, L2#) and fullauto navigates 22-tab 4-col sidebar."""
+        """Autocomplete solves all 5 blocks of mv2-grid2 (including #, E2#, L2# to count 10) and fullauto navigates 22-tab 4-col sidebar."""
         mv2_g2 = Image.open(UX / "mv2-grid2.png").convert("RGB")
         finish_im = Image.open(UX / "auto-finish-checkmark.png").convert("RGB")
         pc_im = Image.open(UX / "perfectclear.png").convert("RGB")
         reader = ScreenReader()
         finish_btn = reader.read(finish_im).finish_button
         assert finish_btn is not None
-        pc_back_btn = reader.read(pc_im).dialog.buttons["Back"]
+        pc_dialog = reader.read(pc_im).dialog
+        pc_back_btn = pc_dialog.buttons["Back"]
+        pc_next_btn = pc_dialog.buttons["Next Level"]
 
         m_g2 = detect_menu(mv2_g2)
         self.assertEqual(m_g2.kind, MenuScreenKind.GRID)
-        self.assertEqual(len(m_g2.entries), 154)
+        self.assertEqual(len(m_g2.entries), 157)
         self.assertEqual(len(m_g2.nav_sections), 22)
 
-        # Pick 1 eligible entry in each of the 5 blocks on mv2-grid2:
-        # top-left (r<7, c<7), top-mid (r<7, 7<=c<14), top-right (r<7, c>=14),
-        # bot-left (r>=7, c<7), bot-mid (r>=7, 7<=c<14)
+        # Pick 1 eligible regular entry in each of the 5 blocks + lower-left "#" (solve_to_target=10)
         block_preds = [
-            lambda p: p[0] < 7 and p[1] < 7,
-            lambda p: p[0] < 7 and 7 <= p[1] < 14,
-            lambda p: p[0] < 7 and p[1] >= 14,
-            lambda p: p[0] >= 7 and p[1] < 7,
-            lambda p: p[0] >= 7 and 7 <= p[1] < 14,
+            lambda e: e.grid_pos is not None and e.grid_pos[0] < 7 and e.grid_pos[1] < 7,
+            lambda e: e.grid_pos is not None and e.grid_pos[0] < 7 and 7 <= e.grid_pos[1] < 14,
+            lambda e: e.grid_pos is not None and e.grid_pos[0] < 7 and e.grid_pos[1] >= 14,
+            lambda e: e.grid_pos == (7, -1) and e.solve_to_target == 10,
+            lambda e: e.grid_pos is not None and e.grid_pos[0] >= 7 and 0 <= e.grid_pos[1] < 7,
+            lambda e: e.grid_pos is not None and e.grid_pos[0] >= 7 and 7 <= e.grid_pos[1] < 14,
         ]
         chosen_idxs = [
             next(
                 i
                 for i, e in enumerate(m_g2.entries)
-                if e.status == MenuEntryStatus.ELIGIBLE and e.grid_pos is not None and pred(e.grid_pos)
+                if e.status == MenuEntryStatus.ELIGIBLE and pred(e)
             )
             for pred in block_preds
         ]
+        hash_idx = chosen_idxs[3]
 
         def _paint_grid2(keep_indices: set[int], selected_nav: int, yellow_nav: set[int]) -> Image.Image:
             out = mv2_g2.copy()
@@ -1907,11 +1953,20 @@ class TestFullautoMock(unittest.TestCase):
             for i, e in enumerate(m_g2.entries):
                 if i in keep_indices or e.status != MenuEntryStatus.ELIGIBLE:
                     continue
-                cx, cy = e.rect.center
-                half = max(6, min(e.rect.w, e.rect.h) // 6)
-                for y in range(cy - half, cy + half):
-                    for x in range(cx - half, cx + half):
-                        px[x, y] = (230, 230, 0)
+                if e.solve_to_target is not None:
+                    # Repaint white glyph pixels inside #, E2#, L2# yellow
+                    pad = max(3, int(min(e.rect.w, e.rect.h) * 0.10))
+                    for y in range(e.rect.y + pad, e.rect.y + e.rect.h - pad):
+                        for x in range(e.rect.x + pad, e.rect.x + e.rect.w - pad):
+                            r, g, b = px[x, y]
+                            if r > 150 and g > 150 and b > 150:
+                                px[x, y] = (230, 230, 0)
+                else:
+                    cx, cy = e.rect.center
+                    half = max(6, min(e.rect.w, e.rect.h) // 6)
+                    for y in range(cy - half, cy + half):
+                        for x in range(cx - half, cx + half):
+                            px[x, y] = (230, 230, 0)
             for i, s in enumerate(m_g2.nav_sections):
                 r = s.rect
                 pad = max(3, int(min(r.w, r.h) * 0.10))
@@ -1938,9 +1993,9 @@ class TestFullautoMock(unittest.TestCase):
         # so Phase 2 also verifies 3(&'), 5(5), 6(6), 7(7), 8(8), 10(&'!), 13(5+), 16(8+).
         yellow_nav = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17}
         pages: dict[int, set[int]] = {
-            14: set(chosen_idxs),  # 6+ has 1 eligible cell in each of the 5 blocks
+            14: set(chosen_idxs),  # 6+ has 1 regular eligible cell in each of 5 blocks + lower-left "#" (solve_to=10)
             15: {chosen_idxs[2]},  # 7+ has 1 eligible cell in top-right (E2/L2)
-            18: {chosen_idxs[3]},  # 5+! has 1 eligible cell in bottom-left (#/E2#/L2# row)
+            18: {chosen_idxs[4]},  # 5+! has 1 regular eligible cell in bottom-left (# row)
             3: set(),
             5: set(),
             6: set(),
@@ -1955,9 +2010,12 @@ class TestFullautoMock(unittest.TestCase):
             def __init__(self) -> None:
                 self.current_nav = 14
                 self.phase = "menu"
+                self.active_entry_idx: int | None = None
+                self.active_clears = 0
                 self.remaining = {k: set(v) for k, v in pages.items()}
                 self.nav_visited = [14]
                 self.clicked_entries: list[tuple[int, int]] = []
+                self.clears_by_entry: dict[tuple[int, int], int] = {}
                 self._cache: dict[tuple[int, frozenset[int]], Image.Image] = {}
 
             def capture(self) -> Image.Image:
@@ -1978,11 +2036,18 @@ class TestFullautoMock(unittest.TestCase):
                     return
                 if self.phase == "finish":
                     if _hit(finish_btn, x, y):
+                        self.active_clears += 1
+                        assert self.active_entry_idx is not None
+                        k = (self.current_nav, self.active_entry_idx)
+                        self.clears_by_entry[k] = self.clears_by_entry.get(k, 0) + 1
                         self.phase = "perfect"
                     return
                 if self.phase == "perfect":
-                    if _hit(pc_back_btn, x, y):
+                    if _hit(pc_next_btn, x, y):
+                        self.phase = "finish"
+                    elif _hit(pc_back_btn, x, y):
                         self.phase = "menu"
+                        self.active_entry_idx = None
                     return
                 for idx, s in enumerate(m_g2.nav_sections):
                     if _hit(s.rect, x, y) and idx in pages:
@@ -1993,6 +2058,10 @@ class TestFullautoMock(unittest.TestCase):
                     if _hit(m_g2.entries[idx].rect, x, y):
                         self.remaining[self.current_nav].remove(idx)
                         self.clicked_entries.append((self.current_nav, idx))
+                        self.active_entry_idx = idx
+                        # "#" starts at 8 clears so solve_to=10 requires 2 clears (8 -> 9 -> 10);
+                        # regular grid cells start at 0 and require only 1 clear (solve_count=1).
+                        self.active_clears = 8 if idx == hash_idx else 0
                         self.phase = "finish"
                         return
 
@@ -2000,7 +2069,16 @@ class TestFullautoMock(unittest.TestCase):
                 return False
 
         backend = _Mv2Grid2Backend()
-        ctrl = SolverController(backend=backend)
+
+        class _CounterOverrideReader:
+            def read(self, im: Image.Image) -> GameState:
+                st = reader.read(im)
+                if backend.phase in ("finish", "perfect"):
+                    st.hud.perfect_clears = backend.active_clears
+                    st.hud.perfect_clears_target = 10
+                return st
+
+        ctrl = SolverController(backend=backend, reader=_CounterOverrideReader())  # type: ignore[arg-type]
         with mock.patch.object(ctrl, "_sleep_abortable", return_value=False):
             res = ctrl.run_fullauto(
                 mode="batch",
@@ -2018,10 +2096,16 @@ class TestFullautoMock(unittest.TestCase):
         self.assertEqual(backend.nav_visited, [14, 15, 18, 3, 5, 6, 7, 8, 10, 13, 16])
         self.assertEqual(
             backend.clicked_entries,
-            [(14, idx) for idx in chosen_idxs] + [(15, chosen_idxs[2]), (18, chosen_idxs[3])],
+            [(14, idx) for idx in chosen_idxs] + [(15, chosen_idxs[2]), (18, chosen_idxs[4])],
         )
-        self.assertEqual(res.sections_completed, 7)
+        # Lower-left "#" solved to count 10 (2 clears from 8 -> 10); every other cell solved once
+        self.assertEqual(backend.clears_by_entry[(14, hash_idx)], 2)
+        for nav_i, ent_i in backend.clicked_entries:
+            if (nav_i, ent_i) != (14, hash_idx):
+                self.assertEqual(backend.clears_by_entry[(nav_i, ent_i)], 1)
+        self.assertEqual(res.sections_completed, 8)
         self.assertEqual(res.sections_failed, 0)
+        self.assertEqual(res.puzzles_cleared, 9)
 
 
 if __name__ == "__main__":

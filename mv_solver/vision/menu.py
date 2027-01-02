@@ -176,6 +176,7 @@ def _classify_grid_cell(
     grid_pos: tuple[int, int],
     *,
     is_hashtag: bool = False,
+    solve_to_target: int | None = None,
 ) -> MenuEntry:
     """Classify a single Grid menu cell (primary or hashtag column)."""
     bw = x1 - x0
@@ -211,6 +212,7 @@ def _classify_grid_cell(
         grid_pos=grid_pos,
         bright_border=bright_border,
         is_hashtag=is_hashtag,
+        solve_to_target=solve_to_target,
     )
 
 
@@ -443,12 +445,20 @@ def _detect_menu_grid_from_rects(
                 start_row = 0
 
             col0_rects = [cells[(r, 0)] for r in range(start_row, n_rows)]
+            solve10_col0 = False
             if n_cols < 2:
                 start_col = 0
             elif upper_blk is not None:
                 up_col_xs: list[float] = upper_blk["puzzle_col_xs"]  # type: ignore[assignment]
                 if up_col_xs and (up_col_xs[0] - col_xs[0]) >= 0.5 * median_w:
-                    start_col = 1
+                    if int(upper_blk["start_col"]) == 0:  # type: ignore[arg-type]
+                        # Multi-band unboxed-header crossover layout (e.g. mv2-grid2.png):
+                        # the protruding lower-left column (#, E2#, L2#) is clickable and
+                        # must be solved to count 10 rather than treated as row captions.
+                        start_col = 0
+                        solve10_col0 = True
+                    else:
+                        start_col = 1
                 elif _has_floating_header_strip(rgb, col0_rects, -cell_w_step, 0):
                     start_col = 0
                 else:
@@ -458,12 +468,14 @@ def _detect_menu_grid_from_rects(
             else:
                 start_col = 1 if _is_boxed_header_line(rgb, col0_rects) else 0
 
+            align_col_start = 1 if solve10_col0 else start_col
             blk["start_row"] = start_row
             blk["start_col"] = start_col
-            blk["puzzle_col_xs"] = col_xs[start_col:]
-            blk["puzzle_x0"] = min(cells[(start_row, c)].x for c in range(start_col, n_cols))
+            blk["solve10_col0"] = solve10_col0
+            blk["puzzle_col_xs"] = col_xs[align_col_start:]
+            blk["puzzle_x0"] = min(cells[(start_row, c)].x for c in range(align_col_start, n_cols))
             blk["puzzle_x1"] = max(
-                cells[(start_row, c)].x + cells[(start_row, c)].w for c in range(start_col, n_cols)
+                cells[(start_row, c)].x + cells[(start_row, c)].w for c in range(align_col_start, n_cols)
             )
             processed_blocks.append((band_idx, blk))
 
@@ -473,6 +485,7 @@ def _detect_menu_grid_from_rects(
 
     global_col_xs: dict[int, float] = {}
     next_col_offset = p_cols
+    next_neg_col = -1
     primary_entries: list[MenuEntry] = []
     secondary_tagged: list[tuple[int, int, MenuEntry]] = []
 
@@ -485,6 +498,7 @@ def _detect_menu_grid_from_rects(
             n_cols = int(blk["n_cols"])  # type: ignore[arg-type]
             start_row = int(blk["start_row"])  # type: ignore[arg-type]
             start_col = int(blk["start_col"])  # type: ignore[arg-type]
+            solve10_col0 = bool(blk["solve10_col0"])
             cells = blk["cells"]  # type: ignore[assignment]
             col_xs = blk["col_xs"]  # type: ignore[assignment]
 
@@ -493,6 +507,17 @@ def _detect_menu_grid_from_rects(
                 if is_primary:
                     col_map[c] = c
                     global_col_xs[c] = col_xs[c]
+                elif solve10_col0 and c == 0:
+                    matched_gc = next(
+                        (gc for gc, gx in global_col_xs.items() if abs(col_xs[c] - gx) <= col_tol),
+                        None,
+                    )
+                    if matched_gc is not None:
+                        col_map[c] = matched_gc
+                    else:
+                        col_map[c] = next_neg_col
+                        global_col_xs[next_neg_col] = col_xs[c]
+                        next_neg_col -= 1
                 else:
                     matched_gc = next(
                         (gc for gc, gx in global_col_xs.items() if abs(col_xs[c] - gx) <= col_tol),
@@ -522,6 +547,7 @@ def _detect_menu_grid_from_rects(
                         rect.y + rect.h,
                         (gr, col_map[c]),
                         is_hashtag=not is_primary,
+                        solve_to_target=10 if (solve10_col0 and c == 0) else None,
                     )
                     if is_primary:
                         primary_entries.append(entry)
@@ -992,6 +1018,7 @@ def _offset_entry(entry: MenuEntry, dx: int, dy: int) -> MenuEntry:
         is_hashtag=entry.is_hashtag,
         is_grid_nav=entry.is_grid_nav,
         has_optional_levels=entry.has_optional_levels,
+        solve_to_target=entry.solve_to_target,
     )
 
 
